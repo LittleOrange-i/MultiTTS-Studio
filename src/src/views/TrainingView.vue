@@ -1,0 +1,115 @@
+<script setup lang="ts">
+import { ref } from "vue";
+import { useAppStore } from "@/stores/app";
+import AppInspector from "@/components/layout/AppInspector.vue";
+import Button from "@/components/ui/Button.vue";
+import Badge from "@/components/ui/Badge.vue";
+import Progress from "@/components/ui/Progress.vue";
+import { Loader2, Play, ShieldCheck, LineChart } from "lucide-vue-next";
+import { cn } from "@/lib/utils";
+
+/** §4.3 训练监控页：主区阶段卡片列 + 右栏 Inspector（loss 迷你图 + 试听时间轴 + 安全停止） */
+const store = useAppStore();
+
+const stages = ref([
+  { name: "素材清洗", progress: 100, status: "done", eta: "" },
+  { name: "VITS 微调训练", progress: 42, status: "running", eta: "约 18 分钟" },
+  { name: "ONNX 导出", progress: 0, status: "pending", eta: "" },
+  { name: "组包与试合成", progress: 0, status: "pending", eta: "" },
+]);
+
+/** loss 迷你图数据（ECharts 暗色主题的轻量替代：SVG polyline，接网关后换真实数据） */
+const loss = [3.2, 2.7, 2.4, 2.1, 1.9, 2.0, 1.7, 1.5, 1.4, 1.3, 1.2, 1.15];
+const points = loss
+  .map((v, i) => `${(i / (loss.length - 1)) * 260},${44 - (v / 3.5) * 36}`)
+  .join(" ");
+
+const epochs = [5, 10, 15];
+</script>
+
+<template>
+  <div class="flex h-full">
+    <!-- 主内容：阶段卡片列 -->
+    <main class="flex-1 overflow-y-auto">
+      <div class="mx-auto max-w-2xl space-y-4 p-6">
+        <header class="space-y-1">
+          <h1 class="text-xl font-semibold">训练监控</h1>
+          <p class="text-sm text-muted-foreground">
+            {{ store.projectName }} · {{ store.platformMeta?.name }}
+          </p>
+        </header>
+
+        <div
+          v-for="s in stages"
+          :key="s.name"
+          class="space-y-2 rounded-xl border border-border bg-card p-4 shadow-[var(--shadow-card)]"
+        >
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <Loader2
+                v-if="s.status === 'running'"
+                class="size-4 animate-spin text-plat-offline"
+              />
+              <ShieldCheck v-else-if="s.status === 'done'" class="size-4 text-success" />
+              <span class="text-sm font-medium">{{ s.name }}</span>
+            </div>
+            <div class="flex items-center gap-2 text-2xs text-muted-foreground">
+              <Badge
+                :variant="s.status === 'done' ? 'success' : s.status === 'running' ? 'default' : 'secondary'"
+              >
+                {{ s.status === "done" ? "完成" : s.status === "running" ? "进行中" : "等待" }}
+              </Badge>
+              <span v-if="s.eta" class="tnum">{{ s.eta }}</span>
+            </div>
+          </div>
+          <Progress
+            :model-value="s.progress"
+            :platform="store.currentPlatform ?? 'offline'"
+          />
+        </div>
+
+        <Button variant="destructive" class="w-full"> 安全停止并保存 </Button>
+      </div>
+    </main>
+
+    <!-- 右栏 Inspector：loss 曲线 + 试听时间轴（§4.3） -->
+    <AppInspector>
+      <section class="space-y-2">
+        <div class="flex items-center gap-2 text-sm font-medium">
+          <LineChart class="size-4 text-muted-foreground" /> loss 曲线
+        </div>
+        <div class="rounded-lg border border-border bg-card p-3">
+          <svg viewBox="0 0 260 48" class="w-full">
+            <polyline
+              :points="points"
+              fill="none"
+              stroke="oklch(0.696 0.17 162.48)"
+              stroke-width="1.5"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <div class="flex justify-between text-2xs text-muted-foreground tnum">
+            <span>e1</span><span>loss {{ loss[loss.length - 1].toFixed(2) }}</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="space-y-2">
+        <div class="text-sm font-medium">训练试听</div>
+        <div class="space-y-1.5">
+          <button
+            v-for="(e, i) in epochs"
+            :key="e"
+            class="flex w-full items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-left text-sm transi-feedback hover:bg-accent"
+          >
+            <Play class="size-3.5 text-plat-offline" />
+            <span>第 {{ e }} 轮试听</span>
+            <span v-if="i === epochs.length - 1" class="ml-auto">
+              <Badge>最新</Badge>
+            </span>
+          </button>
+        </div>
+      </section>
+    </AppInspector>
+  </div>
+</template>

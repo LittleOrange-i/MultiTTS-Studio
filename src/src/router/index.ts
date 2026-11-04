@@ -1,0 +1,42 @@
+import { createRouter, createWebHistory } from "vue-router";
+
+/** 路由（§4 核心页面映射；向导页 hideInspector） */
+const router = createRouter({
+  history: createWebHistory(),
+  routes: [
+    {
+      path: "/",
+      name: "home",
+      component: () => import("@/views/HomeView.vue"),
+    },
+    {
+      path: "/wizard/:platform",
+      name: "wizard",
+      component: () => import("@/views/WizardView.vue"),
+      meta: { hideInspector: true },
+      props: true,
+    },
+    {
+      path: "/training",
+      name: "training",
+      component: () => import("@/views/TrainingView.vue"),
+    },
+    {
+      path: "/materials",
+      name: "materials",
+      component: () => import("@/views/MaterialsView.vue"),
+    },
+    {
+      path: "/voices",
+      name: "voices",
+      component: () => import("@/views/VoicesView.vue"),
+    },
+    {
+      path: "/settings",
+      name: "settings",
+      component: () => import("@/views/SettingsView.vue"),
+    },
+  ],
+});
+
+export default router;
