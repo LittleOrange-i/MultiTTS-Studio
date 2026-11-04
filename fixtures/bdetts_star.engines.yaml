@@ -1,0 +1,5 @@
+!!org.nobody.multitts.tts.engine.EngineConfig
+engines:
+- code: bdetts
+  name: BDeTTS
+  note: null

@@ -1,0 +1,1606 @@
+bdetts:
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: jy.png
+  code: wen-yi-nv-sheng
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 文艺女生
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: jy.png
+  code: nuan-xin-jie-jie
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 暖心姐姐
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: kai-lang-jie-jie
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 开朗姐姐 女 | 青年 | 温柔
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: wen-rou-tao-zi
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 温柔桃子 女 | 青年 | 温柔
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: yang-guang-tian-mei
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 阳光甜妹 女 | 青年 | 温柔
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: lin-jia-nu-hai
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 邻家女孩 女 | 青年 | 耐心
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: mei-li-su-fei
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 魅力苏菲 女 | 青年 | 温柔
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: wen-jing-mao-mao
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 文静毛毛 女 | 青年 | 亲切
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: gao-leng-yu-jie
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 高冷御姐 女 | 青年 | 理性
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: rou-mei-nu-you
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 柔美女友 女 | 青年 | 妩媚
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: shuang-kuai-si-si
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 爽快思思 女 | 青年 | 直率
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: xa-jiao-xue-mei
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 撒娇学妹 女 | 少年 | 娇气
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: wu-mei-yu-jie
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 妩媚御姐 女 | 青年 | 妩媚
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: huo-po-nu-hai
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 活泼女孩 女 | 少年 | 阳光
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: tian-xin-xiao-mei
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 甜心小美 女 | 少年 | 温柔
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: mei-li-nu-yiu
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 魅力女友 女 | 青年 | 妩媚
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: ke-ai-nu-sheng
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 可爱女生 女 | 青年 | 天真
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: mei-tuo-jie-er
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 妹坨洁儿 女 | 青年 | 长沙口音 | 活泼
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: bing-ruo-shao-nu
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 病弱少女 女 | 少年 | 懦弱
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: bing-jiao-shao-nu
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 病娇少女 女 | 青年 | 傲娇
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: bing-jiao-jie-jie
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 病娇姐姐 女 | 青年 | 懦弱
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: he-ai-nai-nai
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 和蔼奶奶 女 | 老年 | 慷慨
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: lin-ju-a-yi
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 邻居阿姨 女 | 中年 | 耐心
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: nuan-xin-xue-jie
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 暖心学姐 女 | 青年 | 热情
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: mei-li-lu-na
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 魅力露娜 女 | 青年 | 温柔
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: kai-lang-an-qi
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 开朗安琪 女 | 青年 | 阳光
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: nuan-xin-xiao-yan
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 暖心小妍 女 | 青年 | 妩媚
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: nuan-xin-fei-fei
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 暖心菲菲 女 | 青年 | 亲切
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: bing-jiao-mei-mei
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 病娇妹妹 女 | 青年 | 矫情
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: wu-mei-shao-nu
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 妩媚少女 女 | 少年 | 娇气
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: ya-mei-ai-mei-li
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 雅妹爱美丽 女 | 青年
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: you-jiao-jie-jie
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 幼教姐姐 女 | 中年 | 台湾口音 | 温柔
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: lao-dao-nai-nai
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 唠叨奶奶 女 | 老年 | 霸道
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: nv-er-guo-wang
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 女儿国王 女 | 中年 | 妩媚
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: tian-mei-yue-yue
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 甜美悦悦 女 | 青年 | 阳光
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: qin-qie-nv-sheng
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 亲切女声 女 | 青年 | 温柔
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: ke-ai-xiao-xiao
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 可爱笑笑 女 | 活泼
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: dong-bei-da-mei
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 东北大妹 女 | 青年 | 东北口音 | 直率
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: gang-pian-nv-zhu
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 港片女主 女 | 青年 | 广东口音 | 傲娇
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: zhi-chang-jie-jie
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 职场姐姐 女 | 青年 | 谦虚
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: ci-xiang-nai-nai
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 慈祥奶奶 女 | 老年 | 慈祥
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: bai-ke-jie-jie
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 百科姐姐 女 | 青年 | 娇气
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: cu-xiao-nv-sheng
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 促销女声 女 | 中年 | 阳光
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: lao-lao
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 姥姥的声音 女 | 老年 | 亲切
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: qian-ying-zhi
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 倩影之 女 | 青年 | 坚定
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: qian-qian
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 芊芊 女 | 青年 | 自信
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: ao
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 傲的声音 女 | 中年 | 傲娇
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: kai-lang-xiao-qing
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 开朗小晴 女 | 青年 | 活泼
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: yue
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 玥的声音 女 | 中年 | 坚定
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: tian-mei-xiao-yuan
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 甜美小源 女 | 青年 | 热情
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: qin-qie-mi-mi
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 亲切妮妮 女 | 青年 | 温柔
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: a-nai
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 阿奶 女 | 老年 | 慈祥
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: gan-xing-shan-shan
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 感性姗姗 女 | 中年 | 理性
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: xin-gling-ji-tang
+  desc: 夕云
+  extendUI: null
+  gender: 0
+  locale: zh-CN
+  name: 心灵鸡汤 女 | 青年 | 亲切
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: wen-nuan-a-hu
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 温暖阿虎 男 | 青年 | 阳光
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: you-you-jun-zi
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 悠悠君子 男 | 青年 | 谦虚
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: kuai-le-xiao-dong
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 快乐小东 男 | 青年 | 幽默
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: ba-dao-zong-cai
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 霸道总裁 男 | 青年 | 霸道
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: leng-ku-ge-ge
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 冷酷哥哥 男 | 青年 | 冷酷
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: jing-qiang-kan-ye
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 京腔侃爷 男 | 青年 | 北京口音 | 潇洒
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: shao-nian-zi-xin
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 少年梓辛 男 | 青年 | 温柔
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: ci-xing-a-ming
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 磁性阿铭 男 | 青年 | 自信
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: hao-yu-xiao-ge
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 浩宇小哥 男 | 青年 | 山东口音 | 阳光
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: guang-xi-yuan-zhou
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 广西远舟 男 | 青年 | 广西口音 | 亲切
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: you-rou-gong-zi
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 优柔公子 男 | 青年 | 懦弱
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: you-rou-bang-zhu
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 优柔帮主 男 | 青年 | 腹黑
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: chun-zhen-xue-di
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 纯真学弟 男 | 青年 | 阳光
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: jun-lang-nan-you
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 俊朗男友 男 | 青年 | 温柔
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: zong-cai-da-shu
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 总裁大叔 男 | 中年 | 坚定
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: shen-ye-bo-ke
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 深夜播客 男 | 青年 | 潇洒
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: yang-guang-qing-nian
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 阳光青年 男 | 青年 | 自信
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: bei-jing-xiao-ye
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 北京小爷 男 | 青年 | 北京口音 | 潇洒
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: wan-qu-da-shu
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 湾区大叔 男 | 中年 | 广东口音 | 耐心
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: yuan-bo-xiao-shu
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 渊博小叔 男 | 中年 | 耐心
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: kai-lang-xue-zhang
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 开朗学长 男 | 青年 | 热情
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: guang-zhou-de-ge
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 广州德哥 男 | 青年 | 广东口音 | 自信
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: le-guan-di-di
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 乐观棣棣 男 | 青年 | 热情
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: xiao-hai-mian
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 小海绵 男 | 少年 | 热情
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: xiao-hai-xing
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 小海星 男 | 少年 | 憨厚
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: ou-ba-xiao-tong
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 藕霸小童 男 | 少年 | 倔强
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: han-han-xiong-zai
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 憨憨熊仔 男 | 青年 | 河南口音 | 憨气
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: shang-wu-yin-yu
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 商务殷语 男 | 中年 | 广东口音 | 理性
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: ba-dao-shao-ye
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 霸道少爷 男 | 青年 | 霸道
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: xiao-sa-xia-ke
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 潇洒侠客 男 | 中年 | 倔强
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: gu-feng-shi-ren
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 古风诗人 男 | 青年 | 潇洒
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: shuai-qi-gang-shu
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 帅气港叔 男 | 中年 | 广东口音 | 耐心
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: qin-cui-nan-sheng
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 清脆男声 男 | 青年 | 亲切
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: qin-qie-nan-sheng
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 亲切男声, 男 | 青年 | 亲切,
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: zhi-hui-lao-zhe
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 智慧老者 男 | 老年 | 理性
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: hu-zi
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 虎子 男 | 青年 | 东北口音 | 幽默
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: yuan-qi-zheng-tai
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 元气正太 男 | 阳光
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: da-zuo-xian-sheng
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 大佐先生 男 | 青年 | 日本口音 | 自信
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: tai-guo-xiao-ge
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 泰国小哥 男 | 青年 | 泰国口音 | 热情
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: jiang-zhe-xiao-ge
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 江浙小哥 男 | 青年 | 江浙口音 | 幽默
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: wan-wan-zhai-nan
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 湾湾宅男 男 | 青年 | 台湾口音 | 亲切
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: kuai-ban-yan-yuan
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 快板演员 男 | 青年 | 天津口音 | 幽默
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: xue-shen
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 学神 男 | 自信
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: yan-liang
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 严亮 男 | 中年 | 傲娇
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: leng-mian-xiao-jiang
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 冷面笑匠 男 | 中年 | 冷酷
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: shao-nian-de-meng
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 少年的梦 男 | 自信
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: ku-jie
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 酷杰 男 | 青年 | 谦虚
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: zhong-shi-de-shou-hu
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 忠实的守护 男 | 中年 | 霸道
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: wan-ku-a-hao
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 纨绔阿豪 男 | 青年 | 潇洒
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: sui-yue-jing-hao
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 岁月静好 男 | 老年 | 内敛
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: jing-cheng-ye-men
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 京城爷们 男 | 青年 | 北京口音 | 直率
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: lin-jia-nan-hai
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 邻家男孩 男 | 青年 | 自信
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
+- !!org.nobody.multitts.tts.speaker.Speaker
+  avatar: DB.png
+  code: dong-fang-hao-ran
+  desc: 夕云
+  extendUI: null
+  gender: 1
+  locale: zh-CN
+  name: 东方浩然 男 | 中年 | 坚定
+  note: null
+  param: null
+  pitch: 1.0
+  sampleRate: 24000
+  speed: 1.0
+  type: 0
+  volume: 1.0
