@@ -81,9 +81,10 @@ const chips = computed(() => {
     <div class="flex flex-col gap-2.5 p-3.5">
       <div class="flex items-start justify-between gap-2">
         <div class="flex items-center gap-2.5">
-          <!-- 方形图标块：36px / 6px 圆角 / 白底 + 1px 描边（替代灰底方块） -->
+          <!-- 方形图标块：36px / 6px 圆角 / 白底 + 1px 描边（替代灰底方块）；
+               hover 时上浮 2px（transform 微动效，无重排） -->
           <div
-            class="flex size-9 shrink-0 items-center justify-center rounded-[var(--radius-control)] border border-border bg-card shadow-[var(--shadow-control)]"
+            class="flex size-9 shrink-0 items-center justify-center rounded-[var(--radius-control)] border border-border bg-card shadow-[var(--shadow-control)] transition-transform duration-200 ease-out group-hover:-translate-y-0.5"
           >
             <component :is="icon" class="size-[18px]" :class="iconColor" />
           </div>
@@ -98,7 +99,7 @@ const chips = computed(() => {
           </div>
         </div>
         <ArrowRight
-          class="mt-1 size-3.5 shrink-0 text-faint-foreground transi-feedback group-hover:text-foreground"
+          class="mt-1 size-3.5 shrink-0 text-faint-foreground transition-transform duration-200 ease-out group-hover:translate-x-0.5 group-hover:text-foreground"
         />
       </div>
 

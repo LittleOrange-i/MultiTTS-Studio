@@ -26,7 +26,9 @@ const engineSize: Record<string, string> = {
 </script>
 
 <template>
-  <div class="mx-auto max-w-2xl space-y-6 p-6">
+  <!-- 垂直居中：设置项少时消除底部空旷感 -->
+  <main class="flex flex-1 flex-col overflow-y-auto">
+    <div class="mx-auto flex w-full max-w-2xl flex-1 flex-col justify-center space-y-6 p-6">
     <header class="enter-stagger space-y-1" style="--stagger-i: 0">
       <h1 class="font-display text-display font-semibold text-foreground">设置</h1>
       <p class="text-xs text-muted-foreground">引擎管理与外观偏好</p>
@@ -100,5 +102,6 @@ const engineSize: Record<string, string> = {
         </div>
       </div>
     </Card>
-  </div>
+    </div>
+  </main>
 </template>

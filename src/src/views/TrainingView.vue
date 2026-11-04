@@ -20,18 +20,31 @@ const stages = ref([
 
 /** loss 迷你图数据（ECharts 暗色主题的轻量替代：SVG polyline，接网关后换真实数据） */
 const loss = [3.2, 2.7, 2.4, 2.1, 1.9, 2.0, 1.7, 1.5, 1.4, 1.3, 1.2, 1.15];
+// 折线点序列 + 面积填充闭合路径（渐变面积图比裸折线更有"体量感"）
 const points = loss
   .map((v, i) => `${(i / (loss.length - 1)) * 260},${44 - (v / 3.5) * 36}`)
   .join(" ");
+const areaPath = `M0,44 ${points
+  .split(" ")
+  .map((pt) => `L${pt}`)
+  .join(" ")} L260,44 Z`;
 
 const epochs = [5, 10, 15];
+
+/** 右栏资源占用 mock（接网关后换真实采样） */
+const resources = [
+  { label: "显存", value: 68, text: "8.2 / 12GB" },
+  { label: "CPU", value: 42, text: "42%" },
+];
 </script>
 
 <template>
   <div class="flex h-full">
-    <!-- 主内容：阶段卡片列 -->
-    <main class="flex-1 overflow-y-auto">
-      <div class="mx-auto max-w-2xl space-y-5 p-6">
+    <!-- 主内容：阶段卡片列（垂直居中，消除下方空旷感） -->
+    <main class="flex flex-1 flex-col overflow-y-auto">
+      <div
+        class="mx-auto flex w-full max-w-2xl flex-1 flex-col justify-center space-y-5 p-6"
+      >
         <header class="enter-stagger space-y-1" style="--stagger-i: 0">
           <h1 class="font-display text-display font-semibold text-foreground">训练监控</h1>
           <p class="text-xs text-muted-foreground">
@@ -87,6 +100,13 @@ const epochs = [5, 10, 15];
         </div>
         <div class="rounded-[var(--radius-card)] border border-border bg-card p-3 shadow-[var(--shadow-card)]">
           <svg viewBox="0 0 260 48" class="w-full">
+            <defs>
+              <!-- 面积渐变：主色 18% → 0，向下消散 -->
+              <linearGradient id="loss-area" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="var(--color-primary)" stop-opacity="0.18" />
+                <stop offset="100%" stop-color="var(--color-primary)" stop-opacity="0" />
+              </linearGradient>
+            </defs>
             <!-- 网格基线 -->
             <line
               v-for="y in [20, 40]"
@@ -98,6 +118,8 @@ const epochs = [5, 10, 15];
               stroke="var(--color-border-subtle)"
               stroke-width="1"
             />
+            <!-- 面积填充：跟随曲线描边淡入 -->
+            <path :d="areaPath" fill="url(#loss-area)" class="loss-area" />
             <!-- 曲线描边入场动画：1s 内从无到有"画"出来 -->
             <polyline
               :points="points"
@@ -134,6 +156,22 @@ const epochs = [5, 10, 15];
           </button>
         </div>
       </section>
+      <section class="enter-stagger space-y-2" style="--stagger-i: 3">
+        <div class="border-b border-border pb-2 text-2xs font-semibold text-muted-foreground">
+          资源占用
+        </div>
+        <div
+          class="space-y-2.5 rounded-[var(--radius-card)] border border-border bg-card p-3 shadow-[var(--shadow-card)]"
+        >
+          <div v-for="r in resources" :key="r.label" class="space-y-1">
+            <div class="flex items-center justify-between text-2xs">
+              <span class="text-muted-foreground">{{ r.label }}</span>
+              <span class="font-medium text-foreground tnum">{{ r.text }}</span>
+            </div>
+            <Progress :model-value="r.value" :platform="store.currentPlatform ?? 'offline'" />
+          </div>
+        </div>
+      </section>
     </AppInspector>
   </div>
 </template>
@@ -148,6 +186,16 @@ const epochs = [5, 10, 15];
 @keyframes draw-line {
   to {
     stroke-dashoffset: 0;
+  }
+}
+/* 面积填充跟随曲线淡入（比曲线晚 300ms，形成"先画线后铺色"层次） */
+.loss-area {
+  opacity: 0;
+  animation: area-fade 500ms ease-out 500ms forwards;
+}
+@keyframes area-fade {
+  to {
+    opacity: 1;
   }
 }
 </style>

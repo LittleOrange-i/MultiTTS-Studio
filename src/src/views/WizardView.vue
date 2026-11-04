@@ -143,9 +143,9 @@ function next() {
               @dragleave="dragging = false"
               @drop.prevent="onDrop"
             >
-              <!-- 中心图标：44px 方形 / 8px 圆角 / 1px 描边 -->
+              <!-- 中心图标：44px 方形 / 8px 圆角 / 1px 描边；缓浮动效暗示"可投放" -->
               <div
-                class="flex size-11 items-center justify-center rounded-[var(--radius-menu)] border border-border bg-background"
+                class="float-soft flex size-11 items-center justify-center rounded-[var(--radius-menu)] border border-border bg-background"
               >
                 <Upload class="size-5 text-faint-foreground" />
               </div>
@@ -188,7 +188,7 @@ function next() {
               <div
                 class="flex size-11 items-center justify-center rounded-[var(--radius-menu)] border border-border bg-background"
               >
-                <Loader2 class="size-5 text-faint-foreground" />
+                <Loader2 class="size-5 animate-spin text-faint-foreground" />
               </div>
               <p class="text-sm font-medium text-foreground">{{ wiz.steps[step] }}</p>
               <p class="max-w-sm text-2xs text-faint-foreground">

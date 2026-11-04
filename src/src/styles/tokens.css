@@ -364,6 +364,59 @@ body {
   animation: skeleton-breathe 1.6s ease-in-out infinite;
 }
 
+/* ── v1.3 美化基建：背景光斑 / 图标浮动 / 渐变强调 ── */
+
+/* 背景光斑：极低对比的平台色柔光，只做氛围不做焦点（transform 位移动画，无重排） */
+.aurora-blob {
+  position: absolute;
+  border-radius: 9999px;
+  pointer-events: none;
+  filter: blur(72px);
+  opacity: 0.5;
+}
+@keyframes blob-drift {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(24px, -18px, 0) scale(1.06);
+  }
+}
+.blob-drift {
+  animation: blob-drift 14s ease-in-out infinite;
+}
+.blob-drift-slow {
+  animation: blob-drift 20s ease-in-out infinite reverse;
+}
+
+/* 图标浮动：3px 上下缓浮，用于空态/上传中心图标（配合 reduce-motion 全局降级） */
+@keyframes float-soft {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+}
+.float-soft {
+  animation: float-soft 3.2s ease-in-out infinite;
+}
+
+/* Hero 渐变强调字：主色→平台色斜向渐变，仅用于标题关键词 */
+.text-gradient {
+  background: linear-gradient(
+    100deg,
+    var(--color-primary) 20%,
+    var(--color-plat-gsv) 65%,
+    var(--color-plat-index) 100%
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
 /* 尊重系统"减少动态效果"设置（无障碍硬要求） */
 @media (prefers-reduced-motion: reduce) {
   *,
