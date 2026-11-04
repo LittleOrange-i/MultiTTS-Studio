@@ -1,0 +1,4 @@
+# Rust 构建产物
+/target
+# Tauri 生成的权限 schema 与上下文（每次 build 自动重建）
+/gen

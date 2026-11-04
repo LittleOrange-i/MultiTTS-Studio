@@ -25,6 +25,22 @@ const crumbs = computed(() => {
 function toggleTheme() {
   store.theme = store.theme === "dark" ? "light" : "dark";
 }
+
+/** 窗口操作（§6.1 无边框窗自绘）：仅在 Tauri 运行时生效，浏览器态自动降级为装饰 */
+const isTauriRuntime = "__TAURI_INTERNALS__" in window;
+
+async function winAction(action: "minimize" | "toggleMaximize" | "close") {
+  if (!isTauriRuntime) return;
+  try {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    const win = getCurrentWindow();
+    if (action === "minimize") await win.minimize();
+    else if (action === "toggleMaximize") await win.toggleMaximize();
+    else await win.close();
+  } catch {
+    /* 权限缺失时不阻断界面交互 */
+  }
+}
 </script>
 
 <template>
@@ -33,16 +49,16 @@ function toggleTheme() {
     class="z-(--z-fixed-col) flex h-14 shrink-0 select-none items-center gap-3 border-b border-border bg-background/80 px-4 backdrop-blur"
   >
     <!-- Traffic 灯（自绘，Tauri 窗口操作经 invoke；浏览器态降级为装饰） -->
-    <div class="flex items-center gap-2" aria-hidden="true">
-      <span class="group/tl inline-flex" title="最小化">
+    <div class="flex items-center gap-2">
+      <button type="button" class="group/tl inline-flex" title="最小化" @click="winAction('minimize')">
         <Minus class="size-3.5 text-muted-foreground/60 hover:text-foreground" />
-      </span>
-      <span class="group/tl inline-flex" title="最大化">
+      </button>
+      <button type="button" class="group/tl inline-flex" title="最大化" @click="winAction('toggleMaximize')">
         <Square class="size-3 text-muted-foreground/60 hover:text-foreground" />
-      </span>
-      <span class="group/tl inline-flex" title="关闭">
+      </button>
+      <button type="button" class="group/tl inline-flex" title="关闭" @click="winAction('close')">
         <X class="size-4 text-muted-foreground/60 hover:text-destructive" />
-      </span>
+      </button>
     </div>
 
     <!-- 面包屑 -->

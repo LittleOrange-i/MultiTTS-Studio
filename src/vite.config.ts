@@ -15,5 +15,9 @@ export default defineConfig({
   server: {
     port: 5180,
     strictPort: true,
+    // Tauri 开发期：Rust 编译产物变化与日志不触发前端 HMR 重载
+    watch: {
+      ignored: ["**/src-tauri/**"],
+    },
   },
 });
