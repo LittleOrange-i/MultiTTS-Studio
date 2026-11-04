@@ -1,14 +1,10 @@
 <script setup lang="ts">
-import { computed } from "vue";
-import { AudioLines } from "lucide-vue-next";
-import { useAppStore } from "@/stores/app";
-
-/** L3 业务层 · AppLogo（icons 层）
- * 自绘声波 logo（§3 icons 目录：lucide 重导出 + 自绘 SVG 声波） */
-const store = useAppStore();
-const color = computed(() =>
-  store.theme === "dark" ? "oklch(0.696 0.17 162.48)" : "oklch(0.596 0.145 163.225)",
-);
+/**
+ * L3 业务层 · AppLogo（icons 层）
+ * 自绘声波 logo（§3 icons 目录：lucide 重导出 + 自绘 SVG 声波）
+ * v1.1：颜色取自平台主色语义（深翡翠），不再裸写 oklch
+ */
+const color = "var(--color-primary)";
 </script>
 
 <template>

@@ -6,9 +6,9 @@ import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Progress from "@/components/ui/Progress.vue";
 import { Loader2, Play, ShieldCheck, LineChart } from "lucide-vue-next";
-import { cn } from "@/lib/utils";
 
-/** §4.3 训练监控页：主区阶段卡片列 + 右栏 Inspector（loss 迷你图 + 试听时间轴 + 安全停止） */
+/** §4.3 训练监控页（v1.1 §5.3）
+ * 主区阶段卡片列 + 右栏 Inspector（loss 迷你图 + 试听时间轴 + 安全停止） */
 const store = useAppStore();
 
 const stages = ref([
@@ -31,10 +31,10 @@ const epochs = [5, 10, 15];
   <div class="flex h-full">
     <!-- 主内容：阶段卡片列 -->
     <main class="flex-1 overflow-y-auto">
-      <div class="mx-auto max-w-2xl space-y-4 p-6">
+      <div class="mx-auto max-w-2xl space-y-3 p-6">
         <header class="space-y-1">
-          <h1 class="text-xl font-semibold">训练监控</h1>
-          <p class="text-sm text-muted-foreground">
+          <h1 class="font-display text-display font-semibold text-foreground">训练监控</h1>
+          <p class="text-xs text-muted-foreground">
             {{ store.projectName }} · {{ store.platformMeta?.name }}
           </p>
         </header>
@@ -42,24 +42,24 @@ const epochs = [5, 10, 15];
         <div
           v-for="s in stages"
           :key="s.name"
-          class="space-y-2 rounded-xl border border-border bg-card p-4 shadow-[var(--shadow-card)]"
+          class="space-y-2 rounded-[var(--radius-card)] border border-border bg-card p-3 shadow-[var(--shadow-card)]"
         >
-          <div class="flex items-center justify-between">
+          <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-2">
               <Loader2
                 v-if="s.status === 'running'"
-                class="size-4 animate-spin text-plat-offline"
+                class="size-4 animate-spin text-primary"
               />
               <ShieldCheck v-else-if="s.status === 'done'" class="size-4 text-success" />
-              <span class="text-sm font-medium">{{ s.name }}</span>
+              <span class="text-sm font-semibold text-foreground">{{ s.name }}</span>
             </div>
-            <div class="flex items-center gap-2 text-2xs text-muted-foreground">
+            <div class="flex items-center gap-2 text-2xs">
               <Badge
                 :variant="s.status === 'done' ? 'success' : s.status === 'running' ? 'default' : 'secondary'"
               >
                 {{ s.status === "done" ? "完成" : s.status === "running" ? "进行中" : "等待" }}
               </Badge>
-              <span v-if="s.eta" class="tnum">{{ s.eta }}</span>
+              <span v-if="s.eta" class="text-muted-foreground tnum">{{ s.eta }}</span>
             </div>
           </div>
           <Progress
@@ -75,32 +75,40 @@ const epochs = [5, 10, 15];
     <!-- 右栏 Inspector：loss 曲线 + 试听时间轴（§4.3） -->
     <AppInspector>
       <section class="space-y-2">
-        <div class="flex items-center gap-2 text-sm font-medium">
-          <LineChart class="size-4 text-muted-foreground" /> loss 曲线
+        <div
+          class="flex items-center gap-1.5 border-b border-border pb-2 text-2xs font-semibold uppercase tracking-wider text-muted-foreground"
+        >
+          <LineChart class="size-3.5" /> loss 曲线
         </div>
-        <div class="rounded-lg border border-border bg-card p-3">
+        <div class="rounded-[var(--radius-card)] border border-border bg-card p-3 shadow-[var(--shadow-card)]">
           <svg viewBox="0 0 260 48" class="w-full">
+            <!-- 网格基线 -->
+            <line v-for="y in [20, 40]" :key="y" x1="0" :y1="y" x2="260" :y2="y" stroke="#ededed" stroke-width="1" />
             <polyline
               :points="points"
               fill="none"
-              stroke="oklch(0.696 0.17 162.48)"
+              stroke="#0f6b52"
               stroke-width="1.5"
               stroke-linejoin="round"
             />
           </svg>
-          <div class="flex justify-between text-2xs text-muted-foreground tnum">
+          <div class="mt-1 flex justify-between text-2xs text-muted-foreground tnum">
             <span>e1</span><span>loss {{ loss[loss.length - 1].toFixed(2) }}</span>
           </div>
         </div>
       </section>
 
       <section class="space-y-2">
-        <div class="text-sm font-medium">训练试听</div>
+        <div
+          class="border-b border-border pb-2 text-2xs font-semibold uppercase tracking-wider text-muted-foreground"
+        >
+          训练试听
+        </div>
         <div class="space-y-1.5">
           <button
             v-for="(e, i) in epochs"
             :key="e"
-            class="flex w-full items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-left text-sm transi-feedback hover:bg-accent"
+            class="flex h-8 w-full items-center gap-2 rounded-[var(--radius-control)] border border-border bg-card px-2.5 text-left text-sm text-foreground transi-feedback hover:border-border-hover hover:bg-accent-subtle active:bg-accent"
           >
             <Play class="size-3.5 text-plat-offline" />
             <span>第 {{ e }} 轮试听</span>

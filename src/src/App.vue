@@ -9,7 +9,8 @@ import CommandPalette from "@/components/business/CommandPalette.vue";
 import { useGlobalShortcuts } from "@/composables/useGlobalShortcuts";
 
 /** App Shell（§2 三栏布局）
- * ① 标题栏 56px  ② 侧栏 232↔64  ③ 主内容  ④ 检查器 300  ⑤ 状态栏 32 */
+ * ① 标题栏 56px  ② 侧栏 232↔64  ③ 主内容  ④ 检查器 300  ⑤ 状态栏 32
+ * v1.1：四层灰阶底座由各骨架组件自带（window / sidebar / background / card） */
 const store = useAppStore();
 useGlobalShortcuts();
 
@@ -19,7 +20,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="flex h-full flex-col">
+  <div class="flex h-full flex-col bg-background">
     <AppTitleBar />
 
     <div class="flex min-h-0 flex-1">
@@ -47,10 +48,10 @@ onMounted(() => {
 </template>
 
 <style scoped>
-/* 页面切换 200ms（§5 动效时长） */
+/* 页面切换：仅 140ms 透明度（v1.1 §5 去位移） */
 .page-enter-active,
 .page-leave-active {
-  transition: opacity 200ms ease-out;
+  transition: opacity 140ms cubic-bezier(0.2, 0, 0, 1);
 }
 .page-enter-from,
 .page-leave-to {

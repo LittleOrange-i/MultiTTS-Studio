@@ -1,16 +1,16 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { ArrowLeft, Upload, FileAudio2, CheckCircle2, Loader2 } from "lucide-vue-next";
+import { ArrowLeft, Upload, FileAudio2, Check, Loader2 } from "lucide-vue-next";
 import { useAppStore, PLATFORMS } from "@/stores/app";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
 import { cn } from "@/lib/utils";
 
-/** §4.2 向导页（四平台共用壳，适配器驱动）
+/** §4.2 向导页（四平台共用壳，适配器驱动）· v1.1 §5.2
  * 吸顶步骤条 z-20 + 内容区滚动 + 吸底操作栏
- * 步骤元数据 = adapter.wizardSteps（前端 Adapter 接口的落地）
- * 步骤切换 150ms 淡入位移（translate-y-1 → 0） */
+ * header/footer 改不透明白底（去 bg-background/80 backdrop-blur）
+ * 步骤切换只做 140ms 透明度（删除 translateY 位移） */
 const route = useRoute();
 const router = useRouter();
 const store = useAppStore();
@@ -71,77 +71,90 @@ function next() {
 <template>
   <div class="flex h-full flex-col">
     <!-- 吸顶：返回 + 标题 + 步骤条（z-20，§4.2） -->
-    <header class="z-(--z-sticky) border-b border-border bg-background/80 backdrop-blur">
-      <div class="mx-auto flex max-w-3xl items-center gap-3 px-6 py-3">
+    <header class="z-(--z-sticky) border-b border-border bg-card">
+      <div class="mx-auto flex max-w-3xl items-center gap-2.5 px-6 py-2.5">
         <Button variant="ghost" size="icon" title="返回首页" @click="router.push('/')">
           <ArrowLeft class="size-4" />
         </Button>
         <div class="flex items-center gap-2">
           <span :class="cn('size-2 rounded-full bg-plat-' + platform)" />
-          <h1 class="text-lg font-semibold">{{ meta?.name }} · {{ wiz.steps[0] }}</h1>
+          <h1 class="font-display text-lg font-semibold text-foreground">
+            {{ meta?.name }} · {{ wiz.steps[0] }}
+          </h1>
         </div>
         <div class="flex-1" />
         <span class="text-2xs text-muted-foreground tnum">
           Step {{ step + 1 }}/{{ wiz.steps.length }} · {{ wiz.steps[step] }}
         </span>
       </div>
-      <!-- 步骤条 -->
-      <div class="mx-auto flex max-w-3xl items-center gap-1.5 px-6 pb-4">
+
+      <!-- 步骤条三态（v1.1 §5.2）：未来=白底描边 / 当前=主色实心+外环 / 完成=主色实心+对勾 -->
+      <div class="mx-auto flex max-w-3xl items-center gap-1.5 px-6 pb-3">
         <template v-for="(s, i) in wiz.steps" :key="s">
           <div class="flex items-center gap-1.5">
             <span
               :class="
                 cn(
-                  'flex size-5 items-center justify-center rounded-full text-2xs font-semibold transi-feedback',
-                  i < step && 'bg-primary/20 text-primary',
-                  i === step && 'bg-primary text-primary-foreground',
-                  i > step && 'bg-muted text-muted-foreground',
+                  'flex size-5 items-center justify-center rounded-full border text-2xs font-semibold transi-feedback',
+                  i < step && 'border-primary bg-primary text-primary-foreground',
+                  i === step &&
+                    'border-primary bg-primary text-primary-foreground ring-2 ring-primary/16',
+                  i > step && 'border-border-strong bg-card text-faint-foreground',
                 )
               "
             >
-              <CheckCircle2 v-if="i < step" class="size-3" />
+              <Check v-if="i < step" class="size-3" />
               <template v-else>{{ i + 1 }}</template>
             </span>
             <span
               :class="
-                cn('text-2xs', i === step ? 'font-medium text-foreground' : 'text-muted-foreground')
+                cn(
+                  'text-xs',
+                  i === step ? 'font-semibold text-foreground' : 'text-faint-foreground',
+                )
               "
             >
               {{ s }}
             </span>
           </div>
-          <div v-if="i < wiz.steps.length - 1" :class="cn('h-px flex-1', i < step ? 'bg-primary/40' : 'bg-border')" />
+          <div
+            v-if="i < wiz.steps.length - 1"
+            :class="cn('h-px flex-1', i < step ? 'bg-primary/40' : 'bg-border')"
+          />
         </template>
       </div>
     </header>
 
-    <!-- 内容区（滚动，步骤切换 150ms 淡入位移） -->
-    <main class="flex-1 overflow-y-auto">
+    <!-- 内容区（滚动，步骤切换 140ms 淡入） -->
+    <main class="flex-1 overflow-y-auto bg-background">
       <Transition name="step" mode="out-in">
-        <div :key="step" class="mx-auto max-w-3xl space-y-6 p-6">
+        <div :key="step" class="mx-auto max-w-3xl space-y-4 p-6">
           <!-- Step 1：上传素材（三平台差异化首步演示） -->
           <template v-if="step === 0">
             <p class="text-sm text-muted-foreground">{{ wiz.uploadHint }}</p>
             <div
-              class="flex flex-col items-center justify-center gap-3 rounded-xl border-2 border-dashed p-10 transi-feedback"
+              class="flex flex-col items-center justify-center gap-2.5 rounded-[var(--radius-card)] border-[1.5px] border-dashed p-10 shadow-[var(--shadow-inset-top)] transi-feedback"
               :class="
                 dragging
-                  ? 'border-primary bg-primary/5'
-                  : 'border-border hover:border-primary/50 hover:bg-accent/30'
+                  ? 'border-primary bg-primary-soft'
+                  : 'border-border-strong bg-card hover:border-border-hover'
               "
               @dragover.prevent="dragging = true"
               @dragleave="dragging = false"
               @drop.prevent="onDrop"
             >
-              <div class="flex size-12 items-center justify-center rounded-full bg-muted/60">
-                <Upload class="size-5 text-muted-foreground" />
+              <!-- 中心图标：44px 方形 / 8px 圆角 / 1px 描边 -->
+              <div
+                class="flex size-11 items-center justify-center rounded-[var(--radius-menu)] border border-border bg-background"
+              >
+                <Upload class="size-5 text-faint-foreground" />
               </div>
-              <p class="text-sm font-medium">拖拽文件到这里，或点击选择</p>
-              <p class="text-2xs text-muted-foreground">支持 wav / mp3 / m4a / mp4 / mkv（自动提音轨）</p>
-              <label class="cursor-pointer">
-                <span
-                  class="inline-flex h-9 items-center rounded-lg border border-border px-4 text-sm transi-feedback hover:bg-accent"
-                >
+              <p class="text-sm font-medium text-foreground">拖拽文件到这里，或点击选择</p>
+              <p class="text-2xs text-faint-foreground">
+                支持 wav / mp3 / m4a / mp4 / mkv（自动提音轨）
+              </p>
+              <label class="mt-1 cursor-pointer">
+                <span class="inline-flex h-8 items-center rounded-[var(--radius-control)] border border-input bg-card px-3 text-sm text-foreground shadow-[var(--shadow-control)] transi-feedback hover:border-border-hover hover:bg-accent-subtle">
                   选择文件
                 </span>
                 <input type="file" multiple accept="audio/*,video/*" class="hidden" @change="onPick" />
@@ -153,10 +166,10 @@ function next() {
               <div
                 v-for="(f, i) in files"
                 :key="f.name"
-                class="flex items-center gap-3 rounded-lg border border-border bg-card px-3 py-2"
+                class="flex h-10 items-center gap-3 rounded-[var(--radius-card)] border border-border bg-card px-3"
               >
                 <FileAudio2 class="size-4 shrink-0 text-plat-offline" />
-                <span class="min-w-0 flex-1 truncate text-sm">{{ f.name }}</span>
+                <span class="min-w-0 flex-1 truncate text-sm text-foreground">{{ f.name }}</span>
                 <span class="text-2xs text-muted-foreground tnum">{{ f.size }}</span>
                 <Badge v-if="i < 2" variant="success">体检通过</Badge>
                 <Badge v-else-if="i === 2" variant="warning">
@@ -169,12 +182,16 @@ function next() {
 
           <!-- 后续步骤占位（各平台适配器元数据驱动渲染） -->
           <template v-else>
-            <div class="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border p-16 text-center">
-              <div class="flex size-12 items-center justify-center rounded-full bg-muted/60">
-                <Loader2 class="size-5 text-muted-foreground" />
+            <div
+              class="flex flex-col items-center justify-center gap-2.5 rounded-[var(--radius-card)] border border-dashed border-border-strong bg-card p-14 text-center"
+            >
+              <div
+                class="flex size-11 items-center justify-center rounded-[var(--radius-menu)] border border-border bg-background"
+              >
+                <Loader2 class="size-5 text-faint-foreground" />
               </div>
-              <p class="text-sm font-medium">{{ wiz.steps[step] }}</p>
-              <p class="max-w-sm text-2xs text-muted-foreground">
+              <p class="text-sm font-medium text-foreground">{{ wiz.steps[step] }}</p>
+              <p class="max-w-sm text-2xs text-faint-foreground">
                 此步骤由「{{ meta?.name }}」适配器的 wizardSteps 元数据驱动渲染 —— 接入 aggregator_svc 后替换为真实交互。
               </p>
             </div>
@@ -184,8 +201,8 @@ function next() {
     </main>
 
     <!-- 吸底操作栏（§4.2 主按钮唯一） -->
-    <footer class="border-t border-border bg-background/80 backdrop-blur">
-      <div class="mx-auto flex max-w-3xl items-center justify-between px-6 py-3">
+    <footer class="border-t border-border bg-card">
+      <div class="mx-auto flex max-w-3xl items-center justify-between px-6 py-2.5">
         <Button variant="outline" :disabled="isFirst" @click="step--">
           <ArrowLeft class="size-4" /> 上一步
         </Button>
@@ -198,17 +215,13 @@ function next() {
 </template>
 
 <style scoped>
-/* 步骤切换：150ms 淡入位移（§4.2 translate-y-1 → 0） */
+/* 步骤切换：仅 140ms 透明度（v1.1 §5.2 删除位移） */
 .step-enter-active,
 .step-leave-active {
-  transition: all 150ms ease-out;
+  transition: opacity 140ms cubic-bezier(0.2, 0, 0, 1);
 }
-.step-enter-from {
-  opacity: 0;
-  transform: translateY(4px);
-}
+.step-enter-from,
 .step-leave-to {
   opacity: 0;
-  transform: translateY(-4px);
 }
 </style>
