@@ -10,9 +10,10 @@ const store = useAppStore();
 const route = useRoute();
 
 const visible = computed(() => {
-  // 向导页隐藏（§2 v-if 按路由元信息挂载）
-  const hidden = route.meta.hideInspector === true;
-  return store.inspectorOpen && !hidden;
+  // 向导页隐藏（§2 按路由元信息挂载）
+  // 注：页面自带右栏时由骨架层 App.vue 决定不挂载，此处不感知，避免连页面自己的实例一起隐藏
+  if (route.meta.hideInspector === true) return false;
+  return store.inspectorOpen;
 });
 </script>
 

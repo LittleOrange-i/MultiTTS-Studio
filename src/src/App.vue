@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted } from "vue";
+import { onMounted, computed } from "vue";
+import { useRoute } from "vue-router";
 import { useAppStore } from "@/stores/app";
 import AppTitleBar from "@/components/layout/AppTitleBar.vue";
 import AppSidebar from "@/components/layout/AppSidebar.vue";
@@ -13,6 +14,10 @@ import { useGlobalShortcuts } from "@/composables/useGlobalShortcuts";
  * v1.1：四层灰阶底座由各骨架组件自带（window / sidebar / background / card） */
 const store = useAppStore();
 useGlobalShortcuts();
+
+/** 页面自带右栏内容时不重复挂载骨架检查器，避免出现两个 300px 面板 */
+const route = useRoute();
+const showShellInspector = computed(() => route.meta.ownInspector !== true);
 
 onMounted(() => {
   document.documentElement.classList.toggle("light", store.theme === "light");
@@ -35,7 +40,7 @@ onMounted(() => {
         </router-view>
       </main>
 
-      <AppInspector>
+      <AppInspector v-if="showShellInspector">
         <slot name="inspector" />
       </AppInspector>
     </div>

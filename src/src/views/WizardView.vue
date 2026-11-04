@@ -71,7 +71,7 @@ function next() {
 <template>
   <div class="flex h-full flex-col">
     <!-- 吸顶：返回 + 标题 + 步骤条（z-20，§4.2） -->
-    <header class="z-(--z-sticky) border-b border-border bg-card">
+    <header class="z-(--z-sticky) border-b border-border bg-background">
       <div class="mx-auto flex max-w-3xl items-center gap-2.5 px-6 py-2.5">
         <Button variant="ghost" size="icon" title="返回首页" @click="router.push('/')">
           <ArrowLeft class="size-4" />
@@ -126,7 +126,7 @@ function next() {
     </header>
 
     <!-- 内容区（滚动，步骤切换 140ms 淡入） -->
-    <main class="flex-1 overflow-y-auto bg-background">
+    <main class="flex-1 overflow-y-auto">
       <Transition name="step" mode="out-in">
         <div :key="step" class="mx-auto max-w-3xl space-y-4 p-6">
           <!-- Step 1：上传素材（三平台差异化首步演示） -->
@@ -201,7 +201,7 @@ function next() {
     </main>
 
     <!-- 吸底操作栏（§4.2 主按钮唯一） -->
-    <footer class="border-t border-border bg-card">
+    <footer class="border-t border-border bg-background">
       <div class="mx-auto flex max-w-3xl items-center justify-between px-6 py-2.5">
         <Button variant="outline" :disabled="isFirst" @click="step--">
           <ArrowLeft class="size-4" /> 上一步
