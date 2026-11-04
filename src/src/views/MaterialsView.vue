@@ -7,8 +7,8 @@ import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
 import AppInspector from "@/components/layout/AppInspector.vue";
 
-/** §4.4 素材库：36px 行高密集列表 + 搜索/筛选 + 批量操作
- * （虚拟滚动 @tanstack/vue-virtual 于万级数据时接入，当前 mock 展示规格） */
+/** §4.4 素材库（v1.1 §5.4）：36px 行高密集列表 + 搜索/筛选 + 批量操作
+ * 表头带底色、行 hover 实底、删除键行 hover 才显示（桌面表格惯例） */
 const store = useAppStore();
 const q = ref("");
 
@@ -39,9 +39,9 @@ const filtered = () => (q.value ? rows.value.filter((r) => r.name.includes(q.val
   <div class="flex h-full">
     <main class="flex-1 overflow-y-auto">
       <div class="mx-auto max-w-3xl space-y-4 p-6">
-        <header class="flex items-center justify-between">
-          <div>
-            <h1 class="text-xl font-semibold">素材库</h1>
+        <header class="flex items-start justify-between gap-4">
+          <div class="space-y-1">
+            <h1 class="font-display text-display font-semibold text-foreground">素材库</h1>
             <p class="text-xs text-muted-foreground">所有平台的素材资产共用一处</p>
           </div>
           <Button>
@@ -52,34 +52,36 @@ const filtered = () => (q.value ? rows.value.filter((r) => r.name.includes(q.val
         <!-- 工具栏：搜索 ⌘F + 筛选 chips（§4.4） -->
         <div class="flex items-center gap-2">
           <div class="relative flex-1">
-            <Search class="absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Search class="absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-faint-foreground" />
             <Input v-model="q" placeholder="搜索素材… （⌘F）" class="pl-8" />
           </div>
           <Badge variant="secondary">全部 {{ rows.length }}</Badge>
           <Badge variant="success">就绪 {{ rows.filter((r) => r.status === 'ready').length }}</Badge>
         </div>
 
-        <!-- 密集表格：36px 行高、hover accent、无斑马纹（§4.4） -->
-        <div class="overflow-hidden rounded-xl border border-border bg-card shadow-[var(--shadow-card)]">
+        <!-- 密集表格：36px 行高、hover 实底、无斑马纹（§4.4） -->
+        <div
+          class="overflow-hidden rounded-[var(--radius-card)] border border-border bg-card shadow-[var(--shadow-card)]"
+        >
           <table class="w-full text-sm">
             <thead>
-              <tr class="border-b border-border text-left text-2xs text-muted-foreground">
-                <th class="px-3 py-2 font-medium">文件名</th>
-                <th class="px-3 py-2 font-medium">时长</th>
-                <th class="px-3 py-2 font-medium">大小</th>
-                <th class="px-3 py-2 font-medium">体检</th>
-                <th class="w-10 px-3 py-2"></th>
+              <tr class="h-8 border-b border-border bg-background text-left">
+                <th class="px-3 text-2xs font-semibold text-muted-foreground">文件名</th>
+                <th class="px-3 text-2xs font-semibold text-muted-foreground">时长</th>
+                <th class="px-3 text-2xs font-semibold text-muted-foreground">大小</th>
+                <th class="px-3 text-2xs font-semibold text-muted-foreground">体检</th>
+                <th class="w-10 px-3"></th>
               </tr>
             </thead>
             <tbody>
               <tr
                 v-for="r in filtered()"
                 :key="r.name"
-                class="h-9 border-b border-border/50 transi-feedback last:border-0 hover:bg-accent/50"
+                class="group h-9 border-b border-border-subtle transi-fast last:border-0 hover:bg-accent-subtle"
               >
                 <td class="flex items-center gap-2 px-3">
-                  <FileAudio2 class="size-3.5 shrink-0 text-muted-foreground" />
-                  <span class="truncate">{{ r.name }}</span>
+                  <FileAudio2 class="size-3.5 shrink-0 text-faint-foreground" />
+                  <span class="truncate text-foreground">{{ r.name }}</span>
                 </td>
                 <td class="px-3 text-muted-foreground tnum">{{ r.duration }}</td>
                 <td class="px-3 text-muted-foreground tnum">{{ r.size }}</td>
@@ -89,8 +91,9 @@ const filtered = () => (q.value ? rows.value.filter((r) => r.name.includes(q.val
                   </Badge>
                 </td>
                 <td class="px-3">
+                  <!-- 删除键：默认隐藏，行 hover 才出现 -->
                   <button
-                    class="text-muted-foreground/50 transi-feedback hover:text-destructive"
+                    class="text-faint-foreground opacity-0 transi-fast hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100"
                     title="删除"
                   >
                     <Trash2 class="size-3.5" />
@@ -101,9 +104,11 @@ const filtered = () => (q.value ? rows.value.filter((r) => r.name.includes(q.val
           </table>
 
           <!-- 空状态（§5：插图 + 一句话 + 主行动） -->
-          <div v-if="!filtered().length" class="flex flex-col items-center gap-3 py-16">
-            <div class="flex size-12 items-center justify-center rounded-full bg-muted/60">
-              <FileAudio2 class="size-5 text-muted-foreground" />
+          <div v-if="!filtered().length" class="flex flex-col items-center gap-3 py-14">
+            <div
+              class="flex size-11 items-center justify-center rounded-[var(--radius-menu)] border border-border bg-background"
+            >
+              <FileAudio2 class="size-5 text-faint-foreground" />
             </div>
             <p class="text-sm text-muted-foreground">还没有素材 —— 上传一段声音开始</p>
             <Button size="sm"><Upload class="size-3.5" /> 上传素材</Button>
@@ -114,10 +119,16 @@ const filtered = () => (q.value ? rows.value.filter((r) => r.name.includes(q.val
 
     <AppInspector>
       <section class="space-y-2">
-        <div class="text-sm font-medium">素材体检报告</div>
-        <div class="rounded-lg border border-border bg-card p-3 text-xs text-muted-foreground">
-          选择一行素材查看体检详情（底噪/削波/切片建议）。<br />
-          <span class="text-2xs">所有结论都是人话，不会出现 SNR 这类术语。</span>
+        <div class="border-b border-border pb-2 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
+          素材体检报告
+        </div>
+        <div
+          class="rounded-[var(--radius-card)] border border-border bg-card p-3 text-xs text-muted-foreground shadow-[var(--shadow-card)]"
+        >
+          选择一行素材查看体检详情（底噪/削波/切片建议）。
+          <div class="mt-1.5 text-2xs text-faint-foreground">
+            所有结论都是人话，不会出现 SNR 这类术语。
+          </div>
         </div>
       </section>
     </AppInspector>

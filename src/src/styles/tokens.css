@@ -1,60 +1,112 @@
 @import "tailwindcss";
 
 /* ============================================================
-   MultiTTS-Studio Design Tokens（UI 设计方案 §1）
-   双轨制：暗色优先 + 亮色跟随系统；语义色 + 平台专属色
+   MultiTTS-Studio Design Tokens（UI 设计方案 v1.1 §2）
+   主推浅色（Windows 原生生产力工具风）；.dark 为保底暗色
    规则：组件代码只允许语义类，换主题只动此文件
    ============================================================ */
 
 @theme {
-  /* ── 语义色（暗色为默认主题，oklch）── */
-  --color-background: oklch(0.145 0 0);
-  --color-foreground: oklch(0.985 0 0);
-  --color-card: oklch(0.185 0 0);
-  --color-card-foreground: oklch(0.985 0 0);
-  --color-popover: oklch(0.185 0 0);
-  --color-popover-foreground: oklch(0.985 0 0);
-  --color-muted: oklch(0.268 0 0);
-  --color-muted-foreground: oklch(0.709 0 0);
-  --color-border: oklch(1 0 0 / 12%);
-  --color-input: oklch(1 0 0 / 15%);
-  --color-ring: oklch(0.696 0.17 162.48);
-  --color-primary: oklch(0.696 0.17 162.48); /* 翡翠绿：声音/声波意象 */
-  --color-primary-foreground: oklch(0.985 0 0);
-  --color-destructive: oklch(0.577 0.245 27.325);
-  --color-destructive-foreground: oklch(0.985 0 0);
-  --color-accent: oklch(0.274 0 0);
-  --color-accent-foreground: oklch(0.985 0 0);
+  /* ── 四层灰阶底座（§2.1）：标题栏 < 侧栏 < 内容区 < 卡片 ── */
+  --color-window: #ebebeb;
+  --color-sidebar: #f0f0f0;
+  --color-background: #f5f5f5;
+  --color-card: #ffffff;
+  --color-card-foreground: #1b1b1b;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #1b1b1b;
 
-  /* ── 平台专属色（徽标/卡片顶条/进度条）── */
-  --color-plat-offline: oklch(0.696 0.17 162.48); /* 离线包·翡翠 */
-  --color-plat-gsv: oklch(0.702 0.183 293.541); /* GSV·紫罗兰 */
-  --color-plat-index: oklch(0.746 0.16 232.661); /* IndexTTS·天蓝 */
-  --color-plat-breeze: oklch(0.795 0.184 86.047); /* Breeze·琥珀 */
+  /* ── 文本三级（§2.3）：主 ≥13:1 / 次 ≥7:1 / 弱灰 ≤15% 面积 ── */
+  --color-foreground: #1b1b1b;
+  --color-muted-foreground: #525252;
+  --color-faint-foreground: #6e6e6e;
 
-  /* ── 状态色 ── */
-  --color-success: oklch(0.765 0.177 163.223);
-  --color-warning: oklch(0.828 0.189 84.429);
-  --color-danger: oklch(0.577 0.245 27.325);
+  /* ── 描边三档（§2.2）── */
+  --color-border: #dcdcdc;
+  --color-border-strong: #c9c9c9;
+  --color-border-subtle: #eaeaea;
+  --color-border-hover: #b5b5b5;
+  --color-input: #c9c9c9;
 
-  /* ── 圆角/阴影语言 ── */
-  --radius-lg: 0.5rem;
-  --radius-xl: 0.75rem;
-  --radius-2xl: 1rem;
-  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3), 0 8px 24px rgb(0 0 0 / 0.25);
-  --shadow-pop: 0 4px 12px rgb(0 0 0 / 0.4), 0 16px 48px rgb(0 0 0 / 0.35);
+  /* ── 主色（§2.4）：深翡翠，非荧光 ── */
+  --color-primary: #0f6b52;
+  --color-primary-hover: #0b5a45;
+  --color-primary-active: #084838;
+  --color-primary-soft: #e7f2ee;
+  --color-primary-foreground: #ffffff;
+  --color-ring: #0f6b52;
 
-  /* ── 字号阶梯（紧凑桌面应用）── */
-  --text-2xs: 0.6875rem;
-  --text-xs: 0.75rem;
-  --text-sm: 0.8125rem;
-  --text-base: 0.875rem;
-  --text-lg: 1rem;
-  --text-xl: 1.125rem;
-  --text-display: 1.5rem;
-  --text-hero: 2rem;
+  /* ── 中性交互底（§2.4）：必须有底色，不能只变色 ── */
+  --color-accent: #e6e6e6;
+  --color-accent-subtle: #f5f5f5;
+  --color-accent-foreground: #1b1b1b;
+  --color-muted: #f0f0f0;
 
-  /* ── z-index 八档语义层（§3 硬规则：禁裸写 z-[999]）── */
+  /* ── 状态色（§2.4 + §4.1 徽标淡底/描边）── */
+  --color-success: #0f6b52;
+  --color-success-soft: #e7f2ee;
+  --color-success-line: #b9d9cd;
+  --color-warning: #8a5a00;
+  --color-warning-soft: #fbf0dc;
+  --color-warning-line: #e3c58a;
+  --color-destructive: #b42318;
+  --color-destructive-hover: #9a1b12;
+  --color-destructive-active: #821209;
+  --color-destructive-foreground: #ffffff;
+  --color-destructive-soft: #fbeae8;
+  --color-destructive-line: #e9b7b1;
+  --color-danger: #b42318;
+
+  /* ── 平台专属色（§2.5）：降饱和压明度，仅色条/图标/徽标文字 ── */
+  --color-plat-offline: #0f6b52;
+  --color-plat-gsv: #5a4a9e;
+  --color-plat-index: #16699b;
+  --color-plat-breeze: #9a6a00;
+
+  /* ── 圆角四档（§2.6）：禁止非圆形元素使用 rounded-full ── */
+  --radius-chip: 4px;
+  --radius-control: 6px;
+  --radius-menu: 8px;
+  --radius-card: 10px;
+  /* 兼容映射：历史 rounded-lg/xl 收口到同一档位，不再产生大圆角 */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 6px;
+  --radius-xl: 10px;
+  --radius-2xl: 10px;
+  --radius-3xl: 12px;
+
+  /* ── 阴影（§2.7）：双层 + 顶部内高光，禁单层极淡 ── */
+  --shadow-card:
+    0 1px 1px rgb(0 0 0 / 0.04), 0 2px 6px rgb(0 0 0 / 0.06),
+    inset 0 1px 0 rgb(255 255 255 / 0.9);
+  --shadow-raised:
+    0 1px 2px rgb(0 0 0 / 0.05), 0 4px 12px rgb(0 0 0 / 0.1),
+    inset 0 1px 0 rgb(255 255 255 / 0.9);
+  --shadow-pop: 0 2px 4px rgb(0 0 0 / 0.08), 0 8px 24px rgb(0 0 0 / 0.14);
+  --shadow-control:
+    0 1px 1px rgb(0 0 0 / 0.05), inset 0 1px 0 rgb(255 255 255 / 0.75);
+  --shadow-inset-top: inset 0 1px 0 rgb(255 255 255 / 0.9);
+
+  /* ── 字号阶梯（§2.8）：收小 + 行高收紧 ── */
+  --text-2xs: 11px;
+  --text-2xs--line-height: 14px;
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 13px;
+  --text-sm--line-height: 18px;
+  --text-base: 14px;
+  --text-base--line-height: 20px;
+  --text-lg: 16px;
+  --text-lg--line-height: 22px;
+  --text-xl: 18px;
+  --text-xl--line-height: 24px;
+  --text-display: 20px;
+  --text-display--line-height: 26px;
+  --text-hero: 26px;
+  --text-hero--line-height: 32px;
+
+  /* ── z-index 八档语义层（沿用 v1.0 §3：禁裸写 z-[999]）── */
   --z-base: 0;
   --z-content: 10;
   --z-sticky: 20;
@@ -65,39 +117,89 @@
   --z-cmdk: 70;
   --z-tooltip: 80;
 
-  /* ── 字体栈：Inter + 中文系统回退（§6.3）── */
-  --font-sans: "Inter", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-  --font-mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+  /* ── 字体栈（§2.8）：系统栈优先，去 Inter ── */
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",
+    "Microsoft YaHei", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI",
+    "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, "Courier New", monospace;
 }
 
 /* ============================================================
-   亮色主题（跟随系统 .light 类切换）
+   暗色主题（保底可用，非主推）：1px 亮边 + 内高光 + 深外阴影
    ============================================================ */
-.light {
-  --color-background: oklch(0.985 0 0);
-  --color-foreground: oklch(0.205 0 0);
-  --color-card: oklch(1 0 0);
-  --color-card-foreground: oklch(0.205 0 0);
-  --color-popover: oklch(1 0 0);
-  --color-popover-foreground: oklch(0.205 0 0);
-  --color-muted: oklch(0.955 0 0);
-  --color-muted-foreground: oklch(0.536 0 0);
-  --color-border: oklch(0.9 0 0);
-  --color-input: oklch(0.9 0 0);
-  --color-ring: oklch(0.596 0.145 163.225);
-  --color-primary: oklch(0.596 0.145 163.225);
-  --color-primary-foreground: oklch(0.985 0 0);
-  --color-destructive: oklch(0.577 0.245 27.325);
-  --color-destructive-foreground: oklch(0.985 0 0);
-  --color-accent: oklch(0.945 0 0);
-  --color-accent-foreground: oklch(0.205 0 0);
-  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.06), 0 8px 24px rgb(0 0 0 / 0.08);
-  --shadow-pop: 0 4px 12px rgb(0 0 0 / 0.1), 0 16px 48px rgb(0 0 0 / 0.12);
+.dark {
+  --color-window: #141414;
+  --color-sidebar: #181818;
+  --color-background: #1c1c1c;
+  --color-card: #232323;
+  --color-card-foreground: #f2f2f2;
+  --color-popover: #2a2a2a;
+  --color-popover-foreground: #f2f2f2;
+
+  --color-foreground: #f2f2f2;
+  --color-muted-foreground: #b0b0b0;
+  --color-faint-foreground: #8f8f8f;
+
+  --color-border: #3a3a3a;
+  --color-border-strong: #4a4a4a;
+  --color-border-subtle: #2e2e2e;
+  --color-border-hover: #5a5a5a;
+  --color-input: #4a4a4a;
+
+  --color-primary: #2e9e7c;
+  --color-primary-hover: #35af8b;
+  --color-primary-active: #27906f;
+  --color-primary-soft: #1e3a31;
+  --color-primary-foreground: #ffffff;
+  --color-ring: #2e9e7c;
+
+  --color-accent: #2a2a2a;
+  --color-accent-subtle: #232323;
+  --color-accent-foreground: #f2f2f2;
+  --color-muted: #262626;
+
+  --color-success: #4fb894;
+  --color-success-soft: #1e3a31;
+  --color-success-line: #2c5a4b;
+  --color-warning: #d9a441;
+  --color-warning-soft: #33280f;
+  --color-warning-line: #5a4718;
+  --color-destructive: #e8897f;
+  --color-destructive-hover: #f09c93;
+  --color-destructive-active: #d0746b;
+  --color-destructive-soft: #3a1f1c;
+  --color-destructive-line: #5c2f2a;
+  --color-danger: #e8897f;
+
+  --color-plat-offline: #35b18e;
+  --color-plat-gsv: #9b8ada;
+  --color-plat-index: #4fa3d1;
+  --color-plat-breeze: #d9a441;
+
+  --shadow-card:
+    0 1px 2px rgb(0 0 0 / 0.5), inset 0 1px 0 rgb(255 255 255 / 0.05);
+  --shadow-raised:
+    0 2px 6px rgb(0 0 0 / 0.55), inset 0 1px 0 rgb(255 255 255 / 0.07);
+  --shadow-pop:
+    0 4px 10px rgb(0 0 0 / 0.55), 0 12px 32px rgb(0 0 0 / 0.45),
+    inset 0 1px 0 rgb(255 255 255 / 0.06);
+  --shadow-control:
+    0 1px 1px rgb(0 0 0 / 0.35), inset 0 1px 0 rgb(255 255 255 / 0.05);
+  --shadow-inset-top: inset 0 1px 0 rgb(255 255 255 / 0.05);
 }
 
 /* ============================================================
-   全局基座（§6 Tauri 集成要点）
+   全局基座（v1.1 §2.9 / §6.1）
    ============================================================ */
+:root {
+  --dur-fast: 100ms;
+  --dur-base: 140ms;
+  --dur-layer: 160ms;
+  /* Fluent 标准缓动：无回弹、无过冲 */
+  --ease-fluent: cubic-bezier(0.2, 0, 0, 1);
+}
+
 html,
 body,
 #app {
@@ -110,41 +212,61 @@ body {
   background: var(--color-background);
   color: var(--color-foreground);
   font-size: var(--text-base);
+  line-height: 1.4;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
 
-/* 滚动条：6px 半透明、hover 加深（§6.4） */
+/* 滚动条：12px Windows 原生（§6.1），替代 6px 网页细线 */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 12px;
+  height: 12px;
 }
 ::-webkit-scrollbar-track {
-  background: transparent;
+  background: var(--color-sidebar);
+}
+::-webkit-scrollbar-corner {
+  background: var(--color-sidebar);
 }
 ::-webkit-scrollbar-thumb {
-  background: color-mix(in oklab, var(--color-muted-foreground) 35%, transparent);
-  border-radius: 3px;
+  background: var(--color-border-strong);
+  border: 2px solid transparent; /* 两端 2px 内缩，形成原生滑块留白 */
+  border-radius: 6px;
+  background-clip: padding-box;
+  box-shadow: inset 0 0 0 1px var(--color-border-hover);
+  min-height: 32px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in oklab, var(--color-muted-foreground) 60%, transparent);
+  background: var(--color-border-hover);
+}
+::-webkit-scrollbar-thumb:active {
+  background: var(--color-faint-foreground);
 }
 
-/* 焦点环（§5 无障碍不可关） */
+/* 焦点环（§6.4）：2px 实线贴边，不用 2px 外扩的漂浮环 */
 :focus-visible {
   outline: 2px solid var(--color-ring);
-  outline-offset: 2px;
+  outline-offset: 0;
 }
 
-/* 数字表格（§0 字体决策） */
+/* 数字表格（§2.8 字体决策） */
 .tnum {
   font-variant-numeric: tabular-nums;
 }
 
-/* 动效基线：150-200ms ease-out（§5） */
+/* 动效基线（§2.9）：只过渡颜色/描边/阴影/透明度，杜绝布局位移 */
 .transi-feedback {
-  transition: all 150ms ease-out;
+  transition-property: background-color, border-color, color, box-shadow, opacity;
+  transition-duration: var(--dur-base);
+  transition-timing-function: var(--ease-fluent);
+}
+.transi-fast {
+  transition-property: background-color, border-color, color, box-shadow, opacity;
+  transition-duration: var(--dur-fast);
+  transition-timing-function: var(--ease-fluent);
 }
 .transi-page {
-  transition: all 200ms ease-out;
+  transition-property: opacity;
+  transition-duration: var(--dur-base);
+  transition-timing-function: var(--ease-fluent);
 }

@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { Play, Pause } from "lucide-vue-next";
 import { useAppStore, type Platform } from "@/stores/app";
 import { cn } from "@/lib/utils";
 
-/** L3 业务层 · VoiceAssetCard（§3 业务组件清单）
- * 音色资产卡：头像/名称/平台徽标/试听按钮 */
+/** L3 业务层 · VoiceAssetCard（v1.1 §5.4）
+ * 音色资产卡：头像/名称/平台徽标/试听按钮
+ * 头像改白底 + 平台色描边；试听按钮 28×28 / 6px 圆角；去上浮动画 */
 const props = defineProps<{
   voice: { id: string; name: string; platform: Platform; quality: string };
 }>();
@@ -25,18 +26,16 @@ const platName = computed(
 const platColor = computed(
   () =>
     ({
-      offline: "text-plat-offline bg-plat-offline/10",
-      gsv: "text-plat-gsv bg-plat-gsv/10",
-      index: "text-plat-index bg-plat-index/10",
-      breeze: "text-plat-breeze bg-plat-breeze/10",
+      offline: "text-plat-offline border-plat-offline/40",
+      gsv: "text-plat-gsv border-plat-gsv/40",
+      index: "text-plat-index border-plat-index/40",
+      breeze: "text-plat-breeze border-plat-breeze/40",
     })[props.voice.platform],
 );
 
-const playing = computed(() => playingId.value === props.voice.id);
-const playingId = computed(() => store.training.active ? "" : localPlaying.value);
-
-import { ref } from "vue";
 const localPlaying = ref("");
+
+const playing = computed(() => store.training.active ? "" : localPlaying.value === props.voice.id);
 
 function togglePlay() {
   localPlaying.value = localPlaying.value === props.voice.id ? "" : props.voice.id;
@@ -46,14 +45,15 @@ function togglePlay() {
 
 <template>
   <div
-    class="group flex flex-col gap-2 rounded-xl border border-border bg-card p-3 shadow-[var(--shadow-card)] transi-feedback hover:-translate-y-0.5 hover:shadow-[var(--shadow-pop)]"
+    class="group flex flex-col gap-2 rounded-[var(--radius-card)] border border-border bg-card p-3 shadow-[var(--shadow-card)] transi-feedback hover:border-[#c4c4c4] hover:shadow-[var(--shadow-raised)]"
   >
     <!-- 头像 + 名称 + 平台徽标 -->
-    <div class="flex items-center gap-3">
+    <div class="flex items-center gap-2.5">
+      <!-- 头像：白底 + 1px 平台色描边 + 平台色文字（替代纯色填充圆） -->
       <div
         :class="
           cn(
-            'flex size-10 items-center justify-center rounded-full text-sm font-semibold text-primary-foreground',
+            'flex size-9 shrink-0 items-center justify-center rounded-full border bg-card text-sm font-semibold',
             platColor,
           )
         "
@@ -61,16 +61,17 @@ function togglePlay() {
         {{ voice.name.slice(0, 1) }}
       </div>
       <div class="min-w-0 flex-1">
-        <div class="truncate text-sm font-medium">{{ voice.name }}</div>
-        <div class="flex items-center gap-1.5 text-2xs text-muted-foreground">
-          <span :class="cn('rounded px-1 py-0.5 font-medium', platColor)">{{ platName }}</span>
-          <span>质量 {{ voice.quality }}</span>
+        <div class="truncate text-sm font-medium text-foreground">{{ voice.name }}</div>
+        <div class="flex items-center gap-1.5 text-2xs">
+          <span :class="cn('font-medium', platColor.split(' ')[0])">{{ platName }}</span>
+          <span class="h-2.5 w-px bg-border" aria-hidden="true" />
+          <span class="text-faint-foreground">质量 {{ voice.quality }}</span>
         </div>
       </div>
 
-      <!-- 试听按钮 -->
+      <!-- 试听按钮：28×28 / 6px 圆角 -->
       <button
-        class="inline-flex size-8 shrink-0 items-center justify-center rounded-full border border-border text-muted-foreground transi-feedback hover:bg-accent hover:text-accent-foreground"
+        class="inline-flex size-7 shrink-0 items-center justify-center rounded-[var(--radius-control)] border border-border-strong bg-card text-muted-foreground shadow-[var(--shadow-control)] transi-feedback hover:border-border-hover hover:bg-accent-subtle hover:text-foreground active:translate-y-px active:shadow-none"
         :title="playing ? '暂停' : '试听'"
         @click="togglePlay"
       >
@@ -78,12 +79,12 @@ function togglePlay() {
       </button>
     </div>
 
-    <!-- 声波动画（播放态） -->
+    <!-- 声波动画（播放态，平台色 60%） -->
     <div v-if="playing" class="flex h-4 items-end gap-0.5 px-1" aria-hidden="true">
       <span
         v-for="i in 24"
         :key="i"
-        class="w-0.5 rounded-full bg-plat-offline/70"
+        class="w-0.5 rounded-full bg-plat-offline/60"
         :style="{
           height: `${6 + Math.abs(Math.sin(i * 1.7)) * 10}px`,
           animation: `pulse 900ms ease-in-out ${i * 60}ms infinite alternate`,

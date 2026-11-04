@@ -1,6 +1,6 @@
 /**
- * 主题应用 composable：暗色默认；.light 类切换（§0 主题决策）
- * Tauri 集成（§6.2）：同步原生窗口主题，避免亮色系统下标题栏突兀
+ * 主题应用 composable（UI 设计方案 v1.1 §2 / §6.2）
+ * 浅色为主推、暗色保底；同步原生窗口主题避免标题栏突兀
  */
 import { watchEffect } from "vue";
 import { useAppStore } from "@/stores/app";

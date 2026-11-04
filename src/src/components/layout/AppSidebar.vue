@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { useRoute, useRouter } from "vue-router";
+import { useRoute } from "vue-router";
 import {
   Home,
   Package,
@@ -17,12 +17,12 @@ import { useAppStore, PLATFORMS, type Platform } from "@/stores/app";
 import Tooltip from "@/components/ui/Tooltip.vue";
 import { cn } from "@/lib/utils";
 
-/** L2 骨架层 · AppSidebar（§2 ②）
- * 232px 可折叠→64px（只显图标+tooltip）；
+/** L2 骨架层 · AppSidebar（v1.1 §3.2）
+ * 232px 可折叠→64px；#F0F0F0 实底
+ * 选中态：白底 + 1px 描边 + 左侧 3px 主色指示条 + 600 字重
  * 底部平台状态迷你仪表（GPU/显存/磁盘） */
 const store = useAppStore();
 const route = useRoute();
-const router = useRouter();
 
 const nav = [
   { label: "首页", icon: Home, to: "/" },
@@ -50,13 +50,13 @@ function isActive(item: (typeof nav)[number]) {
 
 <template>
   <aside
-    class="z-(--z-fixed-col) flex shrink-0 flex-col border-r border-border bg-background transi-feedback"
+    class="z-(--z-fixed-col) flex shrink-0 flex-col border-r border-border bg-sidebar transi-feedback"
     :class="store.sidebarCollapsed ? 'w-16' : 'w-[232px]'"
   >
     <!-- 折叠开关 -->
     <div class="flex h-10 items-center px-2">
       <button
-        class="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transi-feedback hover:bg-accent hover:text-accent-foreground"
+        class="inline-flex size-7 items-center justify-center rounded-[var(--radius-control)] text-muted-foreground transi-fast hover:bg-accent hover:text-foreground active:bg-accent"
         :title="store.sidebarCollapsed ? '展开侧栏' : '收起侧栏'"
         @click="store.sidebarCollapsed = !store.sidebarCollapsed"
       >
@@ -65,22 +65,33 @@ function isActive(item: (typeof nav)[number]) {
       </button>
     </div>
 
-    <!-- 导航 -->
+    <!-- 导航（项高 32px / 6px 圆角，v1.1 §3.2） -->
     <nav class="flex-1 space-y-0.5 px-2" aria-label="主导航">
       <template v-for="item in nav" :key="item.label">
         <Tooltip :content="item.label" side="right" :class="'w-full'">
           <router-link
             :to="item.to"
-            class="flex h-8 items-center gap-2.5 rounded-md px-2 text-sm text-muted-foreground transi-feedback hover:bg-accent hover:text-accent-foreground"
+            class="relative flex h-8 items-center gap-2.5 rounded-[var(--radius-control)] border px-2 text-sm transi-feedback"
             :class="
               cn(
-                isActive(item) &&
-                  'bg-accent/60 font-medium text-accent-foreground hover:bg-accent',
+                isActive(item)
+                  ? 'border-border bg-card font-semibold text-foreground shadow-[var(--shadow-control)]'
+                  : 'border-transparent text-muted-foreground hover:bg-accent hover:text-foreground',
                 store.sidebarCollapsed && 'justify-center px-0',
               )
             "
           >
-            <component :is="item.icon" class="size-4 shrink-0" />
+            <!-- 选中态左侧 3px 主色指示条 -->
+            <span
+              v-if="isActive(item)"
+              class="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-[2px] bg-primary"
+              aria-hidden="true"
+            />
+            <component
+              :is="item.icon"
+              class="size-4 shrink-0"
+              :class="isActive(item) ? 'text-primary' : 'text-faint-foreground'"
+            />
             <span v-if="!store.sidebarCollapsed">{{ item.label }}</span>
           </router-link>
         </Tooltip>
@@ -88,10 +99,10 @@ function isActive(item: (typeof nav)[number]) {
     </nav>
 
     <!-- 平台状态迷你仪表（§2 底部） -->
-    <div class="border-t border-border p-2">
+    <div class="border-t border-border p-2.5">
       <div v-if="!store.sidebarCollapsed" class="space-y-1.5">
         <div class="flex items-center gap-1.5 text-2xs text-muted-foreground">
-          <Cpu class="size-3" />
+          <Cpu class="size-3 shrink-0 text-faint-foreground" />
           <span class="truncate">{{ store.gpuName }}</span>
         </div>
         <div class="flex items-center gap-1.5 text-2xs text-muted-foreground tnum">
@@ -104,12 +115,14 @@ function isActive(item: (typeof nav)[number]) {
             :content="`${p.name} · ${store.engineStatus[p.id] === 'ready' ? '就绪' : store.engineStatus[p.id] === 'running' ? '运行中' : '未安装'}`"
             side="right"
           >
+            <!-- 未安装：实色灰，不用 25% 透明度（v1.1 §3.2） -->
             <span
               class="size-2 rounded-full transi-feedback"
               :class="
                 cn(
-                  platIcon[p.id],
-                  store.engineStatus[p.id] === 'not-installed' && 'opacity-25',
+                  store.engineStatus[p.id] === 'not-installed'
+                    ? 'bg-border-strong'
+                    : platIcon[p.id],
                 )
               "
             />
@@ -117,12 +130,16 @@ function isActive(item: (typeof nav)[number]) {
         </div>
       </div>
       <div v-else class="flex flex-col items-center gap-2">
-        <Cpu class="size-3.5 text-muted-foreground" />
+        <Cpu class="size-3.5 text-faint-foreground" />
         <span
           v-for="p in PLATFORMS"
           :key="p.id"
           class="size-2 rounded-full"
-          :class="cn(platIcon[p.id], store.engineStatus[p.id] === 'not-installed' && 'opacity-25')"
+          :class="
+            cn(
+              store.engineStatus[p.id] === 'not-installed' ? 'bg-border-strong' : platIcon[p.id],
+            )
+          "
         />
       </div>
     </div>

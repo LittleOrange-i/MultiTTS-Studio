@@ -5,8 +5,9 @@ import { useAppStore, PLATFORMS } from "@/stores/app";
 import { Command } from "lucide-vue-next";
 import { cn } from "@/lib/utils";
 
-/** L3 业务层 · CommandPalette（§4.5 Raycast 式 ⌘K）
- * z-70 层级；跳转/切平台/新建项目；训练中钉"查看训练进度" */
+/** L3 业务层 · CommandPalette（v1.1 §5.5）
+ * z-70；跳转/切平台/新建项目；训练中钉"查看训练进度"
+ * 遮罩纯色半透明（去 backdrop-blur）；面板 8px 圆角 + 双层阴影 */
 const store = useAppStore();
 const router = useRouter();
 const query = ref("");
@@ -63,40 +64,42 @@ function run(cmd: Cmd) {
   <Teleport to="body">
     <div
       v-if="store.cmdkOpen"
-      class="fixed inset-0 z-(--z-cmdk) flex items-start justify-center bg-black/50 p-4 pt-[15vh] backdrop-blur-sm"
+      class="fixed inset-0 z-(--z-cmdk) flex items-start justify-center bg-black/35 p-4 pt-[15vh]"
       @click.self="store.cmdkOpen = false"
       @keydown.esc="store.cmdkOpen = false"
     >
       <div
-        class="w-full max-w-lg overflow-hidden rounded-xl border border-border bg-popover shadow-[var(--shadow-pop)]"
+        class="w-full max-w-lg overflow-hidden rounded-[var(--radius-menu)] border border-border-strong bg-popover shadow-[var(--shadow-pop)]"
         role="dialog"
         aria-label="命令面板"
       >
-        <!-- 搜索框 -->
-        <div class="flex items-center gap-2 border-b border-border px-3">
-          <Command class="size-4 text-muted-foreground" />
+        <!-- 搜索框（36px 高 + 1px 下描边） -->
+        <div class="flex h-9 items-center gap-2 border-b border-border px-3">
+          <Command class="size-4 text-faint-foreground" />
           <input
             v-model="query"
             autofocus
             placeholder="搜索命令、页面、平台…"
-            class="h-11 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+            class="h-full flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-faint-foreground"
           />
-          <kbd class="rounded border border-border px-1.5 py-0.5 text-2xs text-muted-foreground">
+          <kbd
+            class="rounded-[var(--radius-chip)] border border-border bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground"
+          >
             ESC
           </kbd>
         </div>
 
-        <!-- 命令列表 -->
-        <div class="max-h-80 overflow-y-auto p-1.5">
+        <!-- 命令列表（项高 30px / 4px 圆角） -->
+        <div class="max-h-80 overflow-y-auto p-1">
           <template v-for="(cmd, i) in commands" :key="cmd.label">
             <div
               v-if="i === 0 || commands[i - 1].group !== cmd.group"
-              class="px-2 pb-1 pt-2 text-2xs font-medium text-muted-foreground"
+              class="px-2 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wider text-faint-foreground"
             >
               {{ cmd.group }}
             </div>
             <button
-              class="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-sm transi-feedback hover:bg-accent hover:text-accent-foreground"
+              class="flex h-[30px] w-full items-center justify-between rounded-[var(--radius-chip)] px-2 text-left text-sm text-foreground transi-fast hover:bg-accent active:bg-accent"
               @click="run(cmd)"
             >
               <span class="flex items-center gap-2">
@@ -106,7 +109,7 @@ function run(cmd: Cmd) {
                 />
                 {{ cmd.label }}
               </span>
-              <span v-if="cmd.hint" class="text-2xs text-muted-foreground">{{ cmd.hint }}</span>
+              <span v-if="cmd.hint" class="text-2xs text-faint-foreground">{{ cmd.hint }}</span>
             </button>
           </template>
           <div v-if="!commands.length" class="px-3 py-8 text-center text-sm text-muted-foreground">

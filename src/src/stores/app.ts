@@ -9,7 +9,8 @@ export interface PlatformMeta {
   name: string;
   tagline: string;
   recommend?: boolean;
-  requiresVram: number; // GB
+  /** 建议显存（GB）：性能建议值，**非准入门槛**——低于该值仍可运行，只是较慢 */
+  recommendVram: number;
   licenseNote?: "non-commercial";
 }
 
@@ -19,28 +20,28 @@ export const PLATFORMS: PlatformMeta[] = [
     name: "离线语音包",
     tagline: "做一个手机离线语音包 · 断网可用 · 导入即用",
     recommend: true,
-    requiresVram: 6,
+    recommendVram: 6,
   },
-  { id: "gsv", name: "GPT-SoVITS", tagline: "追求最像的中文音色 · 需训练等待", requiresVram: 6 },
+  { id: "gsv", name: "GPT-SoVITS", tagline: "追求最像的中文音色 · 需训练等待", recommendVram: 6 },
   {
     id: "index",
     name: "IndexTTS-2.5",
     tagline: "五语种即听即用 · 情感与语速可控",
-    requiresVram: 6,
+    recommendVram: 6,
   },
   {
     id: "breeze",
     name: "BreezeTTS-2",
     tagline: "用文字造声音 · 零录音",
-    requiresVram: 12,
+    recommendVram: 12,
     licenseNote: "non-commercial",
   },
 ];
 
 /** 应用全局状态（§2 骨架层支撑） */
 export const useAppStore = defineStore("app", () => {
-  // ── 主题（暗色优先 + 亮色跟随系统，§0）──
-  const theme = ref<"dark" | "light">("dark");
+  // ── 主题（浅色为主推，暗色保底可切，§2）──
+  const theme = ref<"dark" | "light">("light");
 
   // ── 项目与平台锁定（三平台适配架构：单选）──
   const currentPlatform = ref<Platform | null>(null);

@@ -3,11 +3,10 @@ import { computed } from "vue";
 import { useRoute } from "vue-router";
 import { Minus, Square, X, Command } from "lucide-vue-next";
 import { useAppStore } from "@/stores/app";
-import { cn } from "@/lib/utils";
 
-/** L2 骨架层 · AppTitleBar（§2 ①）
- * 56px 无边框自绘标题栏：Traffic 灯 + 面包屑 + ⌘K + 主题切换
- * Tauri 集成：data-tauri-drag-region 拖拽区（§6.1） */
+/** L2 骨架层 · AppTitleBar（v1.1 §3.1）
+ * 56px 无边框自绘标题栏：窗口按钮组 + 面包屑 + ⌘K
+ * 不透明实底 #EBEBEB（删除 v1.0 的 /80 + backdrop-blur） */
 const store = useAppStore();
 const route = useRoute();
 
@@ -22,11 +21,7 @@ const crumbs = computed(() => {
   return names[route.name as string] ?? [];
 });
 
-function toggleTheme() {
-  store.theme = store.theme === "dark" ? "light" : "dark";
-}
-
-/** 窗口操作（§6.1 无边框窗自绘）：仅在 Tauri 运行时生效，浏览器态自动降级为装饰 */
+/** 窗口操作（§6 无边框窗自绘）：仅 Tauri 运行时生效，浏览器态降级为装饰 */
 const isTauriRuntime = "__TAURI_INTERNALS__" in window;
 
 async function winAction(action: "minimize" | "toggleMaximize" | "close") {
@@ -46,32 +41,47 @@ async function winAction(action: "minimize" | "toggleMaximize" | "close") {
 <template>
   <header
     data-tauri-drag-region
-    class="z-(--z-fixed-col) flex h-14 shrink-0 select-none items-center gap-3 border-b border-border bg-background/80 px-4 backdrop-blur"
+    class="z-(--z-fixed-col) flex h-14 shrink-0 select-none items-center gap-3 border-b border-border bg-window px-3"
   >
-    <!-- Traffic 灯（自绘，Tauri 窗口操作经 invoke；浏览器态降级为装饰）
-       子元素不加 data-tauri-drag-region，保证点击事件不被拖拽区吞掉 -->
-    <div class="flex items-center gap-2">
-      <button type="button" class="group/tl inline-flex" title="最小化" @click="winAction('minimize')">
-        <Minus class="size-3.5 text-muted-foreground/60 hover:text-foreground" />
+    <!-- 窗口按钮组：28×20 方按钮，贴合 Windows 原生 caption button（§3.1）
+         子元素不带 data-tauri-drag-region，保证点击不被拖拽区吞掉 -->
+    <div class="flex items-center gap-0.5">
+      <button
+        type="button"
+        class="inline-flex h-5 w-7 items-center justify-center rounded-[var(--radius-chip)] text-muted-foreground transi-fast hover:bg-black/6 hover:text-foreground"
+        title="最小化"
+        @click="winAction('minimize')"
+      >
+        <Minus class="size-3" />
       </button>
-      <button type="button" class="group/tl inline-flex" title="最大化" @click="winAction('toggleMaximize')">
-        <Square class="size-3 text-muted-foreground/60 hover:text-foreground" />
+      <button
+        type="button"
+        class="inline-flex h-5 w-7 items-center justify-center rounded-[var(--radius-chip)] text-muted-foreground transi-fast hover:bg-black/6 hover:text-foreground"
+        title="最大化"
+        @click="winAction('toggleMaximize')"
+      >
+        <Square class="size-2.5" />
       </button>
-      <button type="button" class="group/tl inline-flex" title="关闭" @click="winAction('close')">
-        <X class="size-4 text-muted-foreground/60 hover:text-destructive" />
+      <button
+        type="button"
+        class="inline-flex h-5 w-7 items-center justify-center rounded-[var(--radius-chip)] text-muted-foreground transi-fast hover:bg-[#c42b1c] hover:text-white"
+        title="关闭"
+        @click="winAction('close')"
+      >
+        <X class="size-3.5" />
       </button>
     </div>
 
-    <!-- 面包屑（同时作为拖拽区，双击可最大化） -->
+    <!-- 面包屑（同时作为拖拽区） -->
     <nav
       data-tauri-drag-region
-      class="flex items-center gap-1.5 text-sm text-muted-foreground"
+      class="flex items-center gap-1.5 text-xs"
       aria-label="面包屑"
     >
-      <span class="font-medium text-foreground">{{ store.projectName }}</span>
+      <span class="font-semibold text-foreground">{{ store.projectName }}</span>
       <template v-for="c in crumbs" :key="c">
-        <span class="text-muted-foreground/40">/</span>
-        <span>{{ c }}</span>
+        <span class="text-faint-foreground">/</span>
+        <span class="text-muted-foreground">{{ c }}</span>
       </template>
     </nav>
 
@@ -80,12 +90,16 @@ async function winAction(action: "minimize" | "toggleMaximize" | "close") {
 
     <!-- ⌘K 命令面板入口 -->
     <button
-      class="inline-flex h-7 items-center gap-2 rounded-md border border-border bg-card px-2.5 text-xs text-muted-foreground transi-feedback hover:bg-accent hover:text-accent-foreground"
+      class="inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-control)] border border-border-strong bg-card px-2 text-xs text-muted-foreground shadow-[var(--shadow-control)] transi-feedback hover:border-border-hover hover:bg-accent-subtle hover:text-foreground active:translate-y-px active:shadow-none"
       @click="store.cmdkOpen = true"
     >
       <Command class="size-3" />
       <span>K</span>
-      <kbd class="rounded border border-border px-1 text-2xs">Ctrl</kbd>
+      <kbd
+        class="rounded-[var(--radius-chip)] border border-border bg-muted px-1 text-2xs text-muted-foreground"
+      >
+        Ctrl
+      </kbd>
     </button>
   </header>
 </template>

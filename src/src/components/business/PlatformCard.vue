@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { Package, Target, Zap, Palette, ArrowRight } from "lucide-vue-next";
+import { Package, Target, Zap, Palette, ArrowRight, Info } from "lucide-vue-next";
 import type { PlatformMeta } from "@/stores/app";
 import Badge from "@/components/ui/Badge.vue";
 import Tooltip from "@/components/ui/Tooltip.vue";
 import { cn } from "@/lib/utils";
 
-/** L3 业务层 · PlatformCard（§4.1 首页四平台入口卡）
- * 顶部 4px 平台色条 + 图标 + 一句人话 + 能力 chips + GPU 状态灯
- * 显存不满足：显灰 + tooltip 说明，不渲染禁用按钮 */
+/** L3 业务层 · PlatformCard（v1.1 §5.1）
+ * 顶部 4px 平台色条 + 方形图标 + 一句人话 + 能力 chips + 显存建议
+ * 显存为**建议值**（§7）：低于建议仅弱提示「可运行，较慢」，绝不置灰/禁用/拦截 */
 const props = defineProps<{
   meta: PlatformMeta;
   vramTotal: number;
@@ -26,7 +26,8 @@ const icons = {
 
 const icon = computed(() => icons[props.meta.id]);
 
-const vramOk = computed(() => props.vramTotal >= props.meta.requiresVram);
+/** 显存是否达到建议值：仅影响提示文案与颜色，不参与可用性判定 */
+const vramEnough = computed(() => props.vramTotal >= props.meta.recommendVram);
 
 const topBar = computed(
   () =>
@@ -66,63 +67,53 @@ const chips = computed(() => {
   <button
     :class="
       cn(
-        'group relative flex w-full flex-col overflow-hidden rounded-xl border border-border bg-card text-left shadow-[var(--shadow-card)] transi-feedback',
-        'hover:-translate-y-0.5 hover:shadow-[var(--shadow-pop)]',
-        active && 'border-primary/60 ring-1 ring-primary/30',
-        !vramOk && 'opacity-50 saturate-50',
+        'group relative flex w-full flex-col overflow-hidden rounded-[var(--radius-card)] border bg-card text-left shadow-[var(--shadow-card)] transi-feedback',
+        active
+          ? 'border-primary ring-1 ring-primary/25'
+          : 'border-border hover:border-[#c4c4c4] hover:shadow-[var(--shadow-raised)]',
       )
     "
     @click="emit('select')"
   >
-    <!-- 顶部 4px 平台色条（§4.1 严格取 --color-plat-*） -->
-    <span :class="cn('h-1 w-full', topBar)" />
+    <!-- 顶部 4px 平台色条（§2.5 降饱和平台色；选中态 100% 不透明） -->
+    <span :class="cn('h-1 w-full', topBar, active ? '' : 'opacity-90')" />
 
-    <div class="flex flex-col gap-3 p-4">
-      <div class="flex items-start justify-between">
-        <div class="flex items-center gap-3">
+    <div class="flex flex-col gap-2.5 p-3.5">
+      <div class="flex items-start justify-between gap-2">
+        <div class="flex items-center gap-2.5">
+          <!-- 方形图标块：36px / 6px 圆角 / 白底 + 1px 描边（替代灰底方块） -->
           <div
-            :class="
-              cn('flex size-10 items-center justify-center rounded-lg bg-muted/60', iconColor)
-            "
+            class="flex size-9 shrink-0 items-center justify-center rounded-[var(--radius-control)] border border-border bg-card shadow-[var(--shadow-control)]"
           >
-            <component :is="icon" class="size-5" />
+            <component :is="icon" class="size-[18px]" :class="iconColor" />
           </div>
-          <div>
-            <div class="flex items-center gap-2">
-              <span class="text-lg font-semibold">{{ meta.name }}</span>
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5">
+              <span class="truncate text-[15px] font-semibold leading-[20px]">{{
+                meta.name
+              }}</span>
               <Badge v-if="meta.recommend">推荐</Badge>
             </div>
-            <div class="text-xs text-muted-foreground">{{ meta.tagline }}</div>
+            <div class="truncate text-xs text-muted-foreground">{{ meta.tagline }}</div>
           </div>
         </div>
         <ArrowRight
-          class="size-4 text-muted-foreground/40 transi-feedback group-hover:translate-x-0.5 group-hover:text-foreground"
+          class="mt-1 size-3.5 shrink-0 text-faint-foreground transi-feedback group-hover:text-foreground"
         />
       </div>
 
       <!-- 能力 chips -->
-      <div class="flex flex-wrap gap-1.5">
+      <div class="flex flex-wrap gap-1">
         <Badge v-for="c in chips" :key="c" variant="secondary">{{ c }}</Badge>
-        <Badge v-if="meta.licenseNote === 'non-commercial'" variant="warning">
-          ⚠ 非商用
-        </Badge>
+        <Badge v-if="meta.licenseNote === 'non-commercial'" variant="warning">非商用</Badge>
       </div>
 
-      <!-- GPU 状态灯：不满足 → 显灰 + tooltip（不渲染禁用，§4.1） -->
-      <div class="flex items-center justify-between text-2xs text-muted-foreground">
-        <Tooltip
-          :content="
-            vramOk
-              ? `显存满足（需 ${meta.requiresVram}GB / 你有 ${vramTotal}GB）`
-              : `需要 ${meta.requiresVram}GB 显存，当前 ${vramTotal}GB`
-          "
-        >
-          <span class="inline-flex items-center gap-1">
-            <span
-              class="size-1.5 rounded-full"
-              :class="vramOk ? 'bg-success' : 'bg-warning'"
-            />
-            {{ vramOk ? `需 ${meta.requiresVram}GB 显存` : `需 ${meta.requiresVram}GB 显存（不足）` }}
+      <!-- 显存建议（§7.2）：最低信息层级，中性 Info 图标，不表达"门槛" -->
+      <div class="flex items-center gap-1 text-2xs">
+        <Info class="size-3 shrink-0" :class="vramEnough ? 'text-faint-foreground' : 'text-warning'" />
+        <Tooltip :content="`建议 ${meta.recommendVram}GB 以获得流畅体验 · 当前 ${vramTotal}GB`">
+          <span :class="vramEnough ? 'text-faint-foreground' : 'font-medium text-warning'">
+            建议 {{ meta.recommendVram }}GB 显存{{ vramEnough ? "" : " · 可运行，较慢" }}
           </span>
         </Tooltip>
       </div>

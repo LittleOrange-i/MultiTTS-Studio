@@ -3,18 +3,20 @@ import { computed } from "vue";
 import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "@/lib/utils";
 
-/** L1 原子层 · Badge（状态列/能力 chips/平台徽标，§4.4） */
+/** L1 原子层 · Badge（v1.1 §4.1）
+ * 状态列/能力 chips/平台徽标：全部 1px 同色描边，4px 圆角，20px 高
+ * 底色由 v1.0 的 15% 透明降到 9% 淡底，避免"软萌马卡龙"观感 */
 const badgeVariants = cva(
-  "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-2xs font-medium transition-colors",
+  "inline-flex h-5 items-center gap-1 rounded-[var(--radius-chip)] border px-1.5 text-2xs font-medium whitespace-nowrap",
   {
     variants: {
       variant: {
-        default: "border-transparent bg-primary/15 text-primary",
-        secondary: "border-transparent bg-muted text-muted-foreground",
-        success: "border-transparent bg-success/15 text-success",
-        warning: "border-transparent bg-warning/15 text-warning",
-        destructive: "border-transparent bg-destructive/15 text-destructive",
-        outline: "text-muted-foreground border-border",
+        default: "border-success-line bg-success-soft text-primary",
+        secondary: "border-border bg-muted text-muted-foreground",
+        success: "border-success-line bg-success-soft text-success",
+        warning: "border-warning-line bg-warning-soft text-warning",
+        destructive: "border-destructive-line bg-destructive-soft text-destructive",
+        outline: "border-border bg-card text-muted-foreground",
       },
     },
     defaultVariants: { variant: "default" },

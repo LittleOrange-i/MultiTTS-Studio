@@ -4,10 +4,10 @@ import { Download, HardDrive, Palette, Moon, Sun } from "lucide-vue-next";
 import Card from "@/components/ui/Card.vue";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
-import Progress from "@/components/ui/Progress.vue";
 import { cn } from "@/lib/utils";
 
-/** 设置页：引擎中心（安装状态/下载）+ 外观 */
+/** 设置页（v1.1 §5.6）：引擎中心（安装状态/下载）+ 外观
+ * 显存文案统一为"建议"（§7.1）；主题分段控件用描边容器 + 白底选中块 */
 const store = useAppStore();
 
 const engineNames: Record<string, string> = {
@@ -26,31 +26,31 @@ const engineSize: Record<string, string> = {
 </script>
 
 <template>
-  <div class="mx-auto max-w-2xl space-y-6 p-6">
-    <header>
-      <h1 class="text-xl font-semibold">设置</h1>
+  <div class="mx-auto max-w-2xl space-y-4 p-6">
+    <header class="space-y-1">
+      <h1 class="font-display text-display font-semibold text-foreground">设置</h1>
       <p class="text-xs text-muted-foreground">引擎管理与外观偏好</p>
     </header>
 
     <!-- 引擎中心 -->
     <Card class="p-4">
-      <div class="mb-3 flex items-center gap-2 text-sm font-medium">
-        <HardDrive class="size-4 text-muted-foreground" /> 引擎中心
+      <div class="mb-3 flex items-center gap-2 border-b border-border pb-2 text-sm font-semibold text-foreground">
+        <HardDrive class="size-4 text-faint-foreground" /> 引擎中心
       </div>
       <div class="space-y-2">
         <div
           v-for="p in PLATFORMS"
           :key="p.id"
-          class="flex items-center gap-3 rounded-lg border border-border p-3"
+          class="flex min-h-12 items-center gap-3 rounded-[var(--radius-card)] border border-border bg-card px-3 py-2"
         >
           <span :class="cn('size-2.5 shrink-0 rounded-full bg-plat-' + p.id)" />
           <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-2 text-sm font-medium">
+            <div class="flex items-center gap-2 text-sm font-medium text-foreground">
               {{ engineNames[p.id] }}
               <Badge v-if="p.licenseNote === 'non-commercial'" variant="warning">非商用</Badge>
             </div>
             <div class="text-2xs text-muted-foreground">
-              {{ engineSize[p.id] }} · 需 {{ p.requiresVram }}GB 显存
+              {{ engineSize[p.id] }} · 建议 {{ p.recommendVram }}GB 显存
             </div>
           </div>
           <template v-if="store.engineStatus[p.id] === 'not-installed'">
@@ -66,20 +66,25 @@ const engineSize: Record<string, string> = {
 
     <!-- 外观 -->
     <Card class="p-4">
-      <div class="mb-3 flex items-center gap-2 text-sm font-medium">
-        <Palette class="size-4 text-muted-foreground" /> 外观
+      <div class="mb-3 flex items-center gap-2 border-b border-border pb-2 text-sm font-semibold text-foreground">
+        <Palette class="size-4 text-faint-foreground" /> 外观
       </div>
       <div class="flex items-center justify-between">
-        <div>
-          <div class="text-sm">主题</div>
-          <div class="text-2xs text-muted-foreground">暗色优先 · 亮色随时可切</div>
+        <div class="space-y-0.5">
+          <div class="text-sm text-foreground">主题</div>
+          <div class="text-2xs text-muted-foreground">浅色为主推 · 暗色随时可切</div>
         </div>
-        <div class="flex gap-1 rounded-lg border border-border p-1">
+        <!-- 分段控件：1px 描边容器 + 白底选中块（替代半透明 accent） -->
+        <div class="flex gap-0.5 rounded-[var(--radius-control)] border border-border-strong bg-muted p-0.5">
           <button
             v-for="t in ['dark', 'light'] as const"
             :key="t"
-            class="inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs transi-feedback"
-            :class="store.theme === t ? 'bg-accent font-medium text-accent-foreground' : 'text-muted-foreground'"
+            class="inline-flex h-6 items-center gap-1.5 rounded-[var(--radius-chip)] px-2.5 text-xs transi-feedback"
+            :class="
+              store.theme === t
+                ? 'bg-card font-semibold text-foreground shadow-[var(--shadow-control)]'
+                : 'text-muted-foreground hover:text-foreground'
+            "
             @click="store.theme = t"
           >
             <Moon v-if="t === 'dark'" class="size-3.5" />

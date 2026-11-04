@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { cn } from "@/lib/utils";
 
-/** L1 原子层 · Tooltip（z-80 最高层永不遮挡交互，§3）
- * Tauri WebView 环境轻量实现：CSS 悬浮气泡 */
+/** L1 原子层 · Tooltip（v1.1 §4.1 / §3 z-80）
+ * 白底 + 1px 描边 + 6px 圆角 + 双层阴影；仅 100ms 透明度过渡，无位移动画 */
 const props = defineProps<{
   content: string;
   side?: "top" | "bottom" | "right";
@@ -22,7 +22,7 @@ const pos = {
     <span
       :class="
         cn(
-          'pointer-events-none absolute z-(--z-tooltip) whitespace-nowrap rounded-md border border-border bg-popover px-2 py-1 text-2xs text-popover-foreground shadow-[var(--shadow-pop)] opacity-0 transi-feedback group-hover/tt:opacity-100',
+          'pointer-events-none absolute z-(--z-tooltip) whitespace-nowrap rounded-[var(--radius-control)] border border-border-strong bg-popover px-2 py-1 text-2xs text-popover-foreground shadow-[var(--shadow-pop)] opacity-0 transi-fast group-hover/tt:opacity-100',
           pos,
         )
       "
