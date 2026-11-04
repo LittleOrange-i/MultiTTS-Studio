@@ -28,13 +28,13 @@
   --color-border-hover: #b5b5b5;
   --color-input: #c9c9c9;
 
-  /* ── 主色（§2.4）：深翡翠，非荧光 ── */
-  --color-primary: #0f6b52;
-  --color-primary-hover: #0b5a45;
-  --color-primary-active: #084838;
+  /* ── 主色（§2.4）：深翡翠，非荧光；明度压到 0.44 以贴合桌面工具重量感 ── */
+  --color-primary: #0d5f49;
+  --color-primary-hover: #0a513e;
+  --color-primary-active: #074133;
   --color-primary-soft: #e7f2ee;
   --color-primary-foreground: #ffffff;
-  --color-ring: #0f6b52;
+  --color-ring: #0d5f49;
 
   /* ── 中性交互底（§2.4）：必须有底色，不能只变色 ── */
   --color-accent: #e6e6e6;
