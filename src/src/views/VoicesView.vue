@@ -12,7 +12,7 @@ const router = useRouter();
 
 <template>
   <div class="mx-auto max-w-4xl space-y-4 p-6">
-    <header class="flex items-start justify-between gap-4">
+    <header class="enter-stagger flex items-start justify-between gap-4" style="--stagger-i: 0">
       <div class="space-y-1">
         <h1 class="font-display text-display font-semibold text-foreground">音色库</h1>
         <p class="text-xs text-muted-foreground">所有平台的音色资产</p>
@@ -20,7 +20,7 @@ const router = useRouter();
       <Badge variant="secondary">共 {{ store.myVoices.length }} 个</Badge>
     </header>
 
-    <div class="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-3">
+    <div class="enter-stagger grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-3" style="--stagger-i: 1">
       <VoiceAssetCard v-for="v in store.myVoices" :key="v.id" :voice="v" />
 
       <!-- 新建卡（1.5px 虚线占位，hover 转主色） -->

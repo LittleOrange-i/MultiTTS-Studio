@@ -20,14 +20,14 @@ const router = createRouter({
       path: "/training",
       name: "training",
       component: () => import("@/views/TrainingView.vue"),
-      // 该页自带右栏 Inspector 内容，骨架层不再重复挂载（§2 按路由元信息挂载）
+      // 该页自带右栏 Inspector 内容（ownInspector），骨架层默认不挂载（§2 按路由元信息挂载）
       meta: { ownInspector: true },
     },
     {
       path: "/materials",
       name: "materials",
       component: () => import("@/views/MaterialsView.vue"),
-      // 该页自带右栏 Inspector 内容，骨架层不再重复挂载（§2 按路由元信息挂载）
+      // 该页自带右栏 Inspector 内容（ownInspector），骨架层默认不挂载（§2 按路由元信息挂载）
       meta: { ownInspector: true },
     },
     {

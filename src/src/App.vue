@@ -15,9 +15,11 @@ import { useGlobalShortcuts } from "@/composables/useGlobalShortcuts";
 const store = useAppStore();
 useGlobalShortcuts();
 
-/** 页面自带右栏内容时不重复挂载骨架检查器，避免出现两个 300px 面板 */
+/** 骨架层右栏：仅当路由显式声明 meta.inspector 时挂载
+ * 训练/素材页自带右栏（ownInspector），首页/音色库/设置无右栏需求 ——
+ * 默认不挂载，避免出现 300px 空槽竖条挤压内容区（识图审计修复） */
 const route = useRoute();
-const showShellInspector = computed(() => route.meta.ownInspector !== true);
+const showShellInspector = computed(() => route.meta.inspector === true);
 
 onMounted(() => {
   document.documentElement.classList.toggle("light", store.theme === "light");
@@ -53,12 +55,19 @@ onMounted(() => {
 </template>
 
 <style scoped>
-/* 页面切换：仅 140ms 透明度（v1.1 §5 去位移） */
-.page-enter-active,
-.page-leave-active {
-  transition: opacity 140ms cubic-bezier(0.2, 0, 0, 1);
+/* 页面切换：160ms 淡入 + 6px 上移（v1.2 动效基建，ease-enter 减速曲线） */
+.page-enter-active {
+  transition:
+    opacity 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 160ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-.page-enter-from,
+.page-leave-active {
+  transition: opacity 100ms cubic-bezier(0.2, 0, 0, 1);
+}
+.page-enter-from {
+  opacity: 0;
+  transform: translateY(6px);
+}
 .page-leave-to {
   opacity: 0;
 }

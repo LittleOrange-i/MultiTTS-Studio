@@ -94,12 +94,12 @@ async function winAction(action: "minimize" | "toggleMaximize" | "close") {
       @click="store.cmdkOpen = true"
     >
       <Command class="size-3" />
-      <span>K</span>
       <kbd
         class="rounded-[var(--radius-chip)] border border-border bg-muted px-1 text-2xs text-muted-foreground"
       >
         Ctrl
       </kbd>
+      <span>K</span>
     </button>
   </header>
 </template>

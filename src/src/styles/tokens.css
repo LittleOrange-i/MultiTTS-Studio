@@ -73,13 +73,6 @@
   --radius-control: 6px;
   --radius-menu: 8px;
   --radius-card: 10px;
-  /* 兼容映射：历史 rounded-lg/xl 收口到同一档位，不再产生大圆角 */
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 6px;
-  --radius-xl: 10px;
-  --radius-2xl: 10px;
-  --radius-3xl: 12px;
 
   /* ── 阴影（§2.7）：双层 + 顶部内高光，禁单层极淡 ── */
   --shadow-card:
@@ -203,6 +196,8 @@
   --dur-layer: 160ms;
   /* Fluent 标准缓动：无回弹、无过冲 */
   --ease-fluent: cubic-bezier(0.2, 0, 0, 1);
+  /* 入场缓动：轻微减速，比标准缓动更"顺滑" */
+  --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 html,
@@ -274,4 +269,111 @@ body {
   transition-property: opacity;
   transition-duration: var(--dur-base);
   transition-timing-function: var(--ease-fluent);
+}
+
+/* ============================================================
+   动效库（v1.2 动效基建）：入场 / 交错 / 微动效
+   原则：transform 仅用于 4-8px 微位移与透明度，无缩放无弹跳
+   ============================================================ */
+
+/* 页面内元素交错入场：配合 --stagger-i（0,1,2...）计算延迟 */
+@keyframes enter-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.enter-stagger {
+  opacity: 0;
+  animation: enter-up 380ms var(--ease-enter) forwards;
+  animation-delay: calc(var(--stagger-i, 0) * 55ms);
+}
+
+/* 列表行/卡片快速入场（比 stagger 更轻，用于表格行） */
+@keyframes enter-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.enter-fade {
+  animation: enter-fade 240ms var(--ease-fluent) both;
+}
+
+/* 进度条流动光带：表示"进行中"（运行态专用，非循环滥用） */
+@keyframes progress-shimmer {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
+}
+.progress-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgb(255 255 255 / 0.45),
+    transparent
+  );
+  animation: progress-shimmer 1.6s var(--ease-fluent) infinite;
+}
+
+/* 不确定进度（等待态）：轨道流光 */
+@keyframes track-shimmer {
+  from {
+    background-position: -200% 0;
+  }
+  to {
+    background-position: 200% 0;
+  }
+}
+.progress-indeterminate {
+  background: linear-gradient(
+    90deg,
+    var(--color-muted) 25%,
+    var(--color-border) 50%,
+    var(--color-muted) 75%
+  );
+  background-size: 200% 100%;
+  animation: track-shimmer 1.8s linear infinite;
+}
+
+/* 骨架屏呼吸：亮度渐变替代透明度脉冲，观感更细腻 */
+@keyframes skeleton-breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+.skeleton-breathe {
+  animation: skeleton-breathe 1.6s ease-in-out infinite;
+}
+
+/* 尊重系统"减少动态效果"设置（无障碍硬要求） */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+  .enter-stagger {
+    opacity: 1;
+  }
 }

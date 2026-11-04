@@ -125,10 +125,10 @@ function next() {
       </div>
     </header>
 
-    <!-- 内容区（滚动，步骤切换 140ms 淡入） -->
-    <main class="flex-1 overflow-y-auto">
+    <!-- 内容区（滚动；步骤卡垂直居中，避免下方大面积死空间） -->
+    <main class="flex flex-1 flex-col overflow-y-auto">
       <Transition name="step" mode="out-in">
-        <div :key="step" class="mx-auto max-w-3xl space-y-4 p-6">
+        <div :key="step" class="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-center space-y-4 p-6">
           <!-- Step 1：上传素材（三平台差异化首步演示） -->
           <template v-if="step === 0">
             <p class="text-sm text-muted-foreground">{{ wiz.uploadHint }}</p>

@@ -67,7 +67,7 @@ const chips = computed(() => {
   <button
     :class="
       cn(
-        'group relative flex w-full flex-col overflow-hidden rounded-[var(--radius-card)] border bg-card text-left shadow-[var(--shadow-card)] transi-feedback',
+        'group relative flex h-full w-full flex-col overflow-hidden rounded-[var(--radius-card)] border bg-card text-left shadow-[var(--shadow-card)] transi-feedback active:translate-y-px active:shadow-[var(--shadow-card)]',
         active
           ? 'border-primary ring-1 ring-primary/25'
           : 'border-border hover:border-border-card-hover hover:shadow-[var(--shadow-raised)]',

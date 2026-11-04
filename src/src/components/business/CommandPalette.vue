@@ -62,61 +62,86 @@ function run(cmd: Cmd) {
 
 <template>
   <Teleport to="body">
-    <div
-      v-if="store.cmdkOpen"
-      class="fixed inset-0 z-(--z-cmdk) flex items-start justify-center bg-black/35 p-4 pt-[15vh]"
-      @click.self="store.cmdkOpen = false"
-      @keydown.esc="store.cmdkOpen = false"
-    >
+    <!-- 遮罩淡入；面板 160ms 淡入 + 4px 上浮（v1.2 进出场动效） -->
+    <Transition name="cmdk">
       <div
-        class="w-full max-w-lg overflow-hidden rounded-[var(--radius-menu)] border border-border-strong bg-popover shadow-[var(--shadow-pop)]"
-        role="dialog"
-        aria-label="命令面板"
+        v-if="store.cmdkOpen"
+        class="fixed inset-0 z-(--z-cmdk) flex items-start justify-center bg-black/35 p-4 pt-[15vh]"
+        @click.self="store.cmdkOpen = false"
+        @keydown.esc="store.cmdkOpen = false"
       >
-        <!-- 搜索框（36px 高 + 1px 下描边） -->
-        <div class="flex h-9 items-center gap-2 border-b border-border px-3">
-          <Command class="size-4 text-faint-foreground" />
-          <input
-            v-model="query"
-            autofocus
-            placeholder="搜索命令、页面、平台…"
-            class="h-full flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-faint-foreground"
-          />
-          <kbd
-            class="rounded-[var(--radius-chip)] border border-border bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground"
-          >
-            ESC
-          </kbd>
-        </div>
+        <div
+          class="w-full max-w-lg overflow-hidden rounded-[var(--radius-menu)] border border-border-strong bg-popover shadow-[var(--shadow-pop)]"
+          role="dialog"
+          aria-label="命令面板"
+        >
+          <!-- 搜索框（36px 高 + 1px 下描边） -->
+          <div class="flex h-9 items-center gap-2 border-b border-border px-3">
+            <Command class="size-4 text-faint-foreground" />
+            <input
+              v-model="query"
+              autofocus
+              placeholder="搜索命令、页面、平台…"
+              class="h-full flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-faint-foreground"
+            />
+            <kbd
+              class="rounded-[var(--radius-chip)] border border-border bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground"
+            >
+              ESC
+            </kbd>
+          </div>
 
-        <!-- 命令列表（项高 30px / 4px 圆角） -->
-        <div class="max-h-80 overflow-y-auto p-1">
-          <template v-for="(cmd, i) in commands" :key="cmd.label">
-            <div
-              v-if="i === 0 || commands[i - 1].group !== cmd.group"
-              class="px-2 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wider text-faint-foreground"
-            >
-              {{ cmd.group }}
+          <!-- 命令列表（项高 30px / 4px 圆角） -->
+          <div class="max-h-80 overflow-y-auto p-1">
+            <template v-for="(cmd, i) in commands" :key="cmd.label">
+              <div
+                v-if="i === 0 || commands[i - 1].group !== cmd.group"
+                class="px-2 pb-1 pt-2 text-2xs font-semibold text-muted-foreground"
+              >
+                {{ cmd.group }}
+              </div>
+              <button
+                class="flex h-[30px] w-full items-center justify-between rounded-[var(--radius-chip)] px-2 text-left text-sm text-foreground transi-fast hover:bg-accent active:bg-accent"
+                @click="run(cmd)"
+              >
+                <span class="flex items-center gap-2">
+                  <span
+                    v-if="cmd.group === '新建 · 选择平台'"
+                    :class="cn('size-1.5 rounded-full bg-plat-' + ['offline','gsv','index','breeze'][i % 4])"
+                  />
+                  {{ cmd.label }}
+                </span>
+                <span v-if="cmd.hint" class="text-2xs text-faint-foreground">{{ cmd.hint }}</span>
+              </button>
+            </template>
+            <div v-if="!commands.length" class="px-3 py-8 text-center text-sm text-muted-foreground">
+              没有匹配的命令
             </div>
-            <button
-              class="flex h-[30px] w-full items-center justify-between rounded-[var(--radius-chip)] px-2 text-left text-sm text-foreground transi-fast hover:bg-accent active:bg-accent"
-              @click="run(cmd)"
-            >
-              <span class="flex items-center gap-2">
-                <span
-                  v-if="cmd.group === '新建 · 选择平台'"
-                  :class="cn('size-1.5 rounded-full bg-plat-' + ['offline','gsv','index','breeze'][i % 4])"
-                />
-                {{ cmd.label }}
-              </span>
-              <span v-if="cmd.hint" class="text-2xs text-faint-foreground">{{ cmd.hint }}</span>
-            </button>
-          </template>
-          <div v-if="!commands.length" class="px-3 py-8 text-center text-sm text-muted-foreground">
-            没有匹配的命令
           </div>
         </div>
       </div>
-    </div>
+    </Transition>
   </Teleport>
 </template>
+
+<style scoped>
+/* 命令面板进出场（v1.2）：遮罩淡入淡出 + 面板 4px 上浮，无缩放 */
+.cmdk-enter-active {
+  transition: opacity 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.cmdk-leave-active {
+  transition: opacity 100ms cubic-bezier(0.2, 0, 0, 1);
+}
+.cmdk-enter-active [role="dialog"] {
+  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.cmdk-enter-from {
+  opacity: 0;
+}
+.cmdk-enter-from [role="dialog"] {
+  transform: translateY(4px);
+}
+.cmdk-leave-to {
+  opacity: 0;
+}
+</style>

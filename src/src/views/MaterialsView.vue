@@ -39,7 +39,7 @@ const filtered = () => (q.value ? rows.value.filter((r) => r.name.includes(q.val
   <div class="flex h-full">
     <main class="flex-1 overflow-y-auto">
       <div class="mx-auto max-w-3xl space-y-4 p-6">
-        <header class="flex items-start justify-between gap-4">
+        <header class="enter-stagger flex items-start justify-between gap-4" style="--stagger-i: 0">
           <div class="space-y-1">
             <h1 class="font-display text-display font-semibold text-foreground">素材库</h1>
             <p class="text-xs text-muted-foreground">所有平台的素材资产共用一处</p>
@@ -50,7 +50,7 @@ const filtered = () => (q.value ? rows.value.filter((r) => r.name.includes(q.val
         </header>
 
         <!-- 工具栏：搜索 ⌘F + 筛选 chips（§4.4） -->
-        <div class="flex items-center gap-2">
+        <div class="enter-stagger flex items-center gap-2" style="--stagger-i: 1">
           <div class="relative flex-1">
             <Search class="absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-faint-foreground" />
             <Input v-model="q" placeholder="搜索素材… （⌘F）" class="pl-8" />
@@ -61,7 +61,8 @@ const filtered = () => (q.value ? rows.value.filter((r) => r.name.includes(q.val
 
         <!-- 密集表格：36px 行高、hover 实底、无斑马纹（§4.4） -->
         <div
-          class="overflow-hidden rounded-[var(--radius-card)] border border-border bg-card shadow-[var(--shadow-card)]"
+          class="enter-stagger overflow-hidden rounded-[var(--radius-card)] border border-border bg-card shadow-[var(--shadow-card)]"
+          style="--stagger-i: 2"
         >
           <table class="w-full text-sm">
             <thead>
@@ -75,13 +76,17 @@ const filtered = () => (q.value ? rows.value.filter((r) => r.name.includes(q.val
             </thead>
             <tbody>
               <tr
-                v-for="r in filtered()"
+                v-for="(r, i) in filtered()"
                 :key="r.name"
-                class="group h-9 border-b border-border-subtle transi-fast last:border-0 hover:bg-accent-subtle"
+                class="group h-9 border-b border-border-subtle transi-fast last:border-0 hover:bg-accent-subtle enter-fade"
+                :style="`animation-delay: ${Math.min(i, 10) * 30}ms`"
               >
-                <td class="flex items-center gap-2 px-3">
-                  <FileAudio2 class="size-3.5 shrink-0 text-faint-foreground" />
-                  <span class="truncate text-foreground">{{ r.name }}</span>
+                <td class="px-3">
+                  <!-- 首列内容包一层 flex，保持 td 的 table-cell 语义不被破坏 -->
+                  <div class="flex items-center gap-2">
+                    <FileAudio2 class="size-3.5 shrink-0 text-faint-foreground" />
+                    <span class="truncate text-foreground">{{ r.name }}</span>
+                  </div>
                 </td>
                 <td class="px-3 text-muted-foreground tnum">{{ r.duration }}</td>
                 <td class="px-3 text-muted-foreground tnum">{{ r.size }}</td>
@@ -119,7 +124,7 @@ const filtered = () => (q.value ? rows.value.filter((r) => r.name.includes(q.val
 
     <AppInspector>
       <section class="space-y-2">
-        <div class="border-b border-border pb-2 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
+        <div class="border-b border-border pb-2 text-2xs font-semibold text-muted-foreground">
           素材体检报告
         </div>
         <div

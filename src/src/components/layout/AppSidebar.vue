@@ -50,7 +50,7 @@ function isActive(item: (typeof nav)[number]) {
 
 <template>
   <aside
-    class="z-(--z-fixed-col) flex shrink-0 flex-col border-r border-border bg-sidebar transi-feedback"
+    class="z-(--z-fixed-col) flex shrink-0 flex-col border-r border-border bg-sidebar transition-[width] duration-200 ease-out"
     :class="store.sidebarCollapsed ? 'w-16' : 'w-[232px]'"
   >
     <!-- 折叠开关 -->
@@ -81,12 +81,15 @@ function isActive(item: (typeof nav)[number]) {
               )
             "
           >
-            <!-- 选中态左侧 3px 主色指示条 -->
-            <span
-              v-if="isActive(item)"
-              class="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-[2px] bg-primary"
-              aria-hidden="true"
-            />
+            <!-- 选中态左侧 3px 主色指示条：scaleY 弹性出现（0.2→1），非淡入 -->
+            <Transition name="indicator">
+              <span
+                v-if="isActive(item)"
+                class="absolute left-0 top-1/2 h-4 w-[3px] rounded-r-[2px] bg-primary"
+                style="transform: translateY(-50%)"
+                aria-hidden="true"
+              />
+            </Transition>
             <component
               :is="item.icon"
               class="size-4 shrink-0"
@@ -145,3 +148,21 @@ function isActive(item: (typeof nav)[number]) {
     </div>
   </aside>
 </template>
+
+<style scoped>
+/* 选中指示条：scaleY 0.2→1 纵向展开（v1.2 微交互），160ms 减速曲线 */
+.indicator-enter-active {
+  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.indicator-leave-active {
+  transition: transform 100ms cubic-bezier(0.2, 0, 0, 1);
+}
+.indicator-enter-from {
+  transform: translateY(-50%) scaleY(0.2);
+  opacity: 0;
+}
+.indicator-leave-to {
+  transform: translateY(-50%) scaleY(0.2);
+  opacity: 0;
+}
+</style>

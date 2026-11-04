@@ -64,3 +64,5 @@ analysis/*
 .env
 *.pem
 *_token*
+
+src/.screenshots/

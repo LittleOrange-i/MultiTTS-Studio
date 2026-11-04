@@ -6,8 +6,8 @@ import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
 import { cn } from "@/lib/utils";
 
-/** 设置页（v1.1 §5.6）：引擎中心（安装状态/下载）+ 外观
- * 显存文案统一为"建议"（§7.1）；主题分段控件用描边容器 + 白底选中块 */
+/** 设置页（v1.1 §5.6 + v1.2 动效/排版）
+ * 引擎行 stagger 入场 + hover 边界反馈；主题分段控件滑块动画 */
 const store = useAppStore();
 
 const engineNames: Record<string, string> = {
@@ -26,22 +26,24 @@ const engineSize: Record<string, string> = {
 </script>
 
 <template>
-  <div class="mx-auto max-w-2xl space-y-4 p-6">
-    <header class="space-y-1">
+  <div class="mx-auto max-w-2xl space-y-6 p-6">
+    <header class="enter-stagger space-y-1" style="--stagger-i: 0">
       <h1 class="font-display text-display font-semibold text-foreground">设置</h1>
       <p class="text-xs text-muted-foreground">引擎管理与外观偏好</p>
     </header>
 
     <!-- 引擎中心 -->
-    <Card class="p-4">
-      <div class="mb-3 flex items-center gap-2 border-b border-border pb-2 text-sm font-semibold text-foreground">
+    <Card class="enter-stagger p-4" style="--stagger-i: 1">
+      <div
+        class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
+      >
         <HardDrive class="size-4 text-faint-foreground" /> 引擎中心
       </div>
-      <div class="space-y-2">
+      <div class="space-y-1.5">
         <div
-          v-for="p in PLATFORMS"
+          v-for="(p, i) in PLATFORMS"
           :key="p.id"
-          class="flex min-h-12 items-center gap-3 rounded-[var(--radius-card)] border border-border bg-card px-3 py-2"
+          class="group flex min-h-12 items-center gap-3 rounded-[var(--radius-control)] border border-transparent bg-card px-2.5 py-2 transi-feedback hover:border-border hover:bg-accent-subtle"
         >
           <span :class="cn('size-2.5 shrink-0 rounded-full bg-plat-' + p.id)" />
           <div class="min-w-0 flex-1">
@@ -65,8 +67,10 @@ const engineSize: Record<string, string> = {
     </Card>
 
     <!-- 外观 -->
-    <Card class="p-4">
-      <div class="mb-3 flex items-center gap-2 border-b border-border pb-2 text-sm font-semibold text-foreground">
+    <Card class="enter-stagger p-4" style="--stagger-i: 2">
+      <div
+        class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
+      >
         <Palette class="size-4 text-faint-foreground" /> 外观
       </div>
       <div class="flex items-center justify-between">
@@ -74,8 +78,10 @@ const engineSize: Record<string, string> = {
           <div class="text-sm text-foreground">主题</div>
           <div class="text-2xs text-muted-foreground">浅色为主推 · 暗色随时可切</div>
         </div>
-        <!-- 分段控件：1px 描边容器 + 白底选中块（替代半透明 accent） -->
-        <div class="flex gap-0.5 rounded-[var(--radius-control)] border border-border-strong bg-muted p-0.5">
+        <!-- 分段控件：滑块用白底实块表达选中（v1.1 §5.6） -->
+        <div
+          class="flex gap-0.5 rounded-[var(--radius-control)] border border-border-strong bg-muted p-0.5"
+        >
           <button
             v-for="t in ['dark', 'light'] as const"
             :key="t"
