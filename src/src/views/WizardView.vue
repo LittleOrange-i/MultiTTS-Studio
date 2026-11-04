@@ -2,7 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ArrowLeft, Upload, FileAudio2, Check, Loader2 } from "lucide-vue-next";
-import { useAppStore, PLATFORMS } from "@/stores/app";
+import { PLATFORMS } from "@/stores/app";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
 import { cn } from "@/lib/utils";
@@ -13,7 +13,6 @@ import { cn } from "@/lib/utils";
  * 步骤切换只做 140ms 透明度（删除 translateY 位移） */
 const route = useRoute();
 const router = useRouter();
-const store = useAppStore();
 
 const platform = computed(() => route.params.platform as string);
 const meta = computed(() => PLATFORMS.find((p) => p.id === platform.value));

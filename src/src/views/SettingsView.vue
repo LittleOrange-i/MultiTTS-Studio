@@ -43,7 +43,7 @@ const engineSize: Record<string, string> = {
       </div>
       <div class="space-y-1.5">
         <div
-          v-for="(p, i) in PLATFORMS"
+          v-for="p in PLATFORMS"
           :key="p.id"
           class="group flex min-h-12 items-center gap-3 rounded-[var(--radius-control)] border border-transparent bg-card px-2.5 py-2 transi-feedback hover:border-border hover:bg-accent-subtle"
         >

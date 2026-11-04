@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { ref } from "vue";
-import { useAppStore } from "@/stores/app";
 import { Search, Upload, FileAudio2, Trash2 } from "lucide-vue-next";
 import Input from "@/components/ui/Input.vue";
 import Button from "@/components/ui/Button.vue";
@@ -9,7 +8,6 @@ import AppInspector from "@/components/layout/AppInspector.vue";
 
 /** §4.4 素材库（v1.1 §5.4）：36px 行高密集列表 + 搜索/筛选 + 批量操作
  * 表头带底色、行 hover 实底、删除键行 hover 才显示（桌面表格惯例） */
-const store = useAppStore();
 const q = ref("");
 
 interface Row {
