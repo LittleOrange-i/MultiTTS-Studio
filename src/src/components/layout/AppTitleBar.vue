@@ -48,7 +48,8 @@ async function winAction(action: "minimize" | "toggleMaximize" | "close") {
     data-tauri-drag-region
     class="z-(--z-fixed-col) flex h-14 shrink-0 select-none items-center gap-3 border-b border-border bg-background/80 px-4 backdrop-blur"
   >
-    <!-- Traffic 灯（自绘，Tauri 窗口操作经 invoke；浏览器态降级为装饰） -->
+    <!-- Traffic 灯（自绘，Tauri 窗口操作经 invoke；浏览器态降级为装饰）
+       子元素不加 data-tauri-drag-region，保证点击事件不被拖拽区吞掉 -->
     <div class="flex items-center gap-2">
       <button type="button" class="group/tl inline-flex" title="最小化" @click="winAction('minimize')">
         <Minus class="size-3.5 text-muted-foreground/60 hover:text-foreground" />
@@ -61,8 +62,12 @@ async function winAction(action: "minimize" | "toggleMaximize" | "close") {
       </button>
     </div>
 
-    <!-- 面包屑 -->
-    <nav class="flex items-center gap-1.5 text-sm text-muted-foreground" aria-label="面包屑">
+    <!-- 面包屑（同时作为拖拽区，双击可最大化） -->
+    <nav
+      data-tauri-drag-region
+      class="flex items-center gap-1.5 text-sm text-muted-foreground"
+      aria-label="面包屑"
+    >
       <span class="font-medium text-foreground">{{ store.projectName }}</span>
       <template v-for="c in crumbs" :key="c">
         <span class="text-muted-foreground/40">/</span>
@@ -70,7 +75,8 @@ async function winAction(action: "minimize" | "toggleMaximize" | "close") {
       </template>
     </nav>
 
-    <div class="flex-1" />
+    <!-- 弹性空白区：同样声明拖拽区，避免标题栏中段无法拖窗 -->
+    <div class="flex-1 self-stretch" data-tauri-drag-region />
 
     <!-- ⌘K 命令面板入口 -->
     <button
