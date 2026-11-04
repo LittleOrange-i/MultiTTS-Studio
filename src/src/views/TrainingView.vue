@@ -83,11 +83,11 @@ const epochs = [5, 10, 15];
         <div class="rounded-[var(--radius-card)] border border-border bg-card p-3 shadow-[var(--shadow-card)]">
           <svg viewBox="0 0 260 48" class="w-full">
             <!-- 网格基线 -->
-            <line v-for="y in [20, 40]" :key="y" x1="0" :y1="y" x2="260" :y2="y" stroke="#ededed" stroke-width="1" />
+            <line v-for="y in [20, 40]" :key="y" x1="0" :y1="y" x2="260" :y2="y" stroke="var(--color-border-subtle)" stroke-width="1" />
             <polyline
               :points="points"
               fill="none"
-              stroke="#0f6b52"
+              stroke="var(--color-primary)"
               stroke-width="1.5"
               stroke-linejoin="round"
             />

@@ -26,7 +26,12 @@
   --color-border-strong: #c9c9c9;
   --color-border-subtle: #eaeaea;
   --color-border-hover: #b5b5b5;
+  /* 卡片 hover 专用：比普通描边深一档、比控件描边浅一档（§5.1） */
+  --color-border-card-hover: #c4c4c4;
   --color-input: #c9c9c9;
+  /* 标题栏窗口按钮 hover 底（§3.1） */
+  --color-caption-hover: rgb(0 0 0 / 0.06);
+  --color-caption-close: #c42b1c;
 
   /* ── 主色（§2.4）：深翡翠，非荧光；明度压到 0.44 以贴合桌面工具重量感 ── */
   --color-primary: #0d5f49;
@@ -43,7 +48,7 @@
   --color-muted: #f0f0f0;
 
   /* ── 状态色（§2.4 + §4.1 徽标淡底/描边）── */
-  --color-success: #0f6b52;
+  --color-success: #0d5f49;
   --color-success-soft: #e7f2ee;
   --color-success-line: #b9d9cd;
   --color-warning: #8a5a00;
@@ -58,10 +63,10 @@
   --color-danger: #b42318;
 
   /* ── 平台专属色（§2.5）：降饱和压明度，仅色条/图标/徽标文字 ── */
-  --color-plat-offline: #0f6b52;
-  --color-plat-gsv: #5a4a9e;
-  --color-plat-index: #16699b;
-  --color-plat-breeze: #9a6a00;
+  --color-plat-offline: #0d5f49;
+  --color-plat-gsv: #514390;
+  --color-plat-index: #14608f;
+  --color-plat-breeze: #8a5f00;
 
   /* ── 圆角四档（§2.6）：禁止非圆形元素使用 rounded-full ── */
   --radius-chip: 4px;

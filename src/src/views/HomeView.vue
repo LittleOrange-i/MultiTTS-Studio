@@ -52,7 +52,7 @@ function onSelect(platform: string) {
         <div
           v-for="m in store.recentMaterials"
           :key="m.id"
-          class="flex w-56 shrink-0 flex-col gap-2 rounded-[var(--radius-card)] border border-border bg-card p-3 shadow-[var(--shadow-card)] transi-feedback hover:border-[#c4c4c4]"
+          class="flex w-56 shrink-0 flex-col gap-2 rounded-[var(--radius-card)] border border-border bg-card p-3 shadow-[var(--shadow-card)] transi-feedback hover:border-border-card-hover"
         >
           <div class="flex items-center justify-between gap-2">
             <span class="truncate text-sm font-medium text-foreground">{{ m.name }}</span>

@@ -48,7 +48,7 @@ async function winAction(action: "minimize" | "toggleMaximize" | "close") {
     <div class="flex items-center gap-0.5">
       <button
         type="button"
-        class="inline-flex h-5 w-7 items-center justify-center rounded-[var(--radius-chip)] text-muted-foreground transi-fast hover:bg-black/6 hover:text-foreground"
+        class="inline-flex h-5 w-7 items-center justify-center rounded-[var(--radius-chip)] text-muted-foreground transi-fast hover:bg-caption-hover hover:text-foreground"
         title="最小化"
         @click="winAction('minimize')"
       >
@@ -56,7 +56,7 @@ async function winAction(action: "minimize" | "toggleMaximize" | "close") {
       </button>
       <button
         type="button"
-        class="inline-flex h-5 w-7 items-center justify-center rounded-[var(--radius-chip)] text-muted-foreground transi-fast hover:bg-black/6 hover:text-foreground"
+        class="inline-flex h-5 w-7 items-center justify-center rounded-[var(--radius-chip)] text-muted-foreground transi-fast hover:bg-caption-hover hover:text-foreground"
         title="最大化"
         @click="winAction('toggleMaximize')"
       >
@@ -64,7 +64,7 @@ async function winAction(action: "minimize" | "toggleMaximize" | "close") {
       </button>
       <button
         type="button"
-        class="inline-flex h-5 w-7 items-center justify-center rounded-[var(--radius-chip)] text-muted-foreground transi-fast hover:bg-[#c42b1c] hover:text-white"
+        class="inline-flex h-5 w-7 items-center justify-center rounded-[var(--radius-chip)] text-muted-foreground transi-fast hover:bg-caption-close hover:text-white"
         title="关闭"
         @click="winAction('close')"
       >

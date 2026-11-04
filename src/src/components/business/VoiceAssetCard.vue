@@ -45,7 +45,7 @@ function togglePlay() {
 
 <template>
   <div
-    class="group flex flex-col gap-2 rounded-[var(--radius-card)] border border-border bg-card p-3 shadow-[var(--shadow-card)] transi-feedback hover:border-[#c4c4c4] hover:shadow-[var(--shadow-raised)]"
+    class="group flex flex-col gap-2 rounded-[var(--radius-card)] border border-border bg-card p-3 shadow-[var(--shadow-card)] transi-feedback hover:border-border-card-hover hover:shadow-[var(--shadow-raised)]"
   >
     <!-- 头像 + 名称 + 平台徽标 -->
     <div class="flex items-center gap-2.5">
