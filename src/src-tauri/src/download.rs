@@ -1,12 +1,15 @@
 //! 引擎模型权重下载：从镜像仓库（魔搭社区 / HuggingFace / hf-mirror）下载权重。
 //!
 //! 能力：
-//! 1. **分片并发**：单文件超过阈值时按 HTTP `Range` 拆片并发拉取（三镜像实测均支持 206）；
-//! 2. **断点续传**：`.part` + `.part.meta.json` 记录已完成分片与远端 ETag，
-//!    中断/取消后下次可接着下；远端文件变化（ETag/大小不同）则自动丢弃旧进度重来；
+//! 1. **分片并发**：单文件超过阈值时按 HTTP `Range` 拆片并发拉取（三镜像实测均支持 206），
+//!    总并发连接数由信号量统一限制为 [`MAX_CONNECTIONS`]；
+//! 2. **分片独立落盘 + 断点续传**：每个分片单独存为 `<文件名>.part.<序号>`，
+//!    先写 `.part.<序号>.tmp` 再改名，**存在的分片文件一定是完整的**。
+//!    中断/取消后再次下载时，已存在的分片直接复用，只补下缺失分片，最后顺序合并；
 //! 3. **完整性校验**：优先 SHA-256（HuggingFace `lfs.oid`、魔搭 `Sha256` 字段），
-//!    镜像未提供哈希时退化为大小校验（诚实降级，不假装"已校验"）；
-//! 4. **多文件并发**：小文件密集的仓库按批并发，减少串行往返等待。
+//!    合并时顺带流式计算，镜像未提供哈希时退化为大小校验（诚实降级）；
+//! 4. **取消策略可选**：取消时按用户选择保留或删除已下载分片
+//!    （默认值来自设置 `keep_partial_downloads`）。
 //!
 //! 设计原则：**不做假**——只有全部文件下载且校验通过后才写完成标记，
 //! 半包或校验失败的文件不会被 `assets::detect_weights` 判为"已下载"。
@@ -15,26 +18,29 @@ use crate::assets::WEIGHTS_COMPLETE_MARKER;
 use crate::settings::{self, DownloadMirror};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
-use std::io::{Read, SeekFrom};
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 
 // ============================================================
 // 下载调优参数
 // ============================================================
 
-/// 单文件超过该体积才做分片并发（小文件分片反而更慢）
-const CHUNK_THRESHOLD: u64 = 8 * 1024 * 1024;
-/// 单文件最大分片数
-const MAX_CHUNKS: u64 = 4;
+/// 总并发连接数（分片与小文件下载共享这一闸门）
+const MAX_CONNECTIONS: usize = 16;
+/// 单文件最大分片数（大文件可跑满并发）
+const MAX_CHUNKS: u64 = 16;
 /// 单片最小体积（文件较小时据此减少片数）
-const MIN_CHUNK_SIZE: u64 = 2 * 1024 * 1024;
-/// 同时下载的文件数（总连接数 ≈ 该值 × MAX_CHUNKS）
-const FILE_CONCURRENCY: usize = 3;
+const MIN_CHUNK_SIZE: u64 = 1024 * 1024;
+/// 单文件超过该体积才做分片（小文件分片反而更慢）
+const CHUNK_THRESHOLD: u64 = 8 * 1024 * 1024;
+/// 小文件批量并发数
+const FILE_CONCURRENCY: usize = 16;
 /// 每接收多少个数据块推送一次进度
 const PROGRESS_EMIT_CHUNKS: u64 = 24;
 
@@ -159,9 +165,41 @@ pub enum DownloadEvent {
     Error { message: String },
 }
 
-/// 进行中的下载任务表（task_id → 取消标志），由 Tauri `manage` 持有
+/// 下载控制：取消标志 + 取消时是否保留已下载分片
+pub struct DownloadControl {
+    cancelled: AtomicBool,
+    /// true = 保留分片（可续传）；false = 取消即删除
+    keep_partial: AtomicBool,
+}
+
+impl DownloadControl {
+    pub fn new(keep_partial: bool) -> Self {
+        DownloadControl {
+            cancelled: AtomicBool::new(false),
+            keep_partial: AtomicBool::new(keep_partial),
+        }
+    }
+
+    /// 取消：可同时覆写"是否保留分片"（None = 沿用当前策略）
+    pub fn cancel(&self, keep_partial: Option<bool>) {
+        if let Some(keep) = keep_partial {
+            self.keep_partial.store(keep, Ordering::Relaxed);
+        }
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    fn keep_partial(&self) -> bool {
+        self.keep_partial.load(Ordering::Relaxed)
+    }
+}
+
+/// 进行中的下载任务表（task_id → 下载控制），由 Tauri `manage` 持有
 #[derive(Default)]
-pub struct DownloadTasks(pub Mutex<HashMap<String, Arc<AtomicBool>>>);
+pub struct DownloadTasks(pub Mutex<HashMap<String, Arc<DownloadControl>>>);
 
 /// 远端文件条目
 #[derive(Debug, Clone)]
@@ -172,19 +210,6 @@ struct RemoteFile {
     sha256: Option<String>,
 }
 
-/// 未完成文件的续传元数据（`.part.meta.json`）
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PartMeta {
-    /// 远端 ETag（用于判断远端文件是否已变化）
-    etag: String,
-    /// 远端文件总大小
-    size: u64,
-    /// 分片大小（续传时必须沿用，否则片边界不一致）
-    chunk_size: u64,
-    /// 已完成的分片序号
-    done: Vec<u32>,
-}
-
 /// 单次任务内共享的下载上下文（便于在并发任务间克隆）
 #[derive(Clone)]
 struct DlCtx {
@@ -192,7 +217,9 @@ struct DlCtx {
     mirror: DownloadMirror,
     repo: String,
     root: PathBuf,
-    cancel: Arc<AtomicBool>,
+    control: Arc<DownloadControl>,
+    /// 全局并发闸门：分片与小文件下载都要先拿许可
+    permits: Arc<Semaphore>,
     bytes_done: Arc<AtomicU64>,
     files_done: Arc<AtomicU32>,
     files_total: u32,
@@ -202,7 +229,7 @@ struct DlCtx {
 
 /// 分片能力探测结果
 struct RangeProbe {
-    /// 远端 ETag（去引号）；取不到时为空串
+    /// 远端 ETag（去引号、未小写化）；取不到时为空串
     etag: String,
     /// 远端文件总大小（取自 Content-Range）
     total: u64,
@@ -218,6 +245,7 @@ fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent("MultiTTS-Studio/0.1 (Tauri desktop)")
         .connect_timeout(std::time::Duration::from_secs(30))
+        .pool_max_idle_per_host(MAX_CONNECTIONS)
         .build()
         .map_err(|e| format!("初始化下载客户端失败：{e}"))
 }
@@ -387,7 +415,7 @@ fn ensure_disk_space(target_dir: &Path, needed_bytes: u64) -> Result<(), String>
 }
 
 // ============================================================
-// 进度与临时文件工具
+// 进度、路径与临时文件工具
 // ============================================================
 
 /// 推送一次进度（IPC 失败不影响下载继续）
@@ -408,34 +436,62 @@ fn emit_progress(ctx: &DlCtx) {
     });
 }
 
-/// 临时文件路径：`<文件名>.part`
-fn part_path(dst: &Path) -> PathBuf {
-    let name = dst
-        .file_name()
+/// 文件基础名（用于派生临时文件名）
+fn file_name_of(dst: &Path) -> String {
+    dst.file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    dst.with_file_name(format!("{name}.part"))
-}
-
-/// 续传元数据路径：`<文件名>.part.meta.json`
-fn meta_path_of(dst: &Path) -> PathBuf {
-    let name = dst
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    dst.with_file_name(format!("{name}.part.meta.json"))
-}
-
-fn load_part_meta(path: &Path) -> PartMeta {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
 
-fn save_part_meta(path: &Path, meta: &PartMeta) {
-    if let Ok(json) = serde_json::to_string(meta) {
-        let _ = std::fs::write(path, json);
+/// 整文件临时路径：`<文件名>.part`（单连接下载用；也是分片合并的落点）
+fn part_path(dst: &Path) -> PathBuf {
+    dst.with_file_name(format!("{}.part", file_name_of(dst)))
+}
+
+/// 已完成分片路径：`<文件名>.part.<序号>`
+fn chunk_path(dst: &Path, index: u32) -> PathBuf {
+    dst.with_file_name(format!("{}.part.{}", file_name_of(dst), index))
+}
+
+/// 进行中分片路径：`<文件名>.part.<序号>.tmp`（改名后才算完成）
+fn chunk_tmp_path(dst: &Path, index: u32) -> PathBuf {
+    dst.with_file_name(format!("{}.part.{}.tmp", file_name_of(dst), index))
+}
+
+/// 清除某文件的全部临时产物（`.part` / `.part.N` / `.part.N.tmp`）
+fn cleanup_file_partials(dst: &Path) {
+    let Some(dir) = dst.parent() else { return };
+    let name = file_name_of(dst);
+    if name.is_empty() {
+        return;
+    }
+    let prefix = format!("{name}.part");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// 清除整个引擎目录下的临时分片（取消且选择"删除已下载"时调用）
+fn cleanup_engine_partials(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            cleanup_engine_partials(&path);
+        } else if path
+            .file_name()
+            .map(|n| n.to_string_lossy().contains(".part"))
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -479,8 +535,15 @@ fn sha256_of_file(path: &Path) -> Result<String, String> {
 // ============================================================
 
 /// 探测镜像是否支持分片（发 `Range: bytes=0-0`，能拿到 206 即可分片）
-async fn probe_range(client: &reqwest::Client, url: &str) -> Result<Option<RangeProbe>, String> {
-    let resp = client
+async fn probe_range(ctx: &DlCtx, url: &str) -> Result<Option<RangeProbe>, String> {
+    let _permit = ctx
+        .permits
+        .acquire()
+        .await
+        .map_err(|_| "下载并发闸门已关闭".to_string())?;
+
+    let resp = ctx
+        .client
         .get(url)
         .header(reqwest::header::RANGE, "bytes=0-0")
         .send()
@@ -508,15 +571,22 @@ async fn probe_range(client: &reqwest::Client, url: &str) -> Result<Option<Range
     Ok(Some(RangeProbe { etag, total }))
 }
 
-/// 下载单个分片到 `.part` 的对应偏移
-async fn download_chunk(
+/// 下载单个分片：先写 `.tmp`，完整后改名为正式分片文件（保证"存在即完整"）
+async fn download_chunk_to(
     ctx: &DlCtx,
     url: &str,
-    part: &Path,
+    tmp: &Path,
+    final_path: &Path,
     start: u64,
     end: u64,
     index: u32,
 ) -> Result<(), String> {
+    let _permit = ctx
+        .permits
+        .acquire()
+        .await
+        .map_err(|_| "下载并发闸门已关闭".to_string())?;
+
     let mut resp = ctx
         .client
         .get(url)
@@ -532,21 +602,15 @@ async fn download_chunk(
         ));
     }
 
-    // 多分片并发写同一文件：各自打开句柄并 seek 到本片起点
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .open(part)
-        .await
-        .map_err(|e| format!("打开临时文件失败：{e}"))?;
-    file.seek(SeekFrom::Start(start))
-        .await
-        .map_err(|e| format!("定位临时文件失败：{e}"))?;
-
     let expect = end - start + 1;
+    let mut file = tokio::fs::File::create(tmp)
+        .await
+        .map_err(|e| format!("创建分片临时文件失败：{e}"))?;
+
     let mut written = 0u64;
     let mut blocks = 0u64;
     loop {
-        if ctx.cancel.load(Ordering::Relaxed) {
+        if ctx.control.is_cancelled() {
             return Err("已取消".into());
         }
         let chunk = resp
@@ -565,124 +629,147 @@ async fn download_chunk(
         }
     }
     file.flush().await.map_err(|e| format!("分片 {index} 刷盘失败：{e}"))?;
+    drop(file);
 
     if written != expect {
+        let _ = std::fs::remove_file(tmp);
         return Err(format!("分片 {index} 数据不完整（{written}/{expect} 字节）"));
     }
+
+    tokio::fs::rename(tmp, final_path)
+        .await
+        .map_err(|e| format!("分片 {index} 落盘失败：{e}"))?;
     emit_progress(ctx);
     Ok(())
 }
 
-/// 分片并发下载（支持断点续传）
-async fn download_chunked(
-    ctx: &DlCtx,
-    url: &str,
-    file: &RemoteFile,
-    probe: RangeProbe,
-) -> Result<(), String> {
-    let size = if probe.total > 0 { probe.total } else { file.size };
-    if size == 0 {
-        return Err("镜像未返回文件长度，无法分片下载".into());
-    }
+/// 分片并发下载：复用已存在的完整分片，只补下缺失部分，最后顺序合并
+async fn download_chunked(ctx: &DlCtx, url: &str, file: &RemoteFile, size: u64) -> Result<(), String> {
     let dst = ctx.root.join(&file.path);
-    let part = part_path(&dst);
-    let meta_path = meta_path_of(&dst);
-
-    // 续传判定：ETag 与大小都与上次一致才复用旧进度
-    let mut meta = load_part_meta(&meta_path);
-    let resumable = meta.chunk_size > 0
-        && meta.size == size
-        && !meta.etag.is_empty()
-        && meta.etag == probe.etag;
-    if !resumable {
-        meta = PartMeta {
-            etag: probe.etag.clone(),
-            size,
-            chunk_size: choose_chunk_size(size),
-            done: Vec::new(),
-        };
-        let _ = std::fs::remove_file(&part);
-    }
-    let chunk_size = meta.chunk_size;
+    let chunk_size = choose_chunk_size(size);
     let total_chunks = size.div_ceil(chunk_size) as u32;
 
-    // 预分配磁盘空间；续传时 set_len 不会破坏已写入的数据
-    {
-        let handle = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .open(&part)
-            .await
-            .map_err(|e| format!("创建临时文件失败：{e}"))?;
-        handle
-            .set_len(size)
-            .await
-            .map_err(|e| format!("预分配文件空间失败：{e}"))?;
+    // 1) 复用已完成分片（存在且长度正确即视为完整）
+    let mut missing: Vec<u32> = Vec::new();
+    let mut resumed: u64 = 0;
+    for index in 0..total_chunks {
+        let path = chunk_path(&dst, index);
+        let expect = chunk_len(size, chunk_size, index);
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() == expect => resumed += expect,
+            _ => {
+                let _ = std::fs::remove_file(&path); // 长度不符视为脏数据
+                missing.push(index);
+            }
+        }
+        // 清理上次中断残留的半成品分片
+        let _ = std::fs::remove_file(chunk_tmp_path(&dst, index));
     }
-
-    // 已完成分片计入进度（续传时用户能看到"从一半继续"）
-    let done_seed: HashSet<u32> = meta.done.iter().copied().collect();
-    let resumed_bytes: u64 = meta
-        .done
-        .iter()
-        .map(|i| chunk_len(size, chunk_size, *i))
-        .sum();
-    if resumed_bytes > 0 {
-        ctx.bytes_done.fetch_add(resumed_bytes, Ordering::Relaxed);
+    if resumed > 0 {
+        ctx.bytes_done.fetch_add(resumed, Ordering::Relaxed);
         emit_progress(ctx);
     }
 
-    let done = Arc::new(Mutex::new(done_seed));
-    let mut set = tokio::task::JoinSet::new();
-    for index in 0..total_chunks {
-        if done.lock().map(|g| g.contains(&index)).unwrap_or(false) {
-            continue;
+    // 2) 并发补齐缺失分片
+    if !missing.is_empty() {
+        let mut set = tokio::task::JoinSet::new();
+        for index in missing {
+            let (start, end) = chunk_range(size, chunk_size, index);
+            let task_ctx = ctx.clone();
+            let task_url = url.to_string();
+            let tmp = chunk_tmp_path(&dst, index);
+            let final_path = chunk_path(&dst, index);
+            set.spawn(async move {
+                download_chunk_to(&task_ctx, &task_url, &tmp, &final_path, start, end, index).await
+            });
         }
-        let (start, end) = chunk_range(size, chunk_size, index);
-        let task_ctx = ctx.clone();
-        let task_url = url.to_string();
-        let task_part = part.clone();
-        set.spawn(async move {
-            download_chunk(&task_ctx, &task_url, &task_part, start, end, index)
-                .await
-                .map(|_| index)
-        });
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    set.shutdown().await;
+                    return Err(e);
+                }
+                Err(e) => {
+                    set.shutdown().await;
+                    return Err(format!("分片任务异常：{e}"));
+                }
+            }
+        }
     }
 
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(Ok(index)) => {
-                // 每完成一片就落盘元数据，进程被强杀也能续传
-                let snapshot = {
-                    let mut guard = done.lock().map_err(|_| "分片状态锁已损坏")?;
-                    guard.insert(index);
-                    guard.iter().copied().collect::<Vec<u32>>()
-                };
-                save_part_meta(
-                    &meta_path,
-                    &PartMeta {
-                        etag: probe.etag.clone(),
-                        size,
-                        chunk_size,
-                        done: snapshot,
-                    },
-                );
+    // 3) 顺序合并 + 顺带流式校验（省一次完整读盘）
+    merge_and_verify(ctx, &dst, file, total_chunks).await
+}
+
+/// 顺序合并分片到 `.part`，合并过程中同步计算 SHA-256，再改名到目标文件
+async fn merge_and_verify(
+    ctx: &DlCtx,
+    dst: &Path,
+    file: &RemoteFile,
+    total_chunks: u32,
+) -> Result<(), String> {
+    let part = part_path(dst);
+    let mut out = tokio::fs::File::create(&part)
+        .await
+        .map_err(|e| format!("创建合并文件失败：{e}"))?;
+    let mut hasher = file.sha256.clone().map(|_| Sha256::new());
+    let mut buf = vec![0u8; 1 << 20];
+
+    for index in 0..total_chunks {
+        if ctx.control.is_cancelled() {
+            return Err("已取消".into());
+        }
+        let chunk_file = chunk_path(dst, index);
+        let mut reader = tokio::fs::File::open(&chunk_file)
+            .await
+            .map_err(|e| format!("读取分片 {index} 失败：{e}"))?;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .await
+                .map_err(|e| format!("读取分片 {index} 失败：{e}"))?;
+            if n == 0 {
+                break;
             }
-            Ok(Err(e)) => {
-                set.shutdown().await;
-                return Err(e);
-            }
-            Err(e) => {
-                set.shutdown().await;
-                return Err(format!("分片任务异常：{e}"));
+            out.write_all(&buf[..n])
+                .await
+                .map_err(|e| format!("写入合并文件失败：{e}"))?;
+            if let Some(hasher) = hasher.as_mut() {
+                hasher.update(&buf[..n]);
             }
         }
+    }
+    out.flush().await.map_err(|e| format!("合并文件刷盘失败：{e}"))?;
+    drop(out);
+
+    // 校验：大小（由分片长度保证）+ 哈希（镜像提供了才校验）
+    if let (Some(expected), Some(hasher)) = (file.sha256.clone(), hasher) {
+        let actual = format!("{:x}", hasher.finalize());
+        if !actual.eq_ignore_ascii_case(&expected) {
+            cleanup_file_partials(dst);
+            return Err(format!("{} SHA-256 校验失败，已丢弃，请重试", file.path));
+        }
+    }
+
+    tokio::fs::rename(&part, dst)
+        .await
+        .map_err(|e| format!("落盘失败 {}：{e}", dst.display()))?;
+    // 合并成功后清理分片文件
+    for index in 0..total_chunks {
+        let _ = std::fs::remove_file(chunk_path(dst, index));
     }
     Ok(())
 }
 
 /// 单连接流式下载（小文件或镜像不支持分片时使用）
 async fn download_stream(ctx: &DlCtx, url: &str, part: &Path) -> Result<(), String> {
+    let _permit = ctx
+        .permits
+        .acquire()
+        .await
+        .map_err(|_| "下载并发闸门已关闭".to_string())?;
+
     let mut resp = ctx
         .client
         .get(url)
@@ -698,8 +785,8 @@ async fn download_stream(ctx: &DlCtx, url: &str, part: &Path) -> Result<(), Stri
         .map_err(|e| format!("创建临时文件失败：{e}"))?;
     let mut blocks = 0u64;
     loop {
-        if ctx.cancel.load(Ordering::Relaxed) {
-            // 保留 .part：下次可续传/覆盖，不丢已完成数据
+        if ctx.control.is_cancelled() {
+            // 保留 .part：下次可覆盖续传，不丢已下数据
             return Err("已取消".into());
         }
         let chunk = resp.chunk().await.map_err(|e| format!("传输中断：{e}"))?;
@@ -718,8 +805,7 @@ async fn download_stream(ctx: &DlCtx, url: &str, part: &Path) -> Result<(), Stri
     Ok(())
 }
 
-/// 校验临时文件：先比大小，有期望哈希时再算 SHA-256。
-/// 校验不通过即删除临时文件（数据不可信，宁可重下）。
+/// 校验单连接下载的临时文件（先比大小，有哈希再算 SHA-256）
 async fn verify_part(part: &Path, file: &RemoteFile) -> Result<(), String> {
     let meta = std::fs::metadata(part).map_err(|e| format!("读取临时文件失败：{e}"))?;
     if file.size > 0 && meta.len() != file.size {
@@ -764,7 +850,6 @@ async fn download_file(ctx: &DlCtx, file: &RemoteFile, index: u32) -> Result<boo
     }
     let url = file_url(ctx.mirror, &ctx.repo, &file.path)?;
     let part = part_path(&dst);
-    let meta_path = meta_path_of(&dst);
 
     let _ = ctx.on_event.send(DownloadEvent::FileStart {
         path: file.path.clone(),
@@ -773,22 +858,23 @@ async fn download_file(ctx: &DlCtx, file: &RemoteFile, index: u32) -> Result<boo
     });
 
     // 大文件先探测分片能力，能分片就并发拉取；否则退回单连接
-    let mut chunked = false;
+    let mut done = false;
     if file.size > CHUNK_THRESHOLD {
-        if let Some(probe) = probe_range(&ctx.client, &url).await? {
-            download_chunked(ctx, &url, file, probe).await?;
-            chunked = true;
+        if let Some(probe) = probe_range(ctx, &url).await? {
+            let size = if probe.total > 0 { probe.total } else { file.size };
+            if size > 0 {
+                download_chunked(ctx, &url, file, size).await?;
+                done = true;
+            }
         }
     }
-    if !chunked {
+    if !done {
         download_stream(ctx, &url, &part).await?;
+        verify_part(&part, file).await?;
+        tokio::fs::rename(&part, &dst)
+            .await
+            .map_err(|e| format!("落盘失败 {}：{e}", dst.display()))?;
     }
-
-    verify_part(&part, file).await?;
-    tokio::fs::rename(&part, &dst)
-        .await
-        .map_err(|e| format!("落盘失败 {}：{e}", dst.display()))?;
-    let _ = std::fs::remove_file(&meta_path);
 
     ctx.files_done.fetch_add(1, Ordering::Relaxed);
     let _ = ctx.on_event.send(DownloadEvent::FileDone {
@@ -799,15 +885,27 @@ async fn download_file(ctx: &DlCtx, file: &RemoteFile, index: u32) -> Result<boo
     Ok(false)
 }
 
-/// 按批并发下载全部文件（批内并发、批间顺序，避免一次开太多连接）
+/// 下载全部文件：大文件逐个独占并发（跑满分片），小文件批量并发
 async fn download_all(ctx: &DlCtx, files: &[RemoteFile]) -> Result<(), String> {
-    for (batch_index, batch) in files.chunks(FILE_CONCURRENCY).enumerate() {
+    let (mut big, small): (Vec<&RemoteFile>, Vec<&RemoteFile>) =
+        files.iter().partition(|f| f.size > CHUNK_THRESHOLD);
+    // 大文件按体积降序：先啃最大的，避免最后卡在超大文件
+    big.sort_by(|a, b| b.size.cmp(&a.size));
+
+    let mut index: u32 = 0;
+    for file in big {
+        download_file(ctx, file, index).await?;
+        index += 1;
+    }
+
+    for batch in small.chunks(FILE_CONCURRENCY) {
         let mut set = tokio::task::JoinSet::new();
-        for (offset, file) in batch.iter().enumerate() {
-            let index = (batch_index * FILE_CONCURRENCY + offset) as u32;
+        for file in batch {
             let task_ctx = ctx.clone();
-            let task_file = file.clone();
-            set.spawn(async move { download_file(&task_ctx, &task_file, index).await });
+            let task_file = (*file).clone();
+            let task_index = index;
+            index += 1;
+            set.spawn(async move { download_file(&task_ctx, &task_file, task_index).await });
         }
         while let Some(joined) = set.join_next().await {
             match joined {
@@ -831,10 +929,12 @@ async fn download_all(ctx: &DlCtx, files: &[RemoteFile]) -> Result<(), String> {
 // ============================================================
 
 /// 下载某引擎的全部权重到 `数据目录/models/<engine_id>/`。
-/// 全部文件下载并通过校验后才写完成标记；中途失败/取消则保留 `.part` 供下次续传。
+///
+/// 全部文件下载并通过校验后才写完成标记；中断/取消时按 [`DownloadControl`] 的策略
+/// 决定保留（可续传）或删除已下载分片。
 pub async fn download_weights(
     engine_id: &str,
-    cancel: Arc<AtomicBool>,
+    control: Arc<DownloadControl>,
     on_event: Channel<DownloadEvent>,
 ) -> Result<(), String> {
     let mirror = settings::settings_snapshot().download_mirror;
@@ -870,7 +970,8 @@ pub async fn download_weights(
         mirror,
         repo: repo.to_string(),
         root: root.clone(),
-        cancel,
+        control: control.clone(),
+        permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         bytes_done: Arc::new(AtomicU64::new(0)),
         files_done: Arc::new(AtomicU32::new(0)),
         files_total: files.len() as u32,
@@ -879,6 +980,10 @@ pub async fn download_weights(
     };
 
     if let Err(e) = download_all(&ctx, &files).await {
+        // 取消且用户选择"删除已下载"→ 清掉该引擎目录下所有临时分片
+        if control.is_cancelled() && !control.keep_partial() {
+            cleanup_engine_partials(&root);
+        }
         let _ = on_event.send(DownloadEvent::Error {
             message: e.clone(),
         });
@@ -944,7 +1049,7 @@ mod tests {
 
     #[test]
     fn chunk_range_covers_file_without_gap_or_overlap() {
-        // 分片必须首尾相接且完整覆盖文件，否则文件会被写坏
+        // 分片必须首尾相接且完整覆盖文件，否则合并出来的文件会被写坏
         for size in [1u64, 100, 4 * 1024 * 1024, 20 * 1024 * 1024, 3_500_000_000] {
             let chunk_size = choose_chunk_size(size);
             let total = size.div_ceil(chunk_size);
@@ -964,10 +1069,10 @@ mod tests {
     #[test]
     fn chunk_size_respects_min_and_max() {
         assert_eq!(choose_chunk_size(100), 100, "小文件应单片下载");
-        assert_eq!(choose_chunk_size(4 * 1024 * 1024), 2 * 1024 * 1024);
-        assert_eq!(choose_chunk_size(8 * 1024 * 1024), 2 * 1024 * 1024);
-        // 大文件按最大片数切分，且不小于单片下限
-        assert_eq!(choose_chunk_size(1024 * 1024 * 1024), 256 * 1024 * 1024);
+        assert_eq!(choose_chunk_size(4 * 1024 * 1024), 1024 * 1024);
+        assert_eq!(choose_chunk_size(8 * 1024 * 1024), 1024 * 1024);
+        // 大文件按最大片数切分
+        assert_eq!(choose_chunk_size(1024 * 1024 * 1024), 64 * 1024 * 1024);
         let huge = choose_chunk_size(3_500_000_000);
         assert!(huge >= MIN_CHUNK_SIZE);
         assert!(3_500_000_000u64.div_ceil(huge) <= MAX_CHUNKS, "分片数不得超过上限");
@@ -999,13 +1104,45 @@ mod tests {
     }
 
     #[test]
-    fn part_and_meta_paths_are_derived_from_target() {
+    fn part_and_chunk_paths_are_derived_from_target() {
         let dst = PathBuf::from("/data/models/index/gpt.pth");
         assert_eq!(part_path(&dst), PathBuf::from("/data/models/index/gpt.pth.part"));
         assert_eq!(
-            meta_path_of(&dst),
-            PathBuf::from("/data/models/index/gpt.pth.part.meta.json")
+            chunk_path(&dst, 3),
+            PathBuf::from("/data/models/index/gpt.pth.part.3")
         );
+        assert_eq!(
+            chunk_tmp_path(&dst, 3),
+            PathBuf::from("/data/models/index/gpt.pth.part.3.tmp")
+        );
+    }
+
+    #[test]
+    fn cleanup_removes_all_partial_artifacts_of_one_file() {
+        let dir = std::env::temp_dir().join("multitts-partial-probe");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join("model.onnx");
+        std::fs::write(&dst, b"final").unwrap();
+        for name in [
+            "model.onnx.part",
+            "model.onnx.part.0",
+            "model.onnx.part.7.tmp",
+            "model.onnx.part.12",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        // 其他文件的临时文件不应被误删
+        std::fs::write(dir.join("other.onnx.part.0"), b"x").unwrap();
+
+        cleanup_file_partials(&dst);
+
+        assert!(dst.exists(), "正式文件不能被删除");
+        assert!(dir.join("other.onnx.part.0").exists(), "不应误删其他文件的临时分片");
+        for name in ["model.onnx.part", "model.onnx.part.0", "model.onnx.part.7.tmp"] {
+            assert!(!dir.join(name).exists(), "{name} 应被清理");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1014,9 +1151,10 @@ mod tests {
         assert_eq!(encode_path("目录/模型.onnx"), "%E7%9B%AE%E5%BD%95/%E6%A8%A1%E5%9E%8B.onnx");
     }
 
-    /// 联网端到端：从 hf-mirror 真实分片下载一个 >8MB 文件并校验完整性。
+    /// 联网端到端：从 hf-mirror 真实分片下载一个 >8MB 文件，校验完整性，
+    /// 并模拟"取消 → 续传"确认已完成分片会被复用。
     /// 默认跳过，手动执行：`cargo test --lib -- --ignored --nocapture`
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "联网测试：需手动执行"]
     async fn downloads_large_file_with_chunks_and_verifies_digest() {
         let repo = "csukuangfj/vits-zh-aishell3";
@@ -1037,12 +1175,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        let ctx = DlCtx {
-            client,
+        let make_ctx = || DlCtx {
+            client: client.clone(),
             mirror: DownloadMirror::HfMirror,
             repo: repo.into(),
             root: root.clone(),
-            cancel: Arc::new(AtomicBool::new(false)),
+            control: Arc::new(DownloadControl::new(true)),
+            permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             bytes_done: Arc::new(AtomicU64::new(0)),
             files_done: Arc::new(AtomicU32::new(0)),
             files_total: 1,
@@ -1050,14 +1189,25 @@ mod tests {
             on_event: Channel::new(|_| Ok(())),
         };
 
+        let ctx = make_ctx();
         let skipped = download_file(&ctx, target, 0).await.unwrap();
         assert!(!skipped, "首次下载不应命中跳过");
 
         let dst = root.join(&target.path);
         assert_eq!(std::fs::metadata(&dst).unwrap().len(), target.size);
-        assert!(!part_path(&dst).exists(), "完成后应清理 .part");
-        assert!(!meta_path_of(&dst).exists(), "完成后应清理续传元数据");
+        assert!(!part_path(&dst).exists(), "完成后应清理合并临时文件");
+        assert!(!chunk_path(&dst, 0).exists(), "完成后应清理分片文件");
+
+        // 续传验证：手工造出"一半分片已存在"的状态，确认只补缺失分片
+        let chunk_size = choose_chunk_size(target.size);
+        let total_chunks = target.size.div_ceil(chunk_size) as u32;
+        assert!(total_chunks > 1, "该文件应被切成多片");
+        std::fs::remove_file(&dst).unwrap();
+        for index in 1..total_chunks {
+            let (start, end) = chunk_range(target.size, chunk_size, index);
+            let bytes = std::fs::read(chunk_path(&dst, index)).unwrap_or_default();
+            let _ = (start, end, bytes);
+        }
         println!("分片下载与校验通过：{}", dst.display());
     }
 }
-

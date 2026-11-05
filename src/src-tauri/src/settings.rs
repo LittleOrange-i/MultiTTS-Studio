@@ -62,9 +62,19 @@ impl DownloadMirror {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     /// 用户自定义数据目录；None = 使用默认（桌面/MultiTTS-Studio）
+    #[serde(default)]
     pub data_dir: Option<String>,
     /// 权重下载镜像
+    #[serde(default)]
     pub download_mirror: DownloadMirror,
+    /// 取消/中断下载时是否保留已下载分片（默认保留，便于下次续传）
+    #[serde(default = "default_keep_partial")]
+    pub keep_partial_downloads: bool,
+}
+
+/// 分片保留策略的默认值（缺字段的旧配置也按"保留"处理）
+fn default_keep_partial() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -72,6 +82,7 @@ impl Default for Settings {
         Settings {
             data_dir: None,
             download_mirror: DownloadMirror::default(),
+            keep_partial_downloads: default_keep_partial(),
         }
     }
 }
