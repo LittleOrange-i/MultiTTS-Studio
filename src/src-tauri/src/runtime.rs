@@ -35,25 +35,29 @@ pub struct EnvSpec {
     pub label: &'static str,
     /// Python 版本
     pub python: &'static str,
-    /// 依赖包（顺序即安装顺序）
+    /// 依赖包（无官方源码仓库时直接安装这些）
     pub packages: &'static [&'static str],
+    /// 官方源码仓库 zip（推理代码不在 PyPI，必须取仓库本体）
+    pub source_repo: Option<&'static str>,
+    /// 由应用写入源码目录的入口脚本名（把各家 API 统一成同一 CLI 形状）
+    pub entry_script: Option<&'static str>,
     /// 使用该环境的引擎
     pub engines: &'static [&'static str],
-    /// 用于判定"依赖已装好"的 CLI 入口名
+    /// 判定"依赖已装好"的 CLI 入口名（仅无源码仓库时使用）
     pub cli: &'static str,
-    /// CLI 入口缺失时的回退模块名（`python -m <module>`）
-    pub module: &'static str,
 }
 
 /// 全部环境规格（新增引擎只需在这里加一条）
 pub const ENV_SPECS: &[EnvSpec] = &[EnvSpec {
-    id: "onnx-tts-py310",
-    label: "ONNX TTS 环境",
+    id: "pytorch-tts-py310",
+    label: "PyTorch TTS 环境（IndexTTS-2.5）",
     python: "3.10",
-    packages: &["index-tts-2.5-onnx", "onnxruntime"],
+    packages: &[],
+    // 官方实现：推理代码在仓库里（`indextts.infer_v2_5`），不在 PyPI
+    source_repo: Some("https://github.com/index-tts/index-tts/archive/refs/heads/main.zip"),
+    entry_script: Some("mt_synth.py"),
     engines: &["index"],
-    cli: "index-tts-2.5-onnx",
-    module: "index_tts_2_5_onnx",
+    cli: "",
 }];
 
 /// 查找某引擎使用的环境规格
@@ -128,6 +132,16 @@ fn env_cli(spec: &EnvSpec) -> PathBuf {
     } else {
         env_dir(spec).join("bin").join(spec.cli)
     }
+}
+
+/// 官方源码仓库的解压目录：`runtimes/src/<env-id>`
+pub fn src_dir(spec: &EnvSpec) -> PathBuf {
+    runtimes_root().join("src").join(spec.id)
+}
+
+/// 环境入口脚本的绝对路径（有源码仓库时以脚本存在作为"就绪"判据）
+fn entry_script_path(spec: &EnvSpec) -> Option<PathBuf> {
+    spec.entry_script.map(|name| src_dir(spec).join(name))
 }
 
 /// 合成产物目录：`数据目录/outputs`
@@ -251,9 +265,14 @@ fn venv_ready(spec: &EnvSpec) -> bool {
     env_python(spec).is_file()
 }
 
-/// 推理依赖是否已装（CLI 入口存在即视为就绪）
+/// 推理依赖是否已装：
+/// - 有源码仓库的环境：以"入口脚本已生成"为判据（脚本在依赖装完后写入）；
+/// - 其余环境：以 CLI 入口存在为判据。
 fn deps_ready(spec: &EnvSpec) -> bool {
-    env_cli(spec).is_file()
+    match entry_script_path(spec) {
+        Some(path) => path.is_file(),
+        None => env_cli(spec).is_file(),
+    }
 }
 
 /// 组装某引擎的运行时状态（纯文件检测，不联网）
@@ -634,7 +653,121 @@ fn setup_env(
     Ok(())
 }
 
-/// 安装入口（异步：先下载 uv，再把阻塞安装放到阻塞线程池）
+/// 是否检测到 NVIDIA 显卡（决定装 CUDA 版还是 CPU 版 PyTorch）
+fn has_nvidia_gpu() -> bool {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.arg("-L");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// 源码仓库是否已就绪（解压完成判据：目录非空）
+fn repo_ready(spec: &EnvSpec) -> bool {
+    spec.source_repo.is_some() && dir_has_content(&src_dir(spec))
+}
+
+/// 解压 GitHub 仓库 zip 到源码目录（自动剥离 `repo-main/` 顶层目录）
+fn extract_repo_zip(spec: &EnvSpec, zip_path: &Path) -> Result<(), String> {
+    let file = std::fs::File::open(zip_path).map_err(|e| format!("打开源码包失败：{e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("解析源码包失败：{e}"))?;
+    let dst = src_dir(spec);
+    std::fs::create_dir_all(&dst).map_err(|e| format!("创建源码目录失败：{e}"))?;
+
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|e| format!("读取源码包条目失败：{e}"))?;
+        // enclosed_name 防路径穿越
+        let Some(raw) = entry.enclosed_name() else {
+            continue;
+        };
+        // 剥离 GitHub zip 的顶层目录
+        let rel: PathBuf = raw.components().skip(1).collect();
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let target = dst.join(&rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|e| format!("创建目录失败：{e}"))?;
+        } else {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+            }
+            let mut out =
+                std::fs::File::create(&target).map_err(|e| format!("写出源码失败：{e}"))?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| format!("解压源码失败：{e}"))?;
+        }
+    }
+    let _ = std::fs::remove_file(zip_path);
+    Ok(())
+}
+
+/// 写入统一形状的合成入口脚本（各家引擎的 API 差异都在这里抹平，
+/// 应用侧只依赖 `--ref/--text/--out/--model-dir` 这一套参数）
+fn write_entry_script(spec: &EnvSpec) -> Result<(), String> {
+    let Some(name) = spec.entry_script else {
+        return Ok(());
+    };
+    let body = match spec.id {
+        "pytorch-tts-py310" => INDEX_ENTRY_SCRIPT,
+        _ => return Ok(()),
+    };
+    let path = src_dir(spec).join(name);
+    std::fs::write(&path, body).map_err(|e| format!("写入入口脚本失败：{e}"))
+}
+
+/// IndexTTS-2.5 的官方调用形状（来源：IndexTeam/IndexTTS-2.5 模型卡示例）
+const INDEX_ENTRY_SCRIPT: &str = r#"# -*- coding: utf-8 -*-
+"""MultiTTS Studio 生成的 IndexTTS-2.5 合成入口（统一 CLI 形状）。
+
+由应用写出，重新安装会被覆盖，请勿手改。
+"""
+import argparse
+import os
+import sys
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="IndexTTS-2.5 synth entry")
+    parser.add_argument("--ref", required=True, help="reference audio")
+    parser.add_argument("--text", required=True, help="text to synthesize")
+    parser.add_argument("--out", required=True, help="output wav")
+    parser.add_argument("--model-dir", required=True, help="checkpoints dir")
+    parser.add_argument("--lang", default="ZH")
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--duration-factor", type=float, default=1.0)
+    args = parser.parse_args()
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from indextts.infer_v2_5 import IndexTTS2
+
+    cfg = os.path.join(args.model_dir, "config.yaml")
+    use_bf16 = args.device.lower() != "cpu"
+    tts = IndexTTS2(cfg_path=cfg, model_dir=args.model_dir, use_bf16=use_bf16)
+    tts.infer(
+        spk_audio_prompt=args.ref,
+        text=args.text,
+        lang=args.lang.upper(),
+        output_path=args.out,
+        duration_factor=args.duration_factor,
+    )
+    print("[mt] done -> " + args.out)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"#;
+
+/// 安装入口（异步：先下载 uv 与官方源码包，再把阻塞安装放到阻塞线程池）
 pub async fn install(
     engine_id: &str,
     cancel: Arc<AtomicBool>,
