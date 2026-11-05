@@ -28,6 +28,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "w
 tokio = { version = "1", features = ["fs", "io-util", "rt", "sync"] }
 # 下载完整性校验（SHA-256）
 sha2 = "0.10"
+# 解压自带运行时组件（uv 压缩包）
+zip = { version = "2", default-features = false, features = ["deflate"] }
 # 原生"选择文件夹"对话框
 tauri-plugin-dialog = "2"
 
