@@ -22,6 +22,8 @@
 | [三引擎集成方案](docs/三引擎集成方案-运行时管理器架构.md) | 引擎 Vendor 化 + 运行时管理器 + 统一网关 + 离线包工厂（三平台双出口） |
 | [离线语音包制作指导](docs/离线语音包制作指导-全流程可视化方案.md) | 五步无感向导 + 后台技术管线规格 |
 | [UI 设计方案](docs/UI设计方案-DesignSystem与组件层级.md) | TailwindCSS 4 + shadcn-vue 设计系统：Design Tokens / 三栏骨架 / 组件三层级 / z-index 规范 |
+| [UI 设计方案 v2.0](docs/UI设计方案v2.0-SoftFlat质感与TDesign对齐.md) | Soft Flat 质感：三层背景材质 + 彩色双层阴影 + 面板内高光 + 组件四态矩阵；TDesign 规范对齐 |
+| [完成度评估](docs/完成度评估-各模块开发状态与缺口清单.md) | 各模块开发状态、缺失接口、待实现页面与完成度评估（含工程质量缺口） |
 | [逆向实证报告](docs/逆向实证报告-MultiTTS反编译与离线通道验证.md) | 官方 APK 反编译：sherpa-onnx 引擎/VITS 分支/param JSON 代码级实证 |
 | [评估结论 v1-v3](docs/) | 需求演进过程的完整验证链（v1 包结构 → v2 克隆 → v3 聚合） |
 | [设计文档 v1-v3](docs/) | 工作台架构演进（v3 为在线聚合版，训练引擎按 v5 修订为 VITS 优先） |
@@ -36,7 +38,19 @@
 
 ## 状态
 
-📋 设计阶段完成（可行性已五轮验证锁定）——下一步 P0 实证（详见制作指导 §5）。
+📋 设计阶段完成（可行性已五轮验证锁定）；🖥 前端 UI 骨架已落地（v2.0 Soft Flat 视觉已实施，6 页面跑 mock）；⬜ 后端（Rust 核心层 + Python 聚合网关）待开发。
+
+**下一步 P0**：① sherpa-onnx 真机 PoC（最高风险）；② aggregator_svc 最小闭环（`/engines` + `/tts`）；③ yaml_gen/validator + 40 case 状态机测试。详见《完成度评估》。
+
+### 开发
+
+```bash
+cd src && npm install
+npm run dev          # 前端开发服务器（:5180）
+npm run build        # 类型检查 + 构建
+npm run tauri dev    # Tauri 桌面端
+node scripts/screenshot-pages.mjs   # 逐页截图（需 dev server 已启动）
+```
 
 ## License
 
