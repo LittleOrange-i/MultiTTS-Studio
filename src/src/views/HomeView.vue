@@ -18,20 +18,10 @@ function onSelect(platform: string) {
 </script>
 
 <template>
-  <!-- 相对定位容器：承载背景光斑装饰（pointer-events:none 不影响交互） -->
-  <div class="relative mx-auto max-w-4xl space-y-7 p-6">
-    <!-- 背景光斑：平台色柔光点缀右上/左下，打破纯灰底单调 -->
-    <div aria-hidden="true" class="pointer-events-none absolute inset-0 overflow-hidden">
-      <div
-        class="aurora-blob blob-drift right-[-60px] top-[-40px] size-64 bg-plat-offline/12"
-      />
-      <div
-        class="aurora-blob blob-drift-slow bottom-[120px] left-[-80px] size-72 bg-plat-gsv/10"
-      />
-    </div>
-
+  <!-- 背景材质已上提至全局 .app-canvas（v2.0 §2），本页不再自绘光斑 -->
+  <div class="mx-auto max-w-4xl space-y-7 p-6">
     <!-- Hero：关键词渐变强调 -->
-    <header class="enter-stagger relative space-y-1" style="--stagger-i: 0">
+    <header class="enter-stagger space-y-1" style="--stagger-i: 0">
       <h1 class="font-display text-display font-semibold text-foreground">
         欢迎回来。<span class="text-gradient">今天想做什么？</span>
       </h1>

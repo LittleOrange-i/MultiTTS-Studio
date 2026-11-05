@@ -14,7 +14,7 @@ mkdirSync(outDir, { recursive: true });
 // 待截图页面清单（路由路径 -> 文件名）
 const pages = [
   { path: "/", name: "home" },
-  { path: "/wizard/kuaishou", name: "wizard" },
+  { path: "/wizard/offline", name: "wizard" },
   { path: "/training", name: "training" },
   { path: "/materials", name: "materials" },
   { path: "/voices", name: "voices" },

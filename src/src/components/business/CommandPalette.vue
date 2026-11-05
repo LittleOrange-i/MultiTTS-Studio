@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useAppStore, PLATFORMS } from "@/stores/app";
 import { Command } from "lucide-vue-next";
@@ -16,6 +16,8 @@ interface Cmd {
   group: string;
   label: string;
   hint?: string;
+  /** 禁用态（v2.0 §5）：置灰且不可执行 */
+  disabled?: boolean;
   run: () => void;
 }
 
@@ -58,6 +60,27 @@ function run(cmd: Cmd) {
   store.cmdkOpen = false;
   query.value = "";
 }
+
+/** 键盘导航（v2.0 §5）：↑↓ 移动高亮、Enter 执行、Esc 关层 —— 消除"仅鼠标可操作"的无障碍缺口 */
+const activeIndex = ref(0);
+watch(commands, () => (activeIndex.value = 0));
+
+function onKeydown(e: KeyboardEvent) {
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    activeIndex.value = (activeIndex.value + 1) % Math.max(commands.value.length, 1);
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    activeIndex.value =
+      (activeIndex.value - 1 + commands.value.length) % Math.max(commands.value.length, 1);
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    const cmd = commands.value[activeIndex.value];
+    if (cmd) run(cmd);
+  } else if (e.key === "Escape") {
+    store.cmdkOpen = false;
+  }
+}
 </script>
 
 <template>
@@ -83,6 +106,7 @@ function run(cmd: Cmd) {
               autofocus
               placeholder="搜索命令、页面、平台…"
               class="h-full flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-faint-foreground"
+              @keydown="onKeydown"
             />
             <kbd
               class="rounded-[var(--radius-chip)] border border-border bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground"
@@ -91,8 +115,8 @@ function run(cmd: Cmd) {
             </kbd>
           </div>
 
-          <!-- 命令列表（项高 30px / 4px 圆角） -->
-          <div class="max-h-80 overflow-y-auto p-1">
+          <!-- 命令列表（项高 30px / 4px 圆角；四态 + 键盘高亮） -->
+          <div class="max-h-80 overflow-y-auto p-1" role="listbox">
             <template v-for="(cmd, i) in commands" :key="cmd.label">
               <div
                 v-if="i === 0 || commands[i - 1].group !== cmd.group"
@@ -101,8 +125,17 @@ function run(cmd: Cmd) {
                 {{ cmd.group }}
               </div>
               <button
-                class="flex h-[30px] w-full items-center justify-between rounded-[var(--radius-chip)] px-2 text-left text-sm text-foreground transi-fast hover:bg-accent active:bg-accent"
+                class="group flex h-[30px] w-full items-center justify-between rounded-[var(--radius-chip)] px-2 text-left text-sm text-foreground transi-fast hover:bg-accent active:bg-accent focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
+                :class="
+                  cn(
+                    (i === activeIndex || undefined) && 'bg-accent',
+                    cmd.disabled && 'cursor-not-allowed text-faint-foreground hover:bg-transparent',
+                  )
+                "
+                :aria-selected="i === activeIndex"
+                :disabled="cmd.disabled"
                 @click="run(cmd)"
+                @mouseenter="activeIndex = i"
               >
                 <span class="flex items-center gap-2">
                   <span

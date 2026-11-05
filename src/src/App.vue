@@ -7,6 +7,7 @@ import AppSidebar from "@/components/layout/AppSidebar.vue";
 import AppInspector from "@/components/layout/AppInspector.vue";
 import AppStatusBar from "@/components/layout/AppStatusBar.vue";
 import CommandPalette from "@/components/business/CommandPalette.vue";
+import Toaster from "@/components/ui/Toaster.vue";
 import { useGlobalShortcuts } from "@/composables/useGlobalShortcuts";
 
 /** App Shell（§2 三栏布局）
@@ -27,10 +28,14 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="flex h-full flex-col bg-background">
+  <div class="relative flex h-full flex-col">
+    <!-- 三层背景材质（v2.0 §2）：底色 + 品牌 wash + 细噪点
+         固定层，不参与滚动；三栏骨架以不透明实底压在其上形成层次 -->
+    <div class="app-canvas" aria-hidden="true" />
+
     <AppTitleBar />
 
-    <div class="flex min-h-0 flex-1">
+    <div class="relative z-(--z-content) flex min-h-0 flex-1">
       <AppSidebar />
 
       <!-- 主内容区（路由出口，页面自身管理滚动） -->
@@ -51,6 +56,9 @@ onMounted(() => {
 
     <!-- 全局浮层：⌘K（z-70） -->
     <CommandPalette />
+
+    <!-- 全局 Toast 挂载点（z-60，右下角堆叠） -->
+    <Toaster />
   </div>
 </template>
 

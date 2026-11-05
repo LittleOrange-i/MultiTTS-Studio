@@ -22,8 +22,8 @@
         "center": true,
         "decorations": false,
         "transparent": false,
-        "theme": "Dark",
-        "backgroundColor": "#0a0a0a"
+        "theme": "Light",
+        "backgroundColor": "#F5F5F5"
       }
     ],
     "security": {

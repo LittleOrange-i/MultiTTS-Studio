@@ -33,6 +33,17 @@ const platColor = computed(
     })[props.voice.platform],
 );
 
+/** 声波柱底色：按音色所属平台取色（修正原先硬编码 plat-offline 的 bug） */
+const waveColor = computed(
+  () =>
+    ({
+      offline: "bg-plat-offline/60",
+      gsv: "bg-plat-gsv/60",
+      index: "bg-plat-index/60",
+      breeze: "bg-plat-breeze/60",
+    })[props.voice.platform],
+);
+
 const localPlaying = ref("");
 
 const playing = computed(() => store.training.active ? "" : localPlaying.value === props.voice.id);
@@ -84,7 +95,7 @@ function togglePlay() {
       <span
         v-for="i in 24"
         :key="i"
-        class="w-0.5 rounded-full bg-plat-offline/60"
+        :class="cn('w-0.5 rounded-full', waveColor)"
         :style="{
           height: `${6 + Math.abs(Math.sin(i * 1.7)) * 10}px`,
           animation: `pulse 900ms ease-in-out ${i * 60}ms infinite alternate`,

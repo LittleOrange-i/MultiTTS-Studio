@@ -19,10 +19,12 @@ const pos = {
 <template>
   <span :class="cn('relative inline-flex group/tt', props.class)">
     <slot />
+    <!-- 悬停与键盘聚焦均触发（v2.0 §5.1）：仅 100ms 透明度过渡，无位移 -->
     <span
+      role="tooltip"
       :class="
         cn(
-          'pointer-events-none absolute z-(--z-tooltip) whitespace-nowrap rounded-[var(--radius-control)] border border-border-strong bg-popover px-2 py-1 text-2xs text-popover-foreground shadow-[var(--shadow-pop)] opacity-0 transi-fast group-hover/tt:opacity-100',
+          'pointer-events-none absolute z-(--z-tooltip) whitespace-nowrap rounded-[var(--radius-control)] border border-border-strong bg-popover px-2 py-1 text-2xs text-popover-foreground shadow-[var(--shadow-pop)] opacity-0 transi-fast group-hover/tt:opacity-100 group-focus-within/tt:opacity-100',
           pos,
         )
       "

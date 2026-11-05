@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { ref, computed } from "vue";
+import { toast } from "vue-sonner";
 import { Search, Upload, FileAudio2, Trash2 } from "lucide-vue-next";
 import Input from "@/components/ui/Input.vue";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
+import Table from "@/components/ui/Table.vue";
+import Dialog from "@/components/ui/Dialog.vue";
 import AppInspector from "@/components/layout/AppInspector.vue";
 
-/** §4.4 素材库（v1.1 §5.4）：36px 行高密集列表 + 搜索/筛选 + 批量操作
- * 表头带底色、行 hover 实底、删除键行 hover 才显示（桌面表格惯例） */
+/** §4.4 素材库（v1.1 §5.4 + v2.0 §6）：36px 行高密集列表 + 搜索/筛选 + 批量操作
+ * 表头凹陷底、行 hover 实底、删除键行 hover 才显示（桌面表格惯例）
+ * v2.0：filtered 由方法改 computed（消除每次渲染重算）；删除走 Dialog 二次确认 + Toast 反馈 */
 const q = ref("");
 
 interface Row {
@@ -30,7 +34,28 @@ const statusMeta = {
   noisy: { label: "有杂音", variant: "destructive" as const },
 };
 
-const filtered = () => (q.value ? rows.value.filter((r) => r.name.includes(q.value)) : rows.value);
+/** computed 替代原方法调用（v2.0：避免模板内每次渲染重复过滤） */
+const filtered = computed(() =>
+  q.value ? rows.value.filter((r) => r.name.includes(q.value)) : rows.value,
+);
+
+// ── 删除（破坏操作二次确认，v1.0 §5 硬要求）──
+const pendingDelete = ref<Row | null>(null);
+const confirmOpen = ref(false);
+
+function askDelete(row: Row) {
+  pendingDelete.value = row;
+  confirmOpen.value = true;
+}
+
+function doDelete() {
+  if (!pendingDelete.value) return;
+  const name = pendingDelete.value.name;
+  rows.value = rows.value.filter((r) => r !== pendingDelete.value);
+  confirmOpen.value = false;
+  pendingDelete.value = null;
+  toast.success(`已删除「${name}」`);
+}
 </script>
 
 <template>
@@ -57,57 +82,55 @@ const filtered = () => (q.value ? rows.value.filter((r) => r.name.includes(q.val
           <Badge variant="success">就绪 {{ rows.filter((r) => r.status === 'ready').length }}</Badge>
         </div>
 
-        <!-- 密集表格：36px 行高、hover 实底、无斑马纹（§4.4） -->
-        <div
-          class="enter-stagger overflow-hidden rounded-[var(--radius-card)] border border-border bg-card shadow-[var(--shadow-card)]"
-          style="--stagger-i: 2"
-        >
-          <table class="w-full text-sm">
+        <!-- 密集表格：Table 原子组件（表头凹陷底、36px 行高、hover 实底、无斑马纹） -->
+        <div class="enter-stagger" style="--stagger-i: 2">
+          <Table>
             <thead>
-              <tr class="h-8 border-b border-border bg-background text-left">
-                <th class="px-3 text-2xs font-semibold text-muted-foreground">文件名</th>
-                <th class="px-3 text-2xs font-semibold text-muted-foreground">时长</th>
-                <th class="px-3 text-2xs font-semibold text-muted-foreground">大小</th>
-                <th class="px-3 text-2xs font-semibold text-muted-foreground">体检</th>
-                <th class="w-10 px-3"></th>
+              <tr>
+                <th>文件名</th>
+                <th>时长</th>
+                <th>大小</th>
+                <th>体检</th>
+                <th class="w-10"></th>
               </tr>
             </thead>
             <tbody>
               <tr
-                v-for="(r, i) in filtered()"
+                v-for="(r, i) in filtered"
                 :key="r.name"
-                class="group h-9 border-b border-border-subtle transi-fast last:border-0 hover:bg-accent-subtle enter-fade"
+                class="group enter-fade"
                 :style="`animation-delay: ${Math.min(i, 10) * 30}ms`"
               >
-                <td class="px-3">
+                <td>
                   <!-- 首列内容包一层 flex，保持 td 的 table-cell 语义不被破坏 -->
                   <div class="flex items-center gap-2">
                     <FileAudio2 class="size-3.5 shrink-0 text-faint-foreground" />
-                    <span class="truncate text-foreground">{{ r.name }}</span>
+                    <span class="truncate">{{ r.name }}</span>
                   </div>
                 </td>
-                <td class="px-3 text-muted-foreground tnum">{{ r.duration }}</td>
-                <td class="px-3 text-muted-foreground tnum">{{ r.size }}</td>
-                <td class="px-3">
+                <td class="text-muted-foreground tnum">{{ r.duration }}</td>
+                <td class="text-muted-foreground tnum">{{ r.size }}</td>
+                <td>
                   <Badge :variant="statusMeta[r.status].variant">
                     {{ statusMeta[r.status].label }}
                   </Badge>
                 </td>
-                <td class="px-3">
-                  <!-- 删除键：默认隐藏，行 hover 才出现 -->
+                <td>
+                  <!-- 删除键：默认隐藏，行 hover 才出现（桌面表格惯例） -->
                   <button
-                    class="text-faint-foreground opacity-0 transi-fast hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100"
+                    class="text-faint-foreground opacity-0 transi-fast hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
                     title="删除"
+                    @click="askDelete(r)"
                   >
                     <Trash2 class="size-3.5" />
                   </button>
                 </td>
               </tr>
             </tbody>
-          </table>
+          </Table>
 
           <!-- 空状态（§5：插图 + 一句话 + 主行动） -->
-          <div v-if="!filtered().length" class="flex flex-col items-center gap-3 py-14">
+          <div v-if="!filtered.length" class="mt-3 flex flex-col items-center gap-3 py-14">
             <div
               class="flex size-11 items-center justify-center rounded-[var(--radius-menu)] border border-border bg-background"
             >
@@ -119,6 +142,18 @@ const filtered = () => (q.value ? rows.value.filter((r) => r.name.includes(q.val
         </div>
       </div>
     </main>
+
+    <!-- 删除二次确认（破坏操作：红色按钮 + 影响清单，v1.0 §5） -->
+    <Dialog
+      v-model="confirmOpen"
+      title="删除素材？"
+      variant="danger"
+      confirm-text="删除"
+      @confirm="doDelete"
+    >
+      <p>将删除素材「{{ pendingDelete?.name }}」。</p>
+      <p class="mt-1.5 text-xs text-faint-foreground">已用于训练任务的素材不受影响；此操作不可撤销。</p>
+    </Dialog>
 
     <AppInspector>
       <section class="space-y-2">

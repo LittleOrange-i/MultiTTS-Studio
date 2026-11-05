@@ -71,12 +71,12 @@ function isActive(item: (typeof nav)[number]) {
         <Tooltip :content="item.label" side="right" :class="'w-full'">
           <router-link
             :to="item.to"
-            class="relative flex h-8 items-center gap-2.5 rounded-[var(--radius-control)] border px-2 text-sm transi-feedback"
+            class="relative flex h-8 items-center gap-2.5 rounded-[var(--radius-control)] border px-2 text-sm transi-feedback focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
             :class="
               cn(
                 isActive(item)
-                  ? 'border-border bg-card font-semibold text-foreground shadow-[var(--shadow-control)]'
-                  : 'border-transparent text-muted-foreground hover:bg-accent hover:text-foreground',
+                  ? 'border-border bg-card font-semibold text-foreground shadow-[var(--shadow-card)]'
+                  : 'border-transparent text-muted-foreground hover:bg-accent hover:text-foreground active:bg-accent-subtle',
                 store.sidebarCollapsed && 'justify-center px-0',
               )
             "

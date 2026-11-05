@@ -74,17 +74,34 @@
   --radius-menu: 8px;
   --radius-card: 10px;
 
-  /* ── 阴影（§2.7）：双层 + 顶部内高光，禁单层极淡 ── */
+  /* ── 阴影（v2.0 §3）：彩色双层环境影（外层主色 6–16%）+ 顶部内高光 ──
+     外层 = 环境影（带色相，营造浮起高度）；内层 = 接触影（中性深色，勾勒贴边）
+     禁单层纯黑阴影；暗色主题覆盖为亮边 halo（见 .dark） */
   --shadow-card:
-    0 1px 1px rgb(0 0 0 / 0.04), 0 2px 6px rgb(0 0 0 / 0.06),
+    0 1px 2px color-mix(in oklab, var(--color-primary) 6%, transparent),
+    0 6px 20px color-mix(in oklab, var(--color-primary) 8%, transparent),
     inset 0 1px 0 rgb(255 255 255 / 0.9);
   --shadow-raised:
-    0 1px 2px rgb(0 0 0 / 0.05), 0 4px 12px rgb(0 0 0 / 0.1),
-    inset 0 1px 0 rgb(255 255 255 / 0.9);
-  --shadow-pop: 0 2px 4px rgb(0 0 0 / 0.08), 0 8px 24px rgb(0 0 0 / 0.14);
+    0 2px 4px color-mix(in oklab, var(--color-primary) 7%, transparent),
+    0 12px 32px color-mix(in oklab, var(--color-primary) 12%, transparent),
+    inset 0 1px 0 rgb(255 255 255 / 0.95);
+  --shadow-pop:
+    0 4px 8px color-mix(in oklab, var(--color-primary) 8%, transparent),
+    0 16px 48px color-mix(in oklab, var(--color-primary) 16%, transparent);
   --shadow-control:
     0 1px 1px rgb(0 0 0 / 0.05), inset 0 1px 0 rgb(255 255 255 / 0.75);
+  /* 面板内高光（v2.0 §4）：独立可用，表"顶面受光" */
   --shadow-inset-top: inset 0 1px 0 rgb(255 255 255 / 0.9);
+  /* 主按钮内高光：深色底上的顶面受光 */
+  --shadow-inset-primary: inset 0 1px 0 rgb(255 255 255 / 0.18);
+  /* 紧凑阴影：吸顶栏/表头等贴边元素，只留接触影 */
+  --shadow-contact: 0 1px 1px rgb(0 0 0 / 0.05);
+
+  /* ── 三层背景材质（v2.0 §2）：底色 + 品牌 wash + 细噪点 ── */
+  --bg-base: var(--color-background);
+  --wash-primary: color-mix(in oklab, var(--color-primary) 7%, transparent);
+  --wash-plat: color-mix(in oklab, var(--color-plat-gsv) 5%, transparent);
+  --noise-opacity: 0.03;
 
   /* ── 字号阶梯（§2.8）：收小 + 行高收紧 ── */
   --text-2xs: 11px;
@@ -175,6 +192,7 @@
   --color-plat-index: #4fa3d1;
   --color-plat-breeze: #d9a441;
 
+  /* 暗色：彩色环境影不可见，改用「亮边 halo + 深外影」表达高度（v2.0 §3.2） */
   --shadow-card:
     0 1px 2px rgb(0 0 0 / 0.5), inset 0 1px 0 rgb(255 255 255 / 0.05);
   --shadow-raised:
@@ -185,6 +203,13 @@
   --shadow-control:
     0 1px 1px rgb(0 0 0 / 0.35), inset 0 1px 0 rgb(255 255 255 / 0.05);
   --shadow-inset-top: inset 0 1px 0 rgb(255 255 255 / 0.05);
+  --shadow-inset-primary: inset 0 1px 0 rgb(255 255 255 / 0.1);
+  --shadow-contact: 0 1px 1px rgb(0 0 0 / 0.35);
+
+  /* 暗色 wash：降不透明度，避免深底上出现彩斑 */
+  --wash-primary: color-mix(in oklab, var(--color-primary) 10%, transparent);
+  --wash-plat: color-mix(in oklab, var(--color-plat-gsv) 7%, transparent);
+  --noise-opacity: 0.05;
 }
 
 /* ============================================================
@@ -198,6 +223,85 @@
   --ease-fluent: cubic-bezier(0.2, 0, 0, 1);
   /* 入场缓动：轻微减速，比标准缓动更"顺滑" */
   --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* ============================================================
+   TDesign 语义别名层（v2.0 §7.2）
+   —— 不替代现有语义类（组件已全量引用），仅供规范对照与团队协作。
+   对齐 TDesign Design Token 命名；品牌色保留本项目翡翠（§7.1 决策）。
+   ============================================================ */
+:root {
+  --td-brand-color: var(--color-primary);
+  --td-brand-color-hover: var(--color-primary-hover);
+  --td-brand-color-active: var(--color-primary-active);
+  --td-brand-color-light: var(--color-primary-soft);
+  --td-bg-color-page: var(--color-background);
+  --td-bg-color-container: var(--color-card);
+  --td-bg-color-secondarycontainer: var(--color-sidebar);
+  --td-text-color-primary: var(--color-foreground);
+  --td-text-color-secondary: var(--color-muted-foreground);
+  --td-text-color-placeholder: var(--color-faint-foreground);
+  --td-border-level-1-color: var(--color-border-subtle);
+  --td-border-level-2-color: var(--color-border);
+  --td-error-color: var(--color-destructive);
+  --td-success-color: var(--color-success);
+  --td-warning-color: var(--color-warning);
+  --td-radius-default: var(--radius-control);
+  --td-radius-medium: var(--radius-card);
+  --td-shadow-1: var(--shadow-card);
+  --td-shadow-2: var(--shadow-raised);
+  --td-shadow-3: var(--shadow-pop);
+}
+
+/* 平台色环境阴影（v2.0 §3.2）：为带平台上下文的卡片/徽标提供同色相投影。
+   用法：元素加 .shadow-plat-gsv 等，再引用 var(--ambient) 到 box-shadow。 */
+.shadow-plat-offline {
+  --ambient: var(--color-plat-offline);
+}
+.shadow-plat-gsv {
+  --ambient: var(--color-plat-gsv);
+}
+.shadow-plat-index {
+  --ambient: var(--color-plat-index);
+}
+.shadow-plat-breeze {
+  --ambient: var(--color-plat-breeze);
+}
+
+/* 三层背景材质类（v2.0 §2）：挂载于全局，位于三栏骨架之下 */
+.app-canvas {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-base, 0);
+  pointer-events: none;
+  background: var(--bg-base);
+}
+/* 第 2 层 · 品牌 wash：主色 + 平台色柔光斑，固定不随滚动 */
+.app-canvas::before {
+  content: "";
+  position: absolute;
+  inset: -20%;
+  background:
+    radial-gradient(38% 42% at 82% 6%, var(--wash-primary), transparent 70%),
+    radial-gradient(34% 38% at 6% 92%, var(--wash-plat), transparent 70%);
+  filter: blur(40px);
+}
+/* 第 3 层 · 细噪点：SVG feTurbulence 内联，消除大面积纯色的塑料感 */
+.app-canvas::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  opacity: var(--noise-opacity);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: 160px 160px;
+}
+/* 关闭噪点开关（设置页可选） */
+.noise-off .app-canvas::after {
+  display: none;
+}
+/* 纯色工作台覆盖：数据密集页需要干净底时使用 */
+.surface-solid {
+  background: var(--color-background) !important;
 }
 
 html,

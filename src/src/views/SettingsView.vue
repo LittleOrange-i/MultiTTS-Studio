@@ -4,6 +4,7 @@ import { Download, HardDrive, Palette, Moon, Sun } from "lucide-vue-next";
 import Card from "@/components/ui/Card.vue";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
+import LicenseBadge from "@/components/business/LicenseBadge.vue";
 import { cn } from "@/lib/utils";
 
 /** 设置页（v1.1 §5.6 + v1.2 动效/排版）
@@ -51,7 +52,10 @@ const engineSize: Record<string, string> = {
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-2 text-sm font-medium text-foreground">
               {{ engineNames[p.id] }}
-              <Badge v-if="p.licenseNote === 'non-commercial'" variant="warning">非商用</Badge>
+              <!-- 合规统一出口：非商用用 LicenseBadge（v2.0 §6.2），其余显示可商用/许可 -->
+              <LicenseBadge
+                :type="p.licenseNote === 'non-commercial' ? 'non-commercial' : p.id === 'gsv' ? 'mit' : 'bilibili'"
+              />
             </div>
             <div class="text-2xs text-muted-foreground">
               {{ engineSize[p.id] }} · 建议 {{ p.recommendVram }}GB 显存
