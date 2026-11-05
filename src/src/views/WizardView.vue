@@ -1,8 +1,16 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { ArrowLeft, Upload, FileAudio2, Check, Loader2 } from "lucide-vue-next";
-import { PLATFORMS } from "@/stores/app";
+import {
+  ArrowLeft,
+  Upload,
+  FileAudio2,
+  Check,
+  Loader2,
+  AlertTriangle,
+  Download,
+} from "lucide-vue-next";
+import { PLATFORMS, useAppStore, type Platform } from "@/stores/app";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
 import { cn } from "@/lib/utils";
@@ -10,12 +18,32 @@ import { cn } from "@/lib/utils";
 /** §4.2 向导页（四平台共用壳，适配器驱动）· v1.1 §5.2
  * 吸顶步骤条 z-20 + 内容区滚动 + 吸底操作栏
  * header/footer 改不透明白底（去 bg-background/80 backdrop-blur）
- * 步骤切换只做 140ms 透明度（删除 translateY 位移） */
+ * 步骤切换只做 140ms 透明度（删除 translateY 位移）
+ * v1.2：引擎/权重未就绪时**关闭上传**并说明原因，避免用户误以为上传后即可使用 */
 const route = useRoute();
 const router = useRouter();
+const store = useAppStore();
 
-const platform = computed(() => route.params.platform as string);
+const platform = computed(() => route.params.platform as Platform);
 const meta = computed(() => PLATFORMS.find((p) => p.id === platform.value));
+
+/** 该平台的模型是否已就绪：引擎代码包或模型权重任一到位，才允许上传素材 */
+const modelReady = computed(() => {
+  const engine = store.engineOf(platform.value);
+  return !!(engine?.installed || engine?.weights_installed);
+});
+
+/** 不能上传时的人话原因（诚实告知，不静默禁用） */
+const blockedReason = computed(() => {
+  if (modelReady.value) return "";
+  if (store.enginesState === "ready") {
+    return `${meta.value?.name ?? "该平台"}的引擎与模型权重都还没安装，先在「设置 → 引擎中心」下载后再回来上传素材。`;
+  }
+  if (store.enginesState === "unavailable") {
+    return "未能检测到本机引擎状态（在浏览器中预览属正常现象）—— 请通过桌面应用操作。";
+  }
+  return "正在检测引擎状态…";
+});
 
 /** 向导步骤元数据（适配器模式：每平台的 wizardSteps；此处为 offline 五步无感向导 + GSV/Index/Breeze 差异化） */
 const wizards: Record<string, { steps: string[]; uploadHint: string }> = {
@@ -47,18 +75,27 @@ const isLast = computed(() => step.value === wiz.value.steps.length - 1);
 /** 上传态（Step 1 内容演示：拖拽区 + 已选文件列表） */
 const dragging = ref(false);
 const files = ref<{ name: string; size: string }[]>([]);
-function onDrop(e: DragEvent) {
-  dragging.value = false;
-  const list = Array.from(e.dataTransfer?.files ?? []);
+
+function addFiles(list: File[]) {
   files.value.push(
     ...list.map((f) => ({ name: f.name, size: `${(f.size / 1e6).toFixed(1)}MB` })),
   );
 }
+
+function onDrop(e: DragEvent) {
+  dragging.value = false;
+  // 模型未就绪时拒收（与禁用态一致，避免绕过 UI 造成误导）
+  if (!modelReady.value) return;
+  addFiles(Array.from(e.dataTransfer?.files ?? []));
+}
+
 function onPick(e: Event) {
-  const list = Array.from((e.target as HTMLInputElement).files ?? []);
-  files.value.push(
-    ...list.map((f) => ({ name: f.name, size: `${(f.size / 1e6).toFixed(1)}MB` })),
-  );
+  const input = e.target as HTMLInputElement;
+  if (!modelReady.value) {
+    input.value = "";
+    return;
+  }
+  addFiles(Array.from(input.files ?? []));
 }
 
 function next() {
@@ -131,14 +168,38 @@ function next() {
           <!-- Step 1：上传素材（三平台差异化首步演示） -->
           <template v-if="step === 0">
             <p class="text-sm text-muted-foreground">{{ wiz.uploadHint }}</p>
+
+            <!-- 模型未就绪：明确禁用上传并说明原因，避免"传了却用不了"的误导 -->
+            <div
+              v-if="!modelReady"
+              class="flex items-start gap-2.5 rounded-[var(--radius-card)] border border-warning-line bg-warning-soft px-3.5 py-3"
+            >
+              <AlertTriangle class="mt-0.5 size-4 shrink-0 text-warning" />
+              <div class="min-w-0 flex-1 space-y-2">
+                <div class="text-xs font-medium text-warning">暂不能上传素材</div>
+                <p class="text-2xs text-warning">{{ blockedReason }}</p>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  :disabled="store.enginesState !== 'ready'"
+                  @click="router.push('/settings')"
+                >
+                  <Download class="size-3.5" /> 去设置下载引擎
+                </Button>
+              </div>
+            </div>
+
             <div
               class="flex flex-col items-center justify-center gap-2.5 rounded-[var(--radius-card)] border-[1.5px] border-dashed p-10 shadow-[var(--shadow-inset-top)] transi-feedback"
               :class="
-                dragging
-                  ? 'border-primary bg-primary-soft'
-                  : 'border-border-strong bg-card hover:border-border-hover'
+                !modelReady
+                  ? 'cursor-not-allowed border-border bg-muted opacity-60'
+                  : dragging
+                    ? 'border-primary bg-primary-soft'
+                    : 'border-border-strong bg-card hover:border-border-hover'
               "
-              @dragover.prevent="dragging = true"
+              :aria-disabled="!modelReady"
+              @dragover.prevent="modelReady && (dragging = true)"
               @dragleave="dragging = false"
               @drop.prevent="onDrop"
             >
@@ -152,11 +213,27 @@ function next() {
               <p class="text-2xs text-faint-foreground">
                 支持 wav / mp3 / m4a / mp4 / mkv（自动提音轨）
               </p>
-              <label class="mt-1 cursor-pointer">
-                <span class="inline-flex h-8 items-center rounded-[var(--radius-control)] border border-border-strong bg-card px-4 text-sm text-foreground transi-feedback hover:border-primary hover:text-primary">
+              <label :class="cn('mt-1', modelReady ? 'cursor-pointer' : 'cursor-not-allowed')">
+                <span
+                  :class="
+                    cn(
+                      'inline-flex h-8 items-center rounded-[var(--radius-control)] border border-border-strong bg-card px-4 text-sm transi-feedback',
+                      modelReady
+                        ? 'text-foreground hover:border-primary hover:text-primary'
+                        : 'text-faint-foreground',
+                    )
+                  "
+                >
                   选择文件
                 </span>
-                <input type="file" multiple accept="audio/*,video/*" class="hidden" @change="onPick" />
+                <input
+                  type="file"
+                  multiple
+                  accept="audio/*,video/*"
+                  class="hidden"
+                  :disabled="!modelReady"
+                  @change="onPick"
+                />
               </label>
             </div>
 
@@ -209,7 +286,8 @@ function next() {
         <Button variant="outline" :disabled="isFirst" @click="step--">
           <ArrowLeft class="size-4" /> 上一步
         </Button>
-        <Button :disabled="step === 0 && !files.length" @click="next">
+        <!-- 首步必须"模型就绪 + 已选素材"才能继续，避免带着空素材/无引擎进入后续步骤 -->
+        <Button :disabled="step === 0 && (!modelReady || !files.length)" @click="next">
           {{ isLast ? "完成" : "继续" }}
         </Button>
       </div>
