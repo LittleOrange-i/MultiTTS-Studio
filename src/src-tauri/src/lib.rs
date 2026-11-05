@@ -187,11 +187,77 @@ fn cancel_engine_download(
     }
 }
 
+/// 查询 Index 引擎运行时状态（uv / Python / 环境 / 依赖 / 权重，全部真实文件检测）。
+#[tauri::command]
+fn get_index_runtime_status() -> IndexRuntimeStatus {
+    runtime::status()
+}
+
+/// 安装 Index 引擎运行时：下载 uv → Python 3.10 → 引擎环境 → 推理依赖。
+/// 全程真实子进程与真实进度，日志原样回传。
+#[tauri::command]
+async fn install_index_runtime(
+    on_event: Channel<RuntimeEvent>,
+    tasks: tauri::State<'_, RuntimeTasks>,
+) -> Result<IndexRuntimeStatus, String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = tasks
+            .0
+            .lock()
+            .map_err(|_| "运行时任务表已损坏".to_string())?;
+        if slot.is_some() {
+            return Err("已有运行时安装任务正在进行中".into());
+        }
+        *slot = Some(cancel.clone());
+    }
+
+    let result = runtime::install(cancel, on_event).await;
+
+    if let Ok(mut slot) = tasks.0.lock() {
+        *slot = None;
+    }
+    result
+}
+
+/// 取消正在进行的运行时安装（会终止子进程）。
+#[tauri::command]
+fn cancel_index_runtime_install(tasks: tauri::State<'_, RuntimeTasks>) -> Result<(), String> {
+    let slot = tasks
+        .0
+        .lock()
+        .map_err(|_| "运行时任务表已损坏".to_string())?;
+    match slot.as_ref() {
+        Some(flag) => {
+            flag.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+        None => Err("当前没有进行中的安装任务".into()),
+    }
+}
+
+/// 用 Index 引擎合成语音（真实子进程调用；环境或权重缺失时给出人话错误）。
+#[tauri::command]
+async fn synthesize_index_tts(
+    ref_audio: String,
+    text: String,
+    on_event: Channel<SynthEvent>,
+) -> Result<SynthResult, String> {
+    runtime::synthesize(ref_audio, text, on_event).await
+}
+
+/// 读取数据目录内的文件字节（供前端播放合成产物；仅允许数据目录内）。
+#[tauri::command]
+fn read_data_file_bytes(path: String) -> Result<Vec<u8>, String> {
+    runtime::read_data_file(&path)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(DownloadTasks::default())
+        .manage(RuntimeTasks::default())
         .invoke_handler(tauri::generate_handler![
             get_hardware_info,
             get_resource_usage,
@@ -210,6 +276,11 @@ pub fn run() {
             set_keep_partial_downloads,
             download_engine_weights,
             cancel_engine_download,
+            get_index_runtime_status,
+            install_index_runtime,
+            cancel_index_runtime_install,
+            synthesize_index_tts,
+            read_data_file_bytes,
         ])
         .run(tauri::generate_context!())
         .expect("启动 MultiTTS Studio 失败");

@@ -76,8 +76,10 @@ const WEIGHT_REPOS: &[WeightRepo] = &[
     WeightRepo {
         engine_id: "index",
         label: "IndexTTS-2.5",
-        modelscope: Some("IndexTeam/IndexTTS-2"),
-        huggingface: Some("IndexTeam/IndexTTS-2"),
+        // 本应用用 ONNX Runtime 推理（torch-free，见 runtime.rs），
+        // 因此需要 ONNX 图权重而非官方 PyTorch 权重；魔搭未收录该 ONNX 导出
+        modelscope: None,
+        huggingface: Some("yunfengwang/IndexTTS-2.5-onnx"),
     },
     WeightRepo {
         engine_id: "breeze",

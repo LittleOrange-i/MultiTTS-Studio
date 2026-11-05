@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Download,
   X,
+  Box,
   AlertTriangle,
 } from "lucide-vue-next";
 import Card from "@/components/ui/Card.vue";
@@ -78,6 +79,15 @@ function weightsText(id: string): string {
     ? `权重已下载 ${formatBytes(e.weights_size_mb * 1024 * 1024)}`
     : "权重已下载";
 }
+
+/** Index 运行时各项就绪情况（全部来自真实检测） */
+const runtimeRows = computed(() => [
+  { label: "uv 组件", ok: store.runtimeStatus.uv_ready },
+  { label: "自带 Python 3.10", ok: store.runtimeStatus.python_ready },
+  { label: "引擎环境", ok: store.runtimeStatus.venv_ready },
+  { label: "推理依赖", ok: store.runtimeStatus.deps_ready },
+  { label: "模型权重", ok: store.runtimeStatus.weights_ready },
+]);
 
 /** 硬件摘要行 */
 const hardwareRows = computed(() => {
@@ -184,6 +194,18 @@ async function changeKeepPartial(keep: boolean) {
   } catch (err) {
     toast.error(err instanceof Error ? err.message : String(err));
   }
+}
+
+/** 安装 Index 运行时（真实下载 uv → Python → 依赖，需要数分钟） */
+async function installRuntime() {
+  const err = await store.installRuntime();
+  if (err) toast.error(err);
+  else toast.success("Index 运行时安装完成，可以开始合成试听");
+}
+
+/** 取消正在进行的运行时安装 */
+async function cancelRuntime() {
+  await store.cancelRuntimeInstall();
 }
 
 /** 切换下载镜像 */
@@ -382,8 +404,68 @@ function segClass(active: boolean) {
         </div>
       </Card>
 
-      <!-- 设备信息（真实硬件） -->
+      <!-- Index 引擎环境（真实：uv → Python → 推理依赖 → 权重） -->
       <Card class="enter-stagger p-4" style="--stagger-i: 2">
+        <div class="mb-3 flex items-center justify-between gap-3 border-b border-border pb-2.5">
+          <div class="flex items-center gap-2 text-sm font-semibold text-foreground">
+            <Box class="size-4 text-faint-foreground" /> Index 引擎环境
+          </div>
+          <Badge :variant="store.runtimeStatus.ready ? 'success' : 'secondary'">
+            {{ store.runtimeStatus.ready ? "已就绪" : "未就绪" }}
+          </Badge>
+        </div>
+
+        <div class="space-y-2.5">
+          <dl class="grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs max-sm:grid-cols-1">
+            <div
+              v-for="row in runtimeRows"
+              :key="row.label"
+              class="flex items-center justify-between gap-2"
+            >
+              <dt class="text-muted-foreground">{{ row.label }}</dt>
+              <dd>
+                <Badge :variant="row.ok ? 'success' : 'secondary'">
+                  {{ row.ok ? "已就绪" : "未安装" }}
+                </Badge>
+              </dd>
+            </div>
+          </dl>
+
+          <p class="text-2xs text-muted-foreground">{{ store.runtimeStatus.note }}</p>
+
+          <!-- 安装进度：真实阶段说明 + uv 下载百分比 + 子进程日志尾部 -->
+          <div v-if="store.runtimeInstalling" class="space-y-1.5">
+            <Progress :model-value="store.runtimePercent" status="running" />
+            <div class="text-2xs text-muted-foreground">{{ store.runtimeStage }}</div>
+            <pre
+              v-if="store.runtimeLogs.length"
+              class="max-h-32 overflow-auto rounded-[var(--radius-control)] border border-border bg-muted p-2 text-2xs text-faint-foreground"
+              >{{ store.runtimeLogs.slice(-12).join("\n") }}</pre
+            >
+          </div>
+
+          <div class="flex items-center gap-2">
+            <Button
+              v-if="!store.runtimeInstalling"
+              size="sm"
+              variant="outline"
+              @click="installRuntime"
+            >
+              <Download class="size-3.5" />
+              {{ store.runtimeStatus.uv_ready ? "补齐 / 重新安装" : "一键安装运行时" }}
+            </Button>
+            <Button v-else size="sm" variant="outline" @click="cancelRuntime">
+              <X class="size-3.5" /> 取消安装
+            </Button>
+            <span class="text-2xs text-faint-foreground">
+              安装内容：uv 组件 + 自带 Python 3.10 + onnxruntime（约 300MB）
+            </span>
+          </div>
+        </div>
+      </Card>
+
+      <!-- 设备信息（真实硬件） -->
+      <Card class="enter-stagger p-4" style="--stagger-i: 3">
         <div
           class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
         >
@@ -414,7 +496,7 @@ function segClass(active: boolean) {
       </Card>
 
       <!-- 数据目录 -->
-      <Card class="enter-stagger p-4" style="--stagger-i: 3">
+      <Card class="enter-stagger p-4" style="--stagger-i: 4">
         <div
           class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
         >
@@ -494,7 +576,7 @@ function segClass(active: boolean) {
       </Card>
 
       <!-- 外观 -->
-      <Card class="enter-stagger p-4" style="--stagger-i: 4">
+      <Card class="enter-stagger p-4" style="--stagger-i: 5">
         <div
           class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
         >

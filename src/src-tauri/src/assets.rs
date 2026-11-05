@@ -93,13 +93,37 @@ pub fn models_root() -> PathBuf {
     app_data_dir().join("models")
 }
 
-/// 某引擎的权重目录：`models/<engine_id>`
+/// 各引擎的权重目录名。
+/// `index` 单独用 `index-onnx`：ONNX 推理包吃的是 ONNX 图（`*.onnx`），
+/// 与官方 PyTorch 权重（`.pt/.pth`）不通用，分开存放避免混用与误判。
+pub fn weights_dir_name(engine_id: &str) -> &'static str {
+    match engine_id {
+        "offline" => "offline",
+        "gsv" => "gsv",
+        "index" => "index-onnx",
+        "breeze" => "breeze",
+        _ => "unknown",
+    }
+}
+
+/// 某引擎的权重目录：`models/<权重目录名>`
 pub fn weights_dir(engine_id: &str) -> PathBuf {
-    models_root().join(engine_id)
+    models_root().join(weights_dir_name(engine_id))
+}
+
+/// ONNX 推理包所需的权重是否可用：目录内必须真的有 ONNX 图
+pub fn has_onnx_weights(engine_id: &str) -> bool {
+    let dir = weights_dir(engine_id);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.path().is_dir() || e.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".onnx")
+    })
 }
 
 /// 探测权重状态：返回 (是否已下载, 目录路径, 占盘 MB)
-fn detect_weights(engine_id: &str) -> (bool, Option<String>, Option<u64>) {
+pub fn detect_weights(engine_id: &str) -> (bool, Option<String>, Option<u64>) {
     let dir = weights_dir(engine_id);
     let installed = dir.join(WEIGHTS_COMPLETE_MARKER).is_file();
     let path = if dir.is_dir() {

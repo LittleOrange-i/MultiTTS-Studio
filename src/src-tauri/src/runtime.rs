@@ -198,7 +198,10 @@ pub fn status() -> IndexRuntimeStatus {
     let py = python_ready();
     let venv = venv_ready();
     let deps = deps_ready();
-    let (weights, weights_path, _) = crate::assets::detect_weights("index");
+    let (weights_marked, weights_path, _) = crate::assets::detect_weights("index");
+    // ONNX 推理包需要的是 ONNX 图；只有完成标记而目录里没有 .onnx 视为不可用
+    let onnx_present = crate::assets::has_onnx_weights("index");
+    let weights = weights_marked && onnx_present;
     let weights_dir = crate::assets::weights_dir("index");
 
     let note = if !uv {
@@ -209,8 +212,11 @@ pub fn status() -> IndexRuntimeStatus {
         "Python 已就绪，尚未创建 Index 引擎环境".to_string()
     } else if !deps {
         "引擎环境已建，尚未安装推理依赖（onnxruntime 等）".to_string()
-    } else if !weights {
-        "运行时就绪；还缺模型权重（设置页「引擎中心」可下载 Index 权重）".to_string()
+    } else if !weights_marked {
+        "运行时就绪；还缺模型权重（到「引擎中心」下载 IndexTTS-2.5 ONNX 权重）".to_string()
+    } else if !onnx_present {
+        "运行时就绪；但权重目录里没有 ONNX 图（可能是旧的 PyTorch 权重），请在「引擎中心」重新下载 ONNX 权重"
+            .to_string()
     } else {
         "Index 引擎已就绪，可以开始合成试听".to_string()
     };
@@ -543,9 +549,10 @@ pub async fn synthesize(
     if !deps_ready() {
         return Err("Index 引擎环境尚未安装完成，请先在设置页安装运行时".into());
     }
-    let (weights_ready, _, _) = crate::assets::detect_weights("index");
-    if !weights_ready {
-        return Err("Index 模型权重尚未下载，请先在设置页「引擎中心」下载权重".into());
+    if !crate::assets::detect_weights("index").0 || !crate::assets::has_onnx_weights("index") {
+        return Err(
+            "Index 的 ONNX 权重尚未就绪，请先在「引擎中心」下载 IndexTTS-2.5 ONNX 权重".into(),
+        );
     }
 
     let out_dir = outputs_dir();
@@ -583,12 +590,14 @@ pub async fn synthesize(
     }
 
     let started = std::time::Instant::now();
+    // 进度事件用克隆副本进阻塞线程，外层保留一份用于最终 Done 事件
+    let log_ev = on_event.clone();
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<(u64, PathBuf), String> {
         let mut child = cmd.spawn().map_err(|e| format!("启动合成进程失败：{e}"))?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
-        let ev_out = on_event.clone();
+        let ev_out = log_ev.clone();
         let h1 = stdout.map(|s| {
             std::thread::spawn(move || {
                 use std::io::BufRead;
@@ -597,7 +606,7 @@ pub async fn synthesize(
                 }
             })
         });
-        let ev_err = on_event.clone();
+        let ev_err = log_ev.clone();
         let h2 = stderr.map(|s| {
             std::thread::spawn(move || {
                 use std::io::BufRead;
@@ -639,6 +648,26 @@ pub async fn synthesize(
 }
 
 // ============================================================
+// 读取产物（供前端播放试听）
+// ============================================================
+
+/// 读取数据目录内的文件字节。
+/// 只允许读取应用数据目录下的文件（防止任意路径读取），供前端把 wav 转 Blob 播放。
+pub fn read_data_file(path: &str) -> Result<Vec<u8>, String> {
+    let root = crate::assets::app_data_dir();
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| format!("数据目录不可用：{e}"))?;
+    let canon = PathBuf::from(path)
+        .canonicalize()
+        .map_err(|e| format!("文件不存在或不可读：{e}"))?;
+    if !canon.starts_with(&canon_root) {
+        return Err("只允许读取应用数据目录内的文件".into());
+    }
+    std::fs::read(&canon).map_err(|e| format!("读取文件失败：{e}"))
+}
+
+// ============================================================
 // 单元测试（路径推导与状态语义；真实安装见联网手测）
 // ============================================================
 
@@ -663,5 +692,28 @@ mod tests {
         assert_eq!(s.ready, s.uv_ready && s.python_ready && s.venv_ready && s.deps_ready && s.weights_ready);
         assert!(!s.runtime_dir.is_empty());
         assert!(!s.weights_dir.is_empty());
+    }
+
+    /// 联网安装验证：真实下载 uv → Python 3.10 → 引擎环境 → onnxruntime。
+    /// 会向数据目录写入约 300MB，默认跳过，手动执行：
+    /// `cargo test --lib -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "联网安装测试：需手动执行（会真实下载约 300MB）"]
+    async fn installs_runtime_into_data_dir() {
+        // 取消标志与事件通道：真实安装流程；把日志打到控制台便于排查
+        let ev = Channel::new(|body| {
+            if let tauri::ipc::InvokeResponseBody::Json(text) = body {
+                println!("[event] {text}");
+            }
+            Ok(())
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let st = install(cancel, ev).await.expect("安装应成功");
+        assert!(st.uv_ready, "uv 应已就绪");
+        assert!(st.python_ready, "自带 Python 应已就绪");
+        assert!(st.venv_ready, "引擎环境应已就绪");
+        assert!(st.deps_ready, "推理依赖应已就绪");
+        println!("安装完成：{}", st.note);
     }
 }

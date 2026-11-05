@@ -16,6 +16,10 @@ import {
   setDataDir as apiSetDataDir,
   downloadEngineWeights,
   cancelEngineDownload,
+  fetchIndexRuntimeStatus,
+  installIndexRuntime,
+  cancelIndexRuntimeInstall,
+  EMPTY_RUNTIME_STATUS,
   createVoice,
   deleteVoice,
   EMPTY_HARDWARE,
@@ -28,6 +32,7 @@ import {
   type DownloadMirror,
   type DownloadCatalogItem,
   type MigrateEvent,
+  type IndexRuntimeStatus,
 } from "@/api";
 
 /** 平台类型（三平台适配架构：项目级单平台锁定） */
@@ -159,6 +164,17 @@ export const useAppStore = defineStore("app", () => {
     index: "",
     breeze: "",
   });
+
+  // ── Index 引擎运行时（uv / Python / 依赖 / 权重，全部真实检测）──
+  const runtimeStatus = ref<IndexRuntimeStatus>({ ...EMPTY_RUNTIME_STATUS });
+  /** 安装阶段说明（人话） */
+  const runtimeStage = ref("");
+  /** 安装进度百分比（仅 uv 下载阶段有精确值，其余阶段为 0） */
+  const runtimePercent = ref(0);
+  /** 安装日志尾部（真实子进程输出，供用户排查） */
+  const runtimeLogs = ref<string[]>([]);
+  /** 是否正在安装 */
+  const runtimeInstalling = ref(false);
 
   // ── 训练状态（由后续 aggregator_svc 推送；无训练时不活跃）──
   const training = ref({
@@ -295,6 +311,58 @@ export const useAppStore = defineStore("app", () => {
     return catalog.value.find((c) => c.engine_id === id);
   }
 
+  // ── Index 运行时（真实安装流程）──
+
+  /** 刷新 Index 运行时状态 */
+  async function loadRuntimeStatus() {
+    runtimeStatus.value = await fetchIndexRuntimeStatus();
+  }
+
+  /** 安装 Index 运行时：真实下载 uv → Python → 环境依赖，日志原样展示。
+   *  返回 null 表示成功（含用户取消），否则为错误文案。 */
+  async function installRuntime(): Promise<string | null> {
+    runtimeInstalling.value = true;
+    runtimeStage.value = "准备中…";
+    runtimePercent.value = 0;
+    runtimeLogs.value = [];
+
+    try {
+      const next = await installIndexRuntime((e) => {
+        if (e.kind === "stage") {
+          runtimeStage.value = e.message;
+        } else if (e.kind === "progress") {
+          runtimePercent.value = e.percent;
+          runtimeStage.value = `正在下载 uv 组件（${e.percent.toFixed(0)}%）`;
+        } else if (e.kind === "log") {
+          runtimeLogs.value.push(e.line);
+          if (runtimeLogs.value.length > 200) runtimeLogs.value.shift();
+        } else if (e.kind === "done") {
+          runtimeStage.value = e.message;
+        }
+      });
+      if (next) runtimeStatus.value = next;
+      await Promise.all([loadEngines(), loadRuntimeStatus()]);
+      return null;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      // 用户主动取消不算失败
+      if (message.includes("已取消")) {
+        runtimeStage.value = "已取消安装";
+        await loadRuntimeStatus();
+        return null;
+      }
+      runtimeStage.value = message;
+      return message;
+    } finally {
+      runtimeInstalling.value = false;
+    }
+  }
+
+  /** 取消正在进行的运行时安装 */
+  async function cancelRuntimeInstall() {
+    await cancelIndexRuntimeInstall();
+  }
+
   /** 切换权重下载镜像（镜像变了，可下载清单随之变化） */
   async function setMirror(mirror: DownloadMirror) {
     const next = await updateDownloadMirror(mirror);
@@ -381,6 +449,7 @@ export const useAppStore = defineStore("app", () => {
       loadAppDataDir(),
       loadSettings(),
       loadCatalog(),
+      loadRuntimeStatus(),
     ]);
   }
 
@@ -436,6 +505,12 @@ export const useAppStore = defineStore("app", () => {
     catalog,
     downloads,
     catalogOf,
+    // Index 运行时
+    runtimeStatus,
+    runtimeStage,
+    runtimePercent,
+    runtimeLogs,
+    runtimeInstalling,
     // 训练 / 命令面板
     training,
     cmdkOpen,
@@ -450,6 +525,9 @@ export const useAppStore = defineStore("app", () => {
     loadAppDataDir,
     loadSettings,
     loadCatalog,
+    loadRuntimeStatus,
+    installRuntime,
+    cancelRuntimeInstall,
     setMirror,
     setKeepPartial,
     changeDataDir,

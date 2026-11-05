@@ -1,18 +1,22 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
+import { toast } from "vue-sonner";
 import {
   ArrowLeft,
   Upload,
   FileAudio2,
   Check,
-  Loader2,
+  Info,
   AlertTriangle,
   Download,
+  Play,
 } from "lucide-vue-next";
 import { PLATFORMS, useAppStore, type Platform } from "@/stores/app";
+import { synthesizeIndexTts, fetchDataFileBytes } from "@/api";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
+import Card from "@/components/ui/Card.vue";
 import { cn } from "@/lib/utils";
 
 /** §4.2 向导页（四平台共用壳，适配器驱动）· v1.1 §5.2
@@ -102,6 +106,74 @@ function next() {
   if (!isLast.value) step.value++;
   else router.push("/");
 }
+
+// ── Index「试听调节」：真实本地合成（其他平台该步骤仍待接入）──
+const refAudio = ref("");
+const synthText = ref("大家好，这是 IndexTTS 在本地合成的语音。");
+const synthesizing = ref(false);
+const synthLogs = ref<string[]>([]);
+const synthError = ref("");
+const synthOutPath = ref("");
+const audioUrl = ref("");
+
+/** 视频类扩展名：不适合直接做参考音（需要先提音轨） */
+const VIDEO_EXT = ["mp4", "mkv", "mov", "avi", "webm"];
+
+/** 可选参考音频：来自素材库的真实音频文件 */
+const refOptions = computed(() =>
+  store.materials.filter((m) => !VIDEO_EXT.includes(m.format) && m.health !== "unreadable"),
+);
+
+const canSynth = computed(
+  () =>
+    store.runtimeStatus.ready &&
+    !!refAudio.value &&
+    synthText.value.trim().length > 0 &&
+    !synthesizing.value,
+);
+
+/** 执行合成：真实子进程 → 读取产物字节 → Blob 播放（不做假进度） */
+async function runSynth() {
+  synthesizing.value = true;
+  synthError.value = "";
+  synthLogs.value = [];
+  synthOutPath.value = "";
+  try {
+    const res = await synthesizeIndexTts(refAudio.value, synthText.value, (e) => {
+      if (e.kind === "log") {
+        synthLogs.value.push(e.line);
+        if (synthLogs.value.length > 200) synthLogs.value.shift();
+      } else if (e.kind === "done") {
+        synthOutPath.value = e.out_path;
+      }
+    });
+    if (!res) throw new Error("合成未返回结果");
+    synthOutPath.value = res.out_path;
+    const bytes = await fetchDataFileBytes(res.out_path);
+    const blob = new Blob([new Uint8Array(bytes)], { type: "audio/wav" });
+    if (audioUrl.value) URL.revokeObjectURL(audioUrl.value);
+    audioUrl.value = URL.createObjectURL(blob);
+    toast.success(`合成完成，耗时 ${(res.elapsed_ms / 1000).toFixed(1)} 秒`);
+  } catch (err) {
+    synthError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    synthesizing.value = false;
+  }
+}
+/** 未实现步骤的诚实说明（按平台差异化，不复用同一句占位文案） */
+const notImplementedWhy = computed(() => {
+  const name = meta.value?.name ?? "该平台";
+  switch (platform.value) {
+    case "offline":
+      return `${name} 需要 VITS ONNX 推理与离线包组包（config.yaml + zip），属下一阶段开发内容。`;
+    case "gsv":
+      return `${name} 需要「数据预处理 → 特征提取 → 微调训练 → 导出」GPU 训练链路，尚未接入。`;
+    case "breeze":
+      return `${name} 需要文字描述驱动的推理服务（官方仅提供 Linux / WSL2 运行方式），尚未接入。`;
+    default:
+      return "该步骤需要音色资产落盘与推理服务管线，尚未接入。";
+  }
+});
 </script>
 
 <template>
@@ -259,21 +331,106 @@ function next() {
             </div>
           </template>
 
-          <!-- 后续步骤：尚未实现（依赖 aggregator_svc 与 Rust 组包管线）；
-               此处如实说明，不伪造交互 -->
+          <!-- Index 第 2 步「试听调节」= 真实本地合成；其余步骤如实说明（不再是转圈占位） -->
           <template v-else>
+            <Card v-if="platform === 'index' && step === 1" class="enter-fade p-4">
+              <div class="space-y-3">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="text-sm font-semibold text-foreground">试听调节（本地真实合成）</div>
+                  <Badge :variant="store.runtimeStatus.ready ? 'success' : 'warning'">
+                    {{ store.runtimeStatus.ready ? "引擎已就绪" : "引擎未就绪" }}
+                  </Badge>
+                </div>
+
+                <!-- 引擎/权重未就绪：给出明确下一步 -->
+                <div
+                  v-if="!store.runtimeStatus.ready"
+                  class="space-y-2 rounded-[var(--radius-control)] border border-warning-line bg-warning-soft px-3 py-2"
+                >
+                  <p class="text-2xs text-warning">{{ store.runtimeStatus.note }}</p>
+                  <Button size="sm" variant="outline" @click="router.push('/settings')">
+                    <Download class="size-3.5" /> 去设置安装环境 / 下载权重
+                  </Button>
+                </div>
+
+                <!-- 参考音频：来自素材库真实文件 -->
+                <div class="space-y-1.5">
+                  <div class="text-xs text-muted-foreground">
+                    参考音频（3~10 秒干净人声，来自素材库 {{ store.appDataDir }}\materials）
+                  </div>
+                  <div v-if="refOptions.length" class="flex flex-wrap gap-1.5">
+                    <button
+                      v-for="m in refOptions"
+                      :key="m.id"
+                      :class="
+                        cn(
+                          'rounded-[var(--radius-chip)] border px-2 py-1 text-2xs transi-feedback',
+                          refAudio === m.path
+                            ? 'border-primary bg-primary-soft text-primary'
+                            : 'border-border text-muted-foreground hover:border-border-hover',
+                        )
+                      "
+                      @click="refAudio = m.path"
+                    >
+                      {{ m.name }}
+                    </button>
+                  </div>
+                  <p v-else class="text-2xs text-faint-foreground">
+                    素材库暂无音频：把参考人声放进上面的 materials 目录，再到「素材库」点重新扫描。
+                  </p>
+                </div>
+
+                <!-- 合成文本 -->
+                <div class="space-y-1.5">
+                  <div class="text-xs text-muted-foreground">合成文本（中英混读亦可）</div>
+                  <textarea
+                    v-model="synthText"
+                    rows="3"
+                    class="w-full resize-y rounded-[var(--radius-control)] border border-border bg-card px-2 py-1.5 text-sm text-foreground placeholder:text-faint-foreground focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
+                    placeholder="输入要合成的文本…"
+                  />
+                </div>
+
+                <div class="flex items-center gap-2">
+                  <Button size="sm" :disabled="!canSynth" @click="runSynth">
+                    <Play class="size-3.5" /> {{ synthesizing ? "合成中…" : "开始合成" }}
+                  </Button>
+                  <span v-if="synthesizing" class="text-2xs text-muted-foreground">
+                    CPU 推理较慢（RTF≈3），请耐心等待
+                  </span>
+                </div>
+
+                <p v-if="synthError" class="text-2xs text-destructive">{{ synthError }}</p>
+
+                <pre
+                  v-if="synthLogs.length"
+                  class="max-h-28 overflow-auto rounded-[var(--radius-control)] border border-border bg-muted p-2 text-2xs text-faint-foreground"
+                  >{{ synthLogs.slice(-10).join("\n") }}</pre
+                >
+
+                <div v-if="audioUrl" class="space-y-1.5 border-t border-border-subtle pt-2.5">
+                  <audio :src="audioUrl" controls class="w-full" />
+                  <div class="break-all text-2xs text-faint-foreground">
+                    已保存：{{ synthOutPath }}
+                  </div>
+                </div>
+              </div>
+            </Card>
+
+            <!-- 其余步骤：如实说明依赖什么，不再用转圈动画糊弄 -->
             <div
+              v-else
               class="flex flex-col items-center justify-center gap-2.5 rounded-[var(--radius-card)] border border-dashed border-border-strong bg-card p-14 text-center"
             >
               <div
                 class="flex size-11 items-center justify-center rounded-[var(--radius-menu)] border border-border bg-background"
               >
-                <Loader2 class="size-5 animate-spin text-faint-foreground" />
+                <Info class="size-5 text-faint-foreground" />
               </div>
-              <p class="text-sm font-medium text-foreground">{{ wiz.steps[step] }}</p>
-              <p class="max-w-sm text-2xs text-faint-foreground">
-                此步骤由「{{ meta?.name }}」适配器的 wizardSteps 元数据驱动渲染 —— 接入 aggregator_svc 后替换为真实交互。
+              <p class="text-sm font-medium text-foreground">
+                {{ wiz.steps[step] }} · 尚未实现
               </p>
+              <p class="max-w-md text-2xs text-faint-foreground">{{ notImplementedWhy }}</p>
             </div>
           </template>
         </div>

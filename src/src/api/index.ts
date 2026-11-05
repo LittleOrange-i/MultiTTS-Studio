@@ -187,6 +187,38 @@ export type MigrateEvent =
     }
   | { kind: "finished" };
 
+/** Index 引擎运行时状态（全部来自真实文件检测） */
+export interface IndexRuntimeStatus {
+  /** 是否全部就绪（可开始合成） */
+  ready: boolean;
+  uv_ready: boolean;
+  python_ready: boolean;
+  venv_ready: boolean;
+  deps_ready: boolean;
+  weights_ready: boolean;
+  runtime_dir: string;
+  weights_dir: string;
+  note: string;
+}
+
+/** 运行时安装进度事件（按 kind 判别） */
+export type RuntimeEvent =
+  | { kind: "stage"; stage: string; message: string }
+  | { kind: "progress"; downloaded: number; total: number; percent: number }
+  | { kind: "log"; line: string }
+  | { kind: "done"; ok: boolean; message: string };
+
+/** 合成结果 */
+export interface SynthResult {
+  out_path: string;
+  elapsed_ms: number;
+}
+
+/** 合成进度事件（按 kind 判别） */
+export type SynthEvent =
+  | { kind: "log"; line: string }
+  | { kind: "done"; out_path: string; elapsed_ms: number };
+
 // ============================================================
 // 浏览器态的空值（语义为"未检测到"，非 mock 数据）
 // ============================================================
@@ -211,6 +243,19 @@ export const EMPTY_SETTINGS: Settings = {
   data_dir: null,
   download_mirror: "modelscope",
   keep_partial_downloads: true,
+};
+
+/** 未检测到运行时时的占位：全部「未就绪」，不伪造任何"已安装" */
+export const EMPTY_RUNTIME_STATUS: IndexRuntimeStatus = {
+  ready: false,
+  uv_ready: false,
+  python_ready: false,
+  venv_ready: false,
+  deps_ready: false,
+  weights_ready: false,
+  runtime_dir: "",
+  weights_dir: "",
+  note: "",
 };
 
 // ============================================================
@@ -313,6 +358,43 @@ export async function cancelEngineDownload(
   keepPartial?: boolean,
 ): Promise<void> {
   await call<null>("cancel_engine_download", { taskId, keepPartial: keepPartial ?? null }, null);
+}
+
+/** 查询 Index 引擎运行时状态（uv / Python / 环境 / 依赖 / 权重，真实文件检测） */
+export function fetchIndexRuntimeStatus(): Promise<IndexRuntimeStatus> {
+  return call<IndexRuntimeStatus>("get_index_runtime_status", undefined, EMPTY_RUNTIME_STATUS);
+}
+
+/** 安装 Index 引擎运行时（真实下载 uv → Python → 依赖）；进度通过回调推送，失败抛出真实原因 */
+export async function installIndexRuntime(
+  onEvent: (e: RuntimeEvent) => void,
+): Promise<IndexRuntimeStatus | null> {
+  const channel = await makeChannel<RuntimeEvent>(onEvent);
+  return callStrict<IndexRuntimeStatus | null>("install_index_runtime", { onEvent: channel }, null);
+}
+
+/** 取消正在进行的运行时安装 */
+export async function cancelIndexRuntimeInstall(): Promise<void> {
+  await call<null>("cancel_index_runtime_install", undefined, null);
+}
+
+/** 用 Index 引擎合成语音（真实子进程；环境/权重缺失时抛出人话错误） */
+export async function synthesizeIndexTts(
+  refAudio: string,
+  text: string,
+  onEvent: (e: SynthEvent) => void,
+): Promise<SynthResult | null> {
+  const channel = await makeChannel<SynthEvent>(onEvent);
+  return callStrict<SynthResult | null>(
+    "synthesize_index_tts",
+    { refAudio, text, onEvent: channel },
+    null,
+  );
+}
+
+/** 读取数据目录内的文件字节（供播放试听；仅允许数据目录内的文件） */
+export function fetchDataFileBytes(path: string): Promise<number[]> {
+  return callStrict<number[]>("read_data_file_bytes", { path }, []);
 }
 
 // ============================================================
