@@ -687,8 +687,65 @@ function segClass(active: boolean) {
         </div>
       </Card>
 
-      <!-- 外观 -->
+      <!-- 网络（代理；国内镜像默认已启用） -->
       <Card class="enter-stagger p-4" style="--stagger-i: 5">
+        <div
+          class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
+        >
+          <Globe class="size-4 text-faint-foreground" /> 网络
+        </div>
+        <div class="space-y-2.5">
+          <p class="text-xs text-muted-foreground">
+            环境安装与权重下载都会走这里的代理设置。国内镜像已默认启用：pip 走清华、PyTorch 走阿里云、
+            GitHub 走 gh-proxy、HuggingFace 走 hf-mirror。
+          </p>
+
+          <div class="flex items-center justify-between gap-3">
+            <div class="space-y-0.5">
+              <div class="text-xs text-foreground">自动使用系统代理</div>
+              <div class="text-2xs text-muted-foreground">
+                读取环境变量与 Windows 代理设置（代理软件通常写在这里）
+              </div>
+            </div>
+            <button
+              role="switch"
+              :aria-checked="store.settings.use_system_proxy"
+              class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border border-border-strong transi-feedback focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
+              :class="store.settings.use_system_proxy ? 'bg-primary' : 'bg-muted'"
+              @click="toggleSystemProxy"
+            >
+              <span
+                class="inline-block size-3.5 rounded-full bg-card shadow-sm transition-transform duration-150"
+                :class="store.settings.use_system_proxy ? 'translate-x-[18px]' : 'translate-x-[2px]'"
+              />
+            </button>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="text-xs text-foreground">手动代理地址（优先级最高）</div>
+            <div class="flex items-center gap-2">
+              <Input
+                v-model="proxyDraft"
+                placeholder="http://127.0.0.1:7890（留空则不使用）"
+                class="flex-1"
+              />
+              <Button size="sm" variant="outline" :loading="proxySaving" @click="saveProxy">
+                保存
+              </Button>
+            </div>
+          </div>
+
+          <div class="rounded-[var(--radius-control)] border border-border bg-muted px-2.5 py-2 text-2xs">
+            <span class="text-muted-foreground">当前生效：</span>
+            <span :class="store.effectiveProxy ? 'text-foreground' : 'text-faint-foreground'">
+              {{ store.effectiveProxy || "未启用代理（直连）" }}
+            </span>
+          </div>
+        </div>
+      </Card>
+
+      <!-- 外观 -->
+      <Card class="enter-stagger p-4" style="--stagger-i: 6">
         <div
           class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
         >

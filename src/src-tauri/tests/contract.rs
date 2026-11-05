@@ -78,10 +78,18 @@ fn settings_field_names_match_frontend() {
         data_dir: None,
         download_mirror: multitts_studio_lib::settings::DownloadMirror::Modelscope,
         keep_partial_downloads: true,
+        use_system_proxy: true,
+        proxy_url: None,
     };
     let j = serde_json::to_value(&s).unwrap();
     let k = keys(&j);
-    for f in ["data_dir", "download_mirror", "keep_partial_downloads"] {
+    for f in [
+        "data_dir",
+        "download_mirror",
+        "keep_partial_downloads",
+        "use_system_proxy",
+        "proxy_url",
+    ] {
         assert!(k.contains(&f.to_string()), "Settings 缺少字段 {f}（实际：{k:?}）");
     }
     assert_eq!(j["download_mirror"], "modelscope", "镜像标识应为 kebab-case");
@@ -140,6 +148,16 @@ fn resource_usage_is_a_3_tuple() {
     let j = serde_json::to_value(t).unwrap();
     assert!(j.is_array());
     assert_eq!(j.as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn proxy_resolution_reads_system_settings() {
+    // 真实读取：手动设置 > 环境变量 > Windows 系统代理；解析结果只做可用性校验
+    let proxy = multitts_studio_lib::settings::resolve_proxy();
+    if let Some(url) = &proxy {
+        assert!(url.contains("://"), "代理地址应带协议前缀：{url}");
+    }
+    println!("当前解析到的代理：{proxy:?}");
 }
 
 #[test]
