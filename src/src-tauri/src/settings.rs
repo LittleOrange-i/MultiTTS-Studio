@@ -132,7 +132,7 @@ pub fn resolve_proxy() -> Option<String> {
         }
     }
 
-    system_proxy_from_registry()
+    system_proxy_from_registry().or_else(detect_local_proxy_port)
 }
 
 /// 补全协议前缀（用户常只填 `127.0.0.1:7890`）
@@ -143,6 +143,23 @@ fn normalize_proxy(raw: &str) -> String {
     } else {
         format!("http://{value}")
     }
+}
+
+/// 本机常见代理软件的 HTTP 端口（Clash / Clash Verge / v2rayN 等默认值）。
+/// 很多代理软件默认**不打开系统代理开关**，只在本机监听端口——只依赖
+/// "系统代理设置"会漏掉这种情况，所以这里再主动探测一次。
+const COMMON_PROXY_PORTS: &[u16] = &[7890, 7897, 7891, 7898, 10809, 8889, 28080];
+
+/// 探测本机正在监听的代理端口，返回可直接使用的 http 代理地址
+fn detect_local_proxy_port() -> Option<String> {
+    for port in COMMON_PROXY_PORTS {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok()
+        {
+            return Some(format!("http://127.0.0.1:{port}"));
+        }
+    }
+    None
 }
 
 /// Windows：读取 Internet 设置里的系统代理（大多数"代理软件"会写这里）

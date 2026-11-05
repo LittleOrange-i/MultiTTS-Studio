@@ -223,6 +223,16 @@ async function removeEnv(env: { id: string; label: string; engines: string[] }) 
 // ── 网络代理 ──
 const proxyDraft = ref("");
 const proxySaving = ref(false);
+/** 当前生效代理的展示文案与状态（在脚本里取，避免模板直接解包 store 的 ref） */
+const effectiveProxyText = computed(() => store.effectiveProxy || "未启用代理（直连）");
+const hasProxy = computed(() => Boolean(store.effectiveProxy));
+/** 主题读写（经 computed 收口，避免模板里直接给 store 的 state 赋值） */
+const currentTheme = computed({
+  get: () => store.theme,
+  set: (value: "dark" | "light") => {
+    store.theme = value;
+  },
+});
 
 /** 设置加载/变更后同步手动代理输入框 */
 watch(
@@ -737,8 +747,8 @@ function segClass(active: boolean) {
 
           <div class="rounded-[var(--radius-control)] border border-border bg-muted px-2.5 py-2 text-2xs">
             <span class="text-muted-foreground">当前生效：</span>
-            <span :class="store.effectiveProxy ? 'text-foreground' : 'text-faint-foreground'">
-              {{ store.effectiveProxy || "未启用代理（直连）" }}
+            <span :class="hasProxy ? 'text-foreground' : 'text-faint-foreground'">
+              {{ effectiveProxyText }}
             </span>
           </div>
         </div>
@@ -762,8 +772,8 @@ function segClass(active: boolean) {
             <button
               v-for="t in ['dark', 'light'] as const"
               :key="t"
-              :class="segClass(store.theme === t)"
-              @click="store.theme = t"
+              :class="segClass(currentTheme === t)"
+              @click="currentTheme = t"
             >
               <Moon v-if="t === 'dark'" class="size-3.5" />
               <Sun v-else class="size-3.5" />
