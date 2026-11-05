@@ -2,26 +2,28 @@
 import { cn } from "@/lib/utils";
 
 /**
- * L1 原子层 · Table（v2.0 §6.1 P0 新增）
- * TDesign 对齐：容器卡片化（1px 描边 + 彩色双层阴影 + 10px 圆角）
- * 表头凹陷（底 #F7F7F7，比卡片浅一档）+ 36px 行高 + hover 实底
- * 行四态：默认 / hover(#F7F7F7) / selected(主色淡底 + 左侧 3px 主色条) / disabled(灰字)
- * 本组件为「表现壳」：列定义与数据由调用方传入（P1 的 MaterialTable 在此之上加虚拟滚动）
+ * L1 原子层 · Table（v4.0 · TDesign 对齐）
+ * TDesign Table：白色容器 + 1px 描边 + 6px 圆角，**无阴影**；
+ * 表头底 #f5f5f5（比容器略深）、行高 48px（基础）/ 36px（紧凑）、
+ * 行 hover 用中性 hover 底；选中行用品牌浅色底。
  */
 const props = withDefaults(
   defineProps<{
     class?: string;
+    /** 紧凑行高 36px（默认 48px） */
+    compact?: boolean;
   }>(),
-  {},
+  { compact: false },
 );
 </script>
 
 <template>
-  <!-- 表格容器：卡片三件套 + 隐藏溢出保证圆角裁切 -->
+  <!-- 表格容器：白底 + 1px 描边 + 6px 圆角（无阴影，TDesign 阴影只用于浮层） -->
   <div
     :class="
       cn(
-        'overflow-hidden rounded-[var(--radius-card)] border border-border bg-card shadow-[var(--shadow-card)]',
+        'overflow-hidden rounded-[var(--radius-card)] border border-border bg-card',
+        props.compact && 'compact',
         props.class,
       )
     "
@@ -33,52 +35,57 @@ const props = withDefaults(
 </template>
 
 <style scoped>
-/* 表头：凹陷底 + 11px/600 + 下描边（v1.1 §5.4） */
+/* 表头：TDesign 用中性浅底 + 次级文字色 */
 :deep(thead tr) {
-  height: 32px;
-  background: var(--color-accent-subtle);
-  border-bottom: 1px solid var(--color-border);
+  height: 40px;
+  background: var(--color-muted);
   text-align: left;
 }
 :deep(thead th) {
-  padding: 0 12px;
-  font-size: var(--text-2xs);
-  font-weight: 600;
+  padding: 0 16px;
+  font-size: var(--text-sm);
+  font-weight: 500;
   color: var(--color-muted-foreground);
   white-space: nowrap;
 }
 
-/* 行：36px 行高 + 细分隔线 + hover 实底（禁用斑马纹，v1.0 §4.4） */
+/* 行：48px（TDesign 基础），分隔线用最浅描边，hover 中性底 */
 :deep(tbody tr) {
-  height: 36px;
-  border-bottom: 1px solid var(--color-border-subtle);
-  transition:
-    background-color var(--dur-fast) var(--ease-fluent),
-    box-shadow var(--dur-fast) var(--ease-fluent);
-}
-:deep(tbody tr:last-child) {
-  border-bottom: 0;
+  height: 48px;
+  border-top: 1px solid var(--color-border-subtle);
+  transition: background-color var(--dur-fast) var(--ease-fluent);
 }
 :deep(tbody tr:hover) {
-  background: var(--color-accent-subtle);
+  background: var(--color-muted);
 }
 :deep(tbody td) {
-  padding: 0 12px;
+  padding: 0 16px;
   color: var(--color-foreground);
 }
 
-/* 选中行：主色淡底 + 左侧 3px 主色指示条 */
+/* 紧凑模式：36px 行高（数据密集场景） */
+.compact :deep(thead tr) {
+  height: 36px;
+}
+.compact :deep(tbody tr) {
+  height: 36px;
+}
+.compact :deep(thead th),
+.compact :deep(tbody td) {
+  padding: 0 12px;
+}
+
+/* 选中行：品牌浅色底（TDesign 选中态不用左侧色条，改用整行底色） */
 :deep(tbody tr[data-selected="true"]) {
   background: var(--color-primary-soft);
-  box-shadow: inset 3px 0 0 0 var(--color-primary);
+}
+:deep(tbody tr[data-selected="true"]:hover) {
+  background: var(--color-primary-soft);
 }
 
 /* 禁用行 */
 :deep(tbody tr[data-disabled="true"]) {
   color: var(--color-faint-foreground);
   cursor: not-allowed;
-}
-:deep(tbody tr[data-disabled="true"]:hover) {
-  background: transparent;
 }
 </style>

@@ -102,7 +102,7 @@ onBeforeUnmount(() => {
       >
         <div
           ref="panel"
-          class="w-full max-w-sm overflow-hidden rounded-[var(--radius-card)] border border-border-strong bg-popover shadow-[var(--shadow-pop)]"
+          class="w-full max-w-sm overflow-hidden rounded-[var(--radius-card)] border border-pop-border bg-popover shadow-[var(--shadow-pop)]"
           role="dialog"
           aria-modal="true"
           :aria-label="title"

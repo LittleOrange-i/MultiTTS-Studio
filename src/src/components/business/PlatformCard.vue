@@ -1,21 +1,24 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { Package, Target, Zap, Palette, ArrowRight, Info } from "lucide-vue-next";
-import type { PlatformMeta } from "@/stores/app";
+import { useAppStore, type PlatformMeta } from "@/stores/app";
+import { meetsRecommendedVram } from "@/api";
 import Badge from "@/components/ui/Badge.vue";
 import Tooltip from "@/components/ui/Tooltip.vue";
 import { cn } from "@/lib/utils";
 
-/** L3 业务层 · PlatformCard（v1.1 §5.1）
+/** L3 业务层 · PlatformCard（v2.0）
  * 顶部 4px 平台色条 + 方形图标 + 一句人话 + 能力 chips + 显存建议
- * 显存为**建议值**（§7）：低于建议仅弱提示「可运行，较慢」，绝不置灰/禁用/拦截 */
+ * 显存为**建议值**：低于建议仅弱提示「可运行，较慢」，绝不置灰/禁用/拦截。
+ * 显存数据来自真实硬件检测；未检测到时不显示数值，只显示"显存未知"。 */
 const props = defineProps<{
   meta: PlatformMeta;
-  vramTotal: number;
   active?: boolean;
 }>();
 
 const emit = defineEmits<{ (e: "select"): void }>();
+
+const store = useAppStore();
 
 const icons = {
   offline: Package,
@@ -26,8 +29,19 @@ const icons = {
 
 const icon = computed(() => icons[props.meta.id]);
 
-/** 显存是否达到建议值：仅影响提示文案与颜色，不参与可用性判定 */
-const vramEnough = computed(() => props.vramTotal >= props.meta.recommendVram);
+/** 是否达到建议显存：null = 未知（不提示不足），true/false = 实测比较 */
+const vramMeets = computed(() => meetsRecommendedVram(store.hardware, props.meta.recommendVram));
+
+/** 显存建议文案（诚实措辞；核显标注共享内存） */
+const vramNote = computed(() => {
+  if (store.hardwareState === "loading") return "显存检测中…";
+  if (store.vramTotalGb === null) {
+    return `建议 ${props.meta.recommendVram}GB 显存 · 当前未检测到`;
+  }
+  const kind = store.vramIsShared ? "共享内存" : "显存";
+  const base = `建议 ${props.meta.recommendVram}GB 显存 · 当前 ${kind} ${store.vramTotalGb}GB`;
+  return vramMeets.value === false ? `${base} · 可运行，较慢` : base;
+});
 
 const topBar = computed(
   () =>
@@ -67,10 +81,10 @@ const chips = computed(() => {
   <button
     :class="
       cn(
-        'group relative flex h-full w-full flex-col overflow-hidden rounded-[var(--radius-card)] border bg-card text-left transi-feedback active:translate-y-px active:shadow-none',
+        'group relative flex h-full w-full flex-col overflow-hidden rounded-[var(--radius-card)] border bg-card text-left transi-feedback ',
         active
-          ? 'border-primary shadow-[var(--shadow-raised)] ring-1 ring-primary/25'
-          : 'border-border shadow-[var(--shadow-card)] hover:border-border-card-hover hover:shadow-[var(--shadow-raised)]',
+          ? 'border-primary ring-1 ring-primary'
+          : 'border-border hover:border-primary',
       )
     "
     @click="emit('select')"
@@ -84,7 +98,7 @@ const chips = computed(() => {
           <!-- 方形图标块：36px / 6px 圆角 / 白底 + 1px 描边 + 顶部内高光（v2.0 §4）
                hover 时描边转平台色（删除 v1.0 残留的 -translate-y-0.5 位移，v1.1 §5.1 禁用） -->
           <div
-            class="flex size-9 shrink-0 items-center justify-center rounded-[var(--radius-control)] border border-border bg-card shadow-[var(--shadow-control)] transi-feedback group-hover:border-border-card-hover"
+            class="flex size-9 shrink-0 items-center justify-center rounded-[var(--radius-control)] border border-border bg-card transi-feedback group-hover:border-primary"
           >
             <component :is="icon" class="size-[18px]" :class="iconColor" />
           </div>
@@ -109,12 +123,20 @@ const chips = computed(() => {
         <Badge v-if="meta.licenseNote === 'non-commercial'" variant="warning">非商用</Badge>
       </div>
 
-      <!-- 显存建议（§7.2）：最低信息层级，中性 Info 图标，不表达"门槛" -->
+      <!-- 显存建议（真实数据；最低信息层级，不表达"门槛"） -->
       <div class="flex items-center gap-1 text-2xs">
-        <Info class="size-3 shrink-0" :class="vramEnough ? 'text-faint-foreground' : 'text-warning'" />
-        <Tooltip :content="`建议 ${meta.recommendVram}GB 以获得流畅体验 · 当前 ${vramTotal}GB`">
-          <span :class="vramEnough ? 'text-faint-foreground' : 'font-medium text-warning'">
-            建议 {{ meta.recommendVram }}GB 显存{{ vramEnough ? "" : " · 可运行，较慢" }}
+        <Info
+          class="size-3 shrink-0"
+          :class="vramMeets === false ? 'text-warning' : 'text-faint-foreground'"
+        />
+        <Tooltip :content="vramNote">
+          <span
+            :class="vramMeets === false ? 'font-medium text-warning' : 'text-faint-foreground'"
+          >
+            建议 {{ meta.recommendVram }}GB 显存
+            <template v-if="store.vramTotalGb !== null && vramMeets === false">
+              · 可运行，较慢
+            </template>
           </span>
         </Tooltip>
       </div>

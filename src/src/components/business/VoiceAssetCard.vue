@@ -1,17 +1,18 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, onBeforeUnmount } from "vue";
 import { Play, Pause } from "lucide-vue-next";
-import { useAppStore, type Platform } from "@/stores/app";
+import type { Platform } from "@/stores/app";
+import type { VoiceAsset } from "@/api";
+import { convertFileSrc, isPlayable } from "@/api/audio";
 import { cn } from "@/lib/utils";
 
-/** L3 业务层 · VoiceAssetCard（v1.1 §5.4）
- * 音色资产卡：头像/名称/平台徽标/试听按钮
- * 头像改白底 + 平台色描边；试听按钮 28×28 / 6px 圆角；去上浮动画 */
+/** L3 业务层 · VoiceAssetCard
+ * 音色资产卡：头像/名称/平台徽标/试听
+ * 试听为**真实音频播放**：播放音色自带的参考音频；
+ * 无参考音频（如纯文字设计音色）时按钮禁用并说明原因，不假装可播。 */
 const props = defineProps<{
-  voice: { id: string; name: string; platform: Platform; quality: string };
+  voice: VoiceAsset;
 }>();
-
-const store = useAppStore();
 
 const platName = computed(
   () =>
@@ -20,7 +21,7 @@ const platName = computed(
       gsv: "GSV",
       index: "Index",
       breeze: "Breeze",
-    })[props.voice.platform],
+    })[props.voice.platform as Platform] ?? props.voice.platform,
 );
 
 const platColor = computed(
@@ -30,10 +31,10 @@ const platColor = computed(
       gsv: "text-plat-gsv border-plat-gsv/40",
       index: "text-plat-index border-plat-index/40",
       breeze: "text-plat-breeze border-plat-breeze/40",
-    })[props.voice.platform],
+    })[props.voice.platform as Platform] ?? "text-muted-foreground border-border",
 );
 
-/** 声波柱底色：按音色所属平台取色（修正原先硬编码 plat-offline 的 bug） */
+/** 声波柱底色：按音色所属平台取色 */
 const waveColor = computed(
   () =>
     ({
@@ -41,56 +42,110 @@ const waveColor = computed(
       gsv: "bg-plat-gsv/60",
       index: "bg-plat-index/60",
       breeze: "bg-plat-breeze/60",
-    })[props.voice.platform],
+    })[props.voice.platform as Platform] ?? "bg-primary/60",
 );
 
-const localPlaying = ref("");
+// ── 真实音频播放（替代原先的 TODO 占位）──
+const audio = ref<HTMLAudioElement | null>(null);
+const playing = ref(false);
+const playError = ref<string | null>(null);
 
-const playing = computed(() => store.training.active ? "" : localPlaying.value === props.voice.id);
+/** 是否有可播放的参考音频 */
+const hasAudio = computed(() => isPlayable(props.voice.ref_audio));
 
-function togglePlay() {
-  localPlaying.value = localPlaying.value === props.voice.id ? "" : props.voice.id;
-  // TODO: 接 aggregator_svc /tts 试听
+/** 头像：短字符串（emoji/字母）直接渲染，否则视为图片路径 */
+const avatarIsImage = computed(() => {
+  const a = props.voice.avatar;
+  return !!a && a.length > 4;
+});
+const avatarSrc = computed(() => (props.voice.avatar ? convertFileSrc(props.voice.avatar) : ""));
+const avatarText = computed(() =>
+  props.voice.avatar && props.voice.avatar.length <= 4
+    ? props.voice.avatar
+    : props.voice.name.slice(0, 1),
+);
+
+async function togglePlay() {
+  if (!hasAudio.value) return;
+  playError.value = null;
+
+  if (!audio.value) {
+    const el = new Audio(convertFileSrc(props.voice.ref_audio as string));
+    el.addEventListener("ended", () => (playing.value = false));
+    el.addEventListener("error", () => {
+      playing.value = false;
+      playError.value = "参考音频无法读取（文件可能已移动或删除）";
+    });
+    audio.value = el;
+  }
+
+  try {
+    if (playing.value) {
+      audio.value.pause();
+      playing.value = false;
+    } else {
+      await audio.value.play();
+      playing.value = true;
+    }
+  } catch {
+    playing.value = false;
+    playError.value = "播放失败（音频格式不受支持或文件不可访问）";
+  }
 }
+
+const playTitle = computed(() => {
+  if (!hasAudio.value) return "该音色没有可播放的参考音频";
+  return playing.value ? "暂停" : "试听参考音频";
+});
+
+/** 创建日期（真实落盘字段） */
+const createdText = computed(() => (props.voice.created_at ? props.voice.created_at.slice(0, 10) : ""));
+
+onBeforeUnmount(() => {
+  audio.value?.pause();
+});
 </script>
 
 <template>
   <div
-    class="group flex flex-col gap-2 rounded-[var(--radius-card)] border border-border bg-card p-3 shadow-[var(--shadow-card)] transi-feedback hover:border-border-card-hover hover:shadow-[var(--shadow-raised)]"
+    class="group flex flex-col gap-2 rounded-[var(--radius-card)] border border-border bg-card p-3 transi-feedback hover:border-primary"
   >
     <!-- 头像 + 名称 + 平台徽标 -->
     <div class="flex items-center gap-2.5">
-      <!-- 头像：白底 + 1px 平台色描边 + 平台色文字（替代纯色填充圆） -->
       <div
         :class="
           cn(
-            'flex size-9 shrink-0 items-center justify-center rounded-full border bg-card text-sm font-semibold',
+            'flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-full border bg-card text-sm font-semibold',
             platColor,
           )
         "
       >
-        {{ voice.name.slice(0, 1) }}
+        <img v-if="avatarIsImage" :src="avatarSrc" alt="" class="size-full object-cover" />
+        <template v-else>{{ avatarText }}</template>
       </div>
       <div class="min-w-0 flex-1">
-        <div class="truncate text-sm font-medium text-foreground">{{ voice.name }}</div>
+        <div class="truncate text-sm font-medium text-foreground" :title="voice.name">
+          {{ voice.name }}
+        </div>
         <div class="flex items-center gap-1.5 text-2xs">
           <span :class="cn('font-medium', platColor.split(' ')[0])">{{ platName }}</span>
-          <span class="h-2.5 w-px bg-border" aria-hidden="true" />
-          <span class="text-faint-foreground">质量 {{ voice.quality }}</span>
+          <span v-if="createdText" class="h-2.5 w-px bg-border" aria-hidden="true" />
+          <span v-if="createdText" class="text-faint-foreground tnum">{{ createdText }}</span>
         </div>
       </div>
 
-      <!-- 试听按钮：28×28 / 6px 圆角 -->
+      <!-- 试听：真实播放参考音频；无音频则禁用并说明 -->
       <button
-        class="inline-flex size-7 shrink-0 items-center justify-center rounded-[var(--radius-control)] border border-border-strong bg-card text-muted-foreground shadow-[var(--shadow-control)] transi-feedback hover:border-border-hover hover:bg-accent-subtle hover:text-foreground active:translate-y-px active:shadow-none"
-        :title="playing ? '暂停' : '试听'"
+        class="inline-flex size-8 shrink-0 items-center justify-center rounded-[var(--radius-control)] border border-border-strong bg-card text-muted-foreground transi-feedback hover:border-primary hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:border-border disabled:bg-muted disabled:text-faint-foreground"
+        :disabled="!hasAudio"
+        :title="playTitle"
         @click="togglePlay"
       >
         <component :is="playing ? Pause : Play" class="size-3.5" />
       </button>
     </div>
 
-    <!-- 声波动画（播放态，平台色 60%） -->
+    <!-- 实时波形（播放态） -->
     <div v-if="playing" class="flex h-4 items-end gap-0.5 px-1" aria-hidden="true">
       <span
         v-for="i in 24"
@@ -102,6 +157,13 @@ function togglePlay() {
         }"
       />
     </div>
+
+    <!-- 播放错误（人话） -->
+    <p v-if="playError" class="text-2xs text-destructive">{{ playError }}</p>
+    <!-- 无音频说明 -->
+    <p v-else-if="!hasAudio" class="text-2xs text-faint-foreground">
+      该音色暂无参考音频（如纯文字设计音色），无法试听
+    </p>
   </div>
 </template>
 

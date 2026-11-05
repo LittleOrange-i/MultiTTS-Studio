@@ -24,10 +24,10 @@ interface Cmd {
 const commands = computed<Cmd[]>(() => {
   const nav: Cmd[] = [
     { group: "跳转", label: "首页", hint: "平台选择", run: () => router.push("/") },
-    { group: "跳转", label: "素材库", hint: "上传/体检素材", run: () => router.push("/materials") },
+    { group: "跳转", label: "素材库", hint: "扫描本地素材", run: () => router.push("/materials") },
     { group: "跳转", label: "音色库", hint: "我的音色资产", run: () => router.push("/voices") },
-    { group: "跳转", label: "训练监控", hint: "loss/试听", run: () => router.push("/training") },
-    { group: "跳转", label: "设置", hint: "引擎/主题", run: () => router.push("/settings") },
+    { group: "跳转", label: "训练监控", hint: "资源与训练", run: () => router.push("/training") },
+    { group: "跳转", label: "设置", hint: "引擎/设备", run: () => router.push("/settings") },
   ];
   const plats: Cmd[] = PLATFORMS.map((p) => ({
     group: "新建 · 选择平台",
@@ -41,6 +41,12 @@ const commands = computed<Cmd[]>(() => {
       label: "切换主题（暗/亮）",
       hint: "⌘⇧L",
       run: () => (store.theme = store.theme === "dark" ? "light" : "dark"),
+    },
+    {
+      group: "操作",
+      label: "重新检测设备与引擎",
+      hint: "刷新硬件/引擎状态",
+      run: () => void Promise.all([store.loadHardware(), store.loadEngines()]),
     },
   ];
   const all = [...nav, ...plats, ...misc];

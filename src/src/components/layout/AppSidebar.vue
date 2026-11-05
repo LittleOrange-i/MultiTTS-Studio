@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import { useRoute } from "vue-router";
 import {
   Home,
@@ -10,6 +11,7 @@ import {
   AudioLines,
   Settings,
   Cpu,
+  HardDrive,
   PanelLeftClose,
   PanelLeft,
 } from "lucide-vue-next";
@@ -17,10 +19,18 @@ import { useAppStore, PLATFORMS, type Platform } from "@/stores/app";
 import Tooltip from "@/components/ui/Tooltip.vue";
 import { cn } from "@/lib/utils";
 
-/** L2 骨架层 · AppSidebar（v1.1 §3.2）
- * 232px 可折叠→64px；#F0F0F0 实底
- * 选中态：白底 + 1px 描边 + 左侧 3px 主色指示条 + 600 字重
- * 底部平台状态迷你仪表（GPU/显存/磁盘） */
+/**
+ * L2 骨架层 · AppSidebar（v4.0 · TDesign 对齐 + 修复选中底色缺陷）
+ *
+ * 关键修复：导航项此前被 Tooltip 的 `<span class="relative inline-flex">` 包裹，
+ * 导致 `<a>` 宽度坍缩为**内容宽度**（实测 70–87px，容器 231px），
+ * 选中底色因此只包住文字而没有铺满整行。
+ * 现改为：Tooltip 的包装 span 显式 `block w-full`，`<a>` 用 `flex w-full` 占满，
+ * 使选中态底色完整铺满菜单行。
+ *
+ * TDesign 规格：侧栏宽 232 ↔ 收起 64px；菜单项高 36px；圆角 3px；
+ * 激活项 = primary-light 底色 + primary 文字（不使用多个饱和色区分一级导航）。
+ */
 const store = useAppStore();
 const route = useRoute();
 
@@ -43,20 +53,45 @@ const platIcon: Record<Platform, string> = {
 };
 
 function isActive(item: (typeof nav)[number]) {
-  if (item.platform) return route.path === item.to;
   return route.path === item.to;
 }
+
+/** 引擎状态点：真实安装状态（未安装=实色灰） */
+function engineDotClass(id: Platform) {
+  const e = store.engineOf(id);
+  if (!e || !e.installed) return "bg-border-strong";
+  return e.running ? platIcon[id] : "bg-border-strong";
+}
+
+const vramText = computed(() => {
+  if (store.hardwareState === "loading") return "显存检测中…";
+  if (store.vramTotalGb === null) return "显存未检测到";
+  return `${store.vramIsShared ? "共享内存" : "显存"} ${store.vramTotalGb}GB`;
+});
+
+const diskText = computed(() => {
+  const gb = store.hardware.disk_available_gb;
+  if (gb === null || gb === undefined) return null;
+  return `磁盘可用 ${gb.toFixed(0)}GB`;
+});
+
+const engineSummary = computed(() => {
+  if (store.enginesState === "loading") return "引擎检测中…";
+  if (!store.engines.length) return "引擎未检测到";
+  const installed = store.engines.filter((e) => e.installed).length;
+  return installed === 0 ? "引擎均未安装" : `${installed}/${store.engines.length} 引擎已安装`;
+});
 </script>
 
 <template>
   <aside
-    class="z-(--z-fixed-col) flex shrink-0 flex-col border-r border-border bg-sidebar transition-[width] duration-200 ease-out"
+    class="z-(--z-fixed-col) flex h-full shrink-0 flex-col border-r border-border bg-sidebar transition-[width] duration-200 ease-out max-md:hidden"
     :class="store.sidebarCollapsed ? 'w-16' : 'w-[232px]'"
   >
     <!-- 折叠开关 -->
-    <div class="flex h-10 items-center px-2">
+    <div class="flex h-10 shrink-0 items-center px-2">
       <button
-        class="inline-flex size-7 items-center justify-center rounded-[var(--radius-control)] text-muted-foreground transi-fast hover:bg-accent hover:text-foreground active:bg-accent"
+        class="inline-flex size-7 items-center justify-center rounded-[var(--radius-control)] text-muted-foreground transi-fast hover:bg-accent hover:text-foreground active:bg-border focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
         :title="store.sidebarCollapsed ? '展开侧栏' : '收起侧栏'"
         @click="store.sidebarCollapsed = !store.sidebarCollapsed"
       >
@@ -65,70 +100,59 @@ function isActive(item: (typeof nav)[number]) {
       </button>
     </div>
 
-    <!-- 导航（项高 32px / 6px 圆角，v1.1 §3.2） -->
-    <nav class="flex-1 space-y-0.5 px-2" aria-label="主导航">
-      <template v-for="item in nav" :key="item.label">
-        <Tooltip :content="item.label" side="right" :class="'w-full'">
-          <router-link
-            :to="item.to"
-            class="relative flex h-8 items-center gap-2.5 rounded-[var(--radius-control)] border px-2 text-sm transi-feedback focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
-            :class="
-              cn(
-                isActive(item)
-                  ? 'border-border bg-card font-semibold text-foreground shadow-[var(--shadow-card)]'
-                  : 'border-transparent text-muted-foreground hover:bg-accent hover:text-foreground active:bg-accent-subtle',
-                store.sidebarCollapsed && 'justify-center px-0',
-              )
-            "
-          >
-            <!-- 选中态左侧 3px 主色指示条：scaleY 弹性出现（0.2→1），非淡入 -->
-            <Transition name="indicator">
-              <span
-                v-if="isActive(item)"
-                class="absolute left-0 top-1/2 h-4 w-[3px] rounded-r-[2px] bg-primary"
-                style="transform: translateY(-50%)"
-                aria-hidden="true"
-              />
-            </Transition>
-            <component
-              :is="item.icon"
-              class="size-4 shrink-0"
-              :class="isActive(item) ? 'text-primary' : 'text-faint-foreground'"
-            />
-            <span v-if="!store.sidebarCollapsed">{{ item.label }}</span>
-          </router-link>
-        </Tooltip>
-      </template>
+    <!-- 导航（TDesign：菜单项高 36px、圆角 3px、激活项 primary-light 底） -->
+    <nav class="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-2 pb-1" aria-label="主导航">
+      <!-- Tooltip 用 block 撑满（否则 <a> 坍缩为内容宽，选中底色不铺满整行） -->
+      <Tooltip
+        v-for="item in nav"
+        :key="item.label"
+        :content="item.label"
+        side="right"
+        block
+      >
+        <router-link
+          :to="item.to"
+          class="flex h-9 w-full items-center gap-2.5 rounded-[var(--radius-control)] px-2.5 text-sm transi-feedback focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
+          :class="
+            cn(
+              isActive(item)
+                ? 'bg-primary-soft font-medium text-primary'
+                : 'text-muted-foreground hover:bg-accent hover:text-foreground active:bg-border',
+              store.sidebarCollapsed && 'justify-center px-0',
+            )
+          "
+        >
+          <component
+            :is="item.icon"
+            class="size-4 shrink-0"
+            :class="isActive(item) ? 'text-primary' : 'text-faint-foreground'"
+          />
+          <span v-if="!store.sidebarCollapsed" class="truncate">{{ item.label }}</span>
+        </router-link>
+      </Tooltip>
     </nav>
 
-    <!-- 平台状态迷你仪表（§2 底部） -->
-    <div class="border-t border-border p-2.5">
+    <!-- 平台状态迷你仪表（真实数据） -->
+    <div class="shrink-0 border-t border-border p-2.5">
       <div v-if="!store.sidebarCollapsed" class="space-y-1.5">
         <div class="flex items-center gap-1.5 text-2xs text-muted-foreground">
           <Cpu class="size-3 shrink-0 text-faint-foreground" />
-          <span class="truncate">{{ store.gpuName }}</span>
+          <span class="truncate" :title="store.gpuLabel">{{ store.gpuLabel }}</span>
         </div>
-        <div class="flex items-center gap-1.5 text-2xs text-muted-foreground tnum">
-          <span>显存 {{ store.vramUsed }}/{{ store.vramTotal }}GB</span>
+        <div class="text-2xs text-muted-foreground tnum">{{ vramText }}</div>
+        <div v-if="diskText" class="flex items-center gap-1.5 text-2xs text-muted-foreground tnum">
+          <HardDrive class="size-3 shrink-0 text-faint-foreground" />
+          <span>{{ diskText }}</span>
         </div>
+        <div class="text-2xs text-faint-foreground">{{ engineSummary }}</div>
         <div class="flex items-center gap-2 pt-1">
           <Tooltip
             v-for="p in PLATFORMS"
             :key="p.id"
-            :content="`${p.name} · ${store.engineStatus[p.id] === 'ready' ? '就绪' : store.engineStatus[p.id] === 'running' ? '运行中' : '未安装'}`"
+            :content="`${p.name} · ${store.engineOf(p.id)?.installed ? '已安装' : '未安装'}`"
             side="right"
           >
-            <!-- 未安装：实色灰，不用 25% 透明度（v1.1 §3.2） -->
-            <span
-              class="size-2 rounded-full transi-feedback"
-              :class="
-                cn(
-                  store.engineStatus[p.id] === 'not-installed'
-                    ? 'bg-border-strong'
-                    : platIcon[p.id],
-                )
-              "
-            />
+            <span class="size-2 rounded-full transi-feedback" :class="engineDotClass(p.id)" />
           </Tooltip>
         </div>
       </div>
@@ -138,31 +162,9 @@ function isActive(item: (typeof nav)[number]) {
           v-for="p in PLATFORMS"
           :key="p.id"
           class="size-2 rounded-full"
-          :class="
-            cn(
-              store.engineStatus[p.id] === 'not-installed' ? 'bg-border-strong' : platIcon[p.id],
-            )
-          "
+          :class="engineDotClass(p.id)"
         />
       </div>
     </div>
   </aside>
 </template>
-
-<style scoped>
-/* 选中指示条：scaleY 0.2→1 纵向展开（v1.2 微交互），160ms 减速曲线 */
-.indicator-enter-active {
-  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-.indicator-leave-active {
-  transition: transform 100ms cubic-bezier(0.2, 0, 0, 1);
-}
-.indicator-enter-from {
-  transform: translateY(-50%) scaleY(0.2);
-  opacity: 0;
-}
-.indicator-leave-to {
-  transform: translateY(-50%) scaleY(0.2);
-  opacity: 0;
-}
-</style>

@@ -25,11 +25,14 @@ pub struct GpuInfo {
     pub vram_total_mb: Option<u64>,
     /// 当前已用显存（MB）。仅 nvidia-smi 可提供
     pub vram_used_mb: Option<u64>,
+    /// 显存类型：dedicated=独占显存（独显）/ shared=共享系统内存（核显）/ unknown
+    /// —— 核显无独立显存，其"显存"实为共享内存上限，UI 需据此措辞
+    pub vram_kind: String,
     /// 厂商：nvidia / intel / amd / virtual / unknown
     pub vendor: String,
     /// 是否为独显/可用于推理的加速卡（虚拟显示适配器为 false）
     pub is_accelerator: bool,
-    /// 数据来源：nvidia-smi / registry / dxgi / cim —— 便于 UI 标注可信度
+    /// 数据来源：nvidia-smi / registry / dxgi / registry+dxgi —— 便于 UI 标注可信度
     pub source: String,
 }
 
@@ -56,26 +59,63 @@ pub struct HardwareInfo {
     pub os_version: String,
 }
 
-/// 查询 GPU：三级降级。
+/// 查询 GPU：三级降级 + 结果合并。
+///
+/// 关键现实：注册表能拿到显卡名，但对核显（Intel/AMD 集显）**无专用显存字段**；
+/// DXGI 则能给出 `SharedSystemMemory`。因此注册表与 DXGI 结果需按名称合并，
+/// 而非"谁先命中就用谁"——否则核显显存会永远是 None（本机实测即如此）。
 fn detect_gpus() -> Vec<GpuInfo> {
-    // L1：nvidia-smi（能拿到最精确的 NVIDIA 显存与占用）
-    let mut gpus = detect_gpus_nvidia_smi();
-    if !gpus.is_empty() {
-        // NVIDIA 存在时，仍补上其他适配器（如核显输出），避免信息缺失
-        for extra in detect_gpus_registry() {
-            if !gpus.iter().any(|g| g.name == extra.name) {
-                gpus.push(extra);
+    // L1：nvidia-smi（NVIDIA 独显，最精确，含实时占用）
+    let nvidia = detect_gpus_nvidia_smi();
+    // L2：注册表（Windows 通用，显卡名 + 独显专用显存）
+    let registry = detect_gpus_registry();
+    // L3：DXGI（补共享内存等注册表缺失的字段）
+    let dxgi = detect_gpus_dxgi();
+
+    let mut result: Vec<GpuInfo> = Vec::new();
+
+    // 以注册表为主干（名称最规范、可标 virtual），用 DXGI 补显存
+    for mut g in registry {
+        if let Some(d) = dxgi.iter().find(|d| names_match(&d.name, &g.name)) {
+            if g.vram_total_mb.is_none() {
+                g.vram_total_mb = d.vram_total_mb;
+                g.vram_kind = d.vram_kind.clone();
+                g.source = "registry+dxgi".into();
             }
         }
-        return gpus;
+        result.push(g);
     }
-    // L2：注册表（Windows 通用，能拿到显卡名 + 专用显存）
-    gpus = detect_gpus_registry();
-    if !gpus.is_empty() {
-        return gpus;
+
+    // NVIDIA 结果覆盖同名项（其显存/占用最准），或追加
+    for n in nvidia {
+        if let Some(existing) = result
+            .iter_mut()
+            .find(|g| names_match(&g.name, &n.name))
+        {
+            *existing = n;
+        } else {
+            result.push(n);
+        }
     }
-    // L3：DXGI 枚举（至少拿到显卡名）
-    detect_gpus_dxgi()
+
+    // 注册表完全失败时，退回纯 DXGI 结果
+    if result.is_empty() {
+        result = dxgi;
+    }
+    result
+}
+
+/// 名称匹配：容忍驱动在不同 API 下追加/省略 "(R)"、"TM"、空格等差异
+fn names_match(a: &str, b: &str) -> bool {
+    fn norm(s: &str) -> String {
+        s.to_lowercase()
+            .replace("(r)", "")
+            .replace("(tm)", "")
+            .replace("(c)", "")
+            .replace([' ', '-', '_'], "")
+    }
+    let (na, nb) = (norm(a), norm(b));
+    !na.is_empty() && !nb.is_empty() && (na == nb || na.contains(&nb) || nb.contains(&na))
 }
 
 /// L1：`nvidia-smi` —— NVIDIA 专用，可拿到显存总量与实时占用。
@@ -119,6 +159,7 @@ fn detect_gpus_nvidia_smi() -> Vec<GpuInfo> {
                 name,
                 vram_total_mb: total,
                 vram_used_mb: used,
+                vram_kind: "dedicated".into(),
                 vendor: "nvidia".into(),
                 is_accelerator: true,
                 source: "nvidia-smi".into(),
@@ -244,7 +285,7 @@ fn detect_gpus_registry() -> Vec<GpuInfo> {
         if RegOpenKeyExW(
             HKEY_LOCAL_MACHINE,
             PCWSTR(subkey.as_ptr()),
-            0,
+            None,
             KEY_READ,
             &mut root,
         )
@@ -261,7 +302,7 @@ fn detect_gpus_registry() -> Vec<GpuInfo> {
             let res = RegEnumKeyExW(
                 root,
                 idx,
-                windows::core::PWSTR(name_buf.as_mut_ptr()),
+                Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
                 &mut name_len,
                 None,
                 None,
@@ -282,7 +323,7 @@ fn detect_gpus_registry() -> Vec<GpuInfo> {
 
             let mut child = HKEY::default();
             let child_w: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
-            if RegOpenKeyExW(root, PCWSTR(child_w.as_ptr()), 0, KEY_READ, &mut child).is_err() {
+            if RegOpenKeyExW(root, PCWSTR(child_w.as_ptr()), None, KEY_READ, &mut child).is_err() {
                 continue;
             }
 
@@ -318,6 +359,7 @@ fn detect_gpus_registry() -> Vec<GpuInfo> {
                     name,
                     vram_total_mb: vram,
                     vram_used_mb: None,
+                    vram_kind: if vram.is_some() { "dedicated" } else { "unknown" }.into(),
                     vendor: vendor.into(),
                     is_accelerator: !is_virtual,
                     source: "registry".into(),
@@ -361,16 +403,12 @@ fn detect_gpus_dxgi() -> Vec<GpuInfo> {
                     continue;
                 }
                 let lower = name.to_lowercase();
-                // DXGI 的 DedicatedVideoMemory 常被驱动虚报，仅作参考
-                let vram_bytes = desc.DedicatedVideoMemory as u64;
-                let vram = if vram_bytes > 0 {
-                    Some(vram_bytes / (1024 * 1024))
-                } else {
-                    None
-                };
-                let is_virtual = desc.Flags
-                    & windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE
-                    != windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_NONE;
+                // DXGI 的 DedicatedVideoMemory 常被驱动虚报（核显上常为 128MB 或 0），
+                // 因此核显改用 SharedSystemMemory 作为其可用的"显存"上限。
+                let dedicated = desc.DedicatedVideoMemory as u64 / (1024 * 1024);
+                let shared = desc.SharedSystemMemory as u64 / (1024 * 1024);
+                use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE;
+                let is_virtual = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
                 let vendor = if lower.contains("nvidia") {
                     "nvidia"
                 } else if lower.contains("intel") {
@@ -380,10 +418,24 @@ fn detect_gpus_dxgi() -> Vec<GpuInfo> {
                 } else {
                     "unknown"
                 };
+
+                // 判定显存类型：核显（intel/amd 且专用显存很小）走共享内存
+                let is_igpu = (vendor == "intel" || vendor == "amd") && dedicated < 512;
+                let (vram, kind) = if is_igpu && shared > 0 {
+                    (Some(shared), "shared")
+                } else if dedicated > 0 {
+                    (Some(dedicated), "dedicated")
+                } else if shared > 0 {
+                    (Some(shared), "shared")
+                } else {
+                    (None, "unknown")
+                };
+
                 out.push(GpuInfo {
                     name,
                     vram_total_mb: vram,
                     vram_used_mb: None,
+                    vram_kind: kind.into(),
                     vendor: vendor.into(),
                     is_accelerator: !is_virtual,
                     source: "dxgi".into(),
@@ -441,7 +493,7 @@ pub fn collect_hardware_info() -> HardwareInfo {
         })
         .or_else(|| disks.list().first());
 
-    let (disk_avail_gb, disk_total_gb) = match disk {
+    let (disk_available_gb, disk_total_gb) = match disk {
         Some(d) => (
             Some(d.available_space() as f64 / 1024.0 / 1024.0 / 1024.0),
             Some(d.total_space() as f64 / 1024.0 / 1024.0 / 1024.0),

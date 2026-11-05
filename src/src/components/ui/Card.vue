@@ -2,16 +2,18 @@
 import { computed } from "vue";
 import { cn } from "@/lib/utils";
 
-/** L1 原子层 · Card（v1.1 §4.1 + v2.0 §4/§5）
- * 实体面板三件套：1px 描边 + 彩色双层阴影 + 顶部 1px 内高光（含在 shadow-card 内）
- * interactive=true 才挂 hover/active（静态卡片无悬停反馈，避免"假可点"）
+/**
+ * L1 原子层 · Card（v4.0 · TDesign 对齐）
+ * TDesign 容器：白底 + 1px 描边 + 6px 圆角，**默认无阴影**
+ * （TDesign："视觉层级主要依赖背景、描边和留白，阴影集中用于浮层，不铺满所有卡片"）
+ * interactive=true 才挂 hover/active。
  */
 const props = withDefaults(
   defineProps<{
     class?: string;
-    /** 可点击卡片：补 hover（提阴影+描边加深）与 active（下压）态 */
+    /** 可点击卡片：补 hover（描边转品牌色）与 active 态 */
     interactive?: boolean;
-    /** 危险操作卡：hover/focus 时描边转危险色 */
+    /** 语义变体：warning/danger 时描边转对应语义色 */
     variant?: "default" | "warning" | "danger";
   }>(),
   { interactive: false, variant: "default" },
@@ -20,7 +22,7 @@ const props = withDefaults(
 const variantClass = computed(
   () =>
     ({
-      default: "",
+      default: "border-border",
       warning: "border-warning-line",
       danger: "border-destructive-line",
     })[props.variant],
@@ -31,10 +33,10 @@ const variantClass = computed(
   <div
     :class="
       cn(
-        'rounded-[var(--radius-card)] border border-border bg-card text-card-foreground shadow-[var(--shadow-card)]',
+        'rounded-[var(--radius-card)] border bg-card text-card-foreground',
         variantClass,
         interactive &&
-          'transi-feedback cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring hover:border-border-card-hover hover:shadow-[var(--shadow-raised)] active:translate-y-px active:shadow-none',
+          'cursor-pointer transi-feedback focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring hover:border-primary active:bg-primary-soft',
         props.class,
       )
     "

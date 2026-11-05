@@ -72,7 +72,7 @@ function next() {
     <!-- 吸顶：返回 + 标题 + 步骤条（z-20，§4.2） -->
     <header class="z-(--z-sticky) border-b border-border bg-background">
       <div class="mx-auto flex max-w-3xl items-center gap-2.5 px-6 py-2.5">
-        <Button variant="ghost" size="icon" title="返回首页" @click="router.push('/')">
+        <Button variant="text" size="icon" title="返回首页" @click="router.push('/')">
           <ArrowLeft class="size-4" />
         </Button>
         <div class="flex items-center gap-2">
@@ -97,7 +97,7 @@ function next() {
                   'flex size-5 items-center justify-center rounded-full border text-2xs font-semibold transi-feedback',
                   i < step && 'border-primary bg-primary text-primary-foreground',
                   i === step &&
-                    'border-primary bg-primary text-primary-foreground ring-2 ring-primary/16',
+                    'border-primary bg-primary text-primary-foreground ring-2 ring-primary-soft',
                   i > step && 'border-border-strong bg-card text-faint-foreground',
                 )
               "
@@ -118,7 +118,7 @@ function next() {
           </div>
           <div
             v-if="i < wiz.steps.length - 1"
-            :class="cn('h-px flex-1', i < step ? 'bg-primary/40' : 'bg-border')"
+            :class="cn('h-px flex-1', i < step ? 'bg-primary' : 'bg-border')"
           />
         </template>
       </div>
@@ -153,33 +153,37 @@ function next() {
                 支持 wav / mp3 / m4a / mp4 / mkv（自动提音轨）
               </p>
               <label class="mt-1 cursor-pointer">
-                <span class="inline-flex h-8 items-center rounded-[var(--radius-control)] border border-input bg-card px-3 text-sm text-foreground shadow-[var(--shadow-control)] transi-feedback hover:border-border-hover hover:bg-accent-subtle">
+                <span class="inline-flex h-8 items-center rounded-[var(--radius-control)] border border-border-strong bg-card px-4 text-sm text-foreground transi-feedback hover:border-primary hover:text-primary">
                   选择文件
                 </span>
                 <input type="file" multiple accept="audio/*,video/*" class="hidden" @change="onPick" />
               </label>
             </div>
 
-            <!-- 已选文件（体检状态演示） -->
+            <!-- 已选文件：仅读取浏览器的文件名与大小（真实），
+                 音频质检（降噪/切片/声纹聚类）依赖尚未实现的 Python 管线，
+                 因此统一标注"待质检"，不伪造"体检通过"结论 -->
             <div v-if="files.length" class="space-y-1.5">
               <div
-                v-for="(f, i) in files"
+                v-for="f in files"
                 :key="f.name"
                 class="flex h-10 items-center gap-3 rounded-[var(--radius-card)] border border-border bg-card px-3"
               >
                 <FileAudio2 class="size-4 shrink-0 text-plat-offline" />
-                <span class="min-w-0 flex-1 truncate text-sm text-foreground">{{ f.name }}</span>
+                <span class="min-w-0 flex-1 truncate text-sm text-foreground" :title="f.name">
+                  {{ f.name }}
+                </span>
                 <span class="text-2xs text-muted-foreground tnum">{{ f.size }}</span>
-                <Badge v-if="i < 2" variant="success">体检通过</Badge>
-                <Badge v-else-if="i === 2" variant="warning">
-                  <Loader2 class="size-3 animate-spin" /> 检测中
-                </Badge>
-                <Badge v-else variant="secondary">待检测</Badge>
+                <Badge variant="secondary">待质检</Badge>
               </div>
+              <p class="text-2xs text-faint-foreground">
+                音频质检与自动切片将在引擎接入后自动执行（当前尚未接入）。
+              </p>
             </div>
           </template>
 
-          <!-- 后续步骤占位（各平台适配器元数据驱动渲染） -->
+          <!-- 后续步骤：尚未实现（依赖 aggregator_svc 与 Rust 组包管线）；
+               此处如实说明，不伪造交互 -->
           <template v-else>
             <div
               class="flex flex-col items-center justify-center gap-2.5 rounded-[var(--radius-card)] border border-dashed border-border-strong bg-card p-14 text-center"

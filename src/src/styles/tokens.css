@@ -7,29 +7,31 @@
    ============================================================ */
 
 @theme {
-  /* ── 四层灰阶底座（§2.1）：标题栏 < 侧栏 < 内容区 < 卡片 ── */
-  --color-window: #ebebeb;
-  --color-sidebar: #f0f0f0;
-  --color-background: #f5f5f5;
-  --color-card: #ffffff;
+  /* ── 表面层级（v4.0 TDesign 对齐）──
+     TDesign：页面底 #eee、容器白、次级容器 #f3f3f3；
+     层级完全依赖「底色 + 描边 + 留白」，不使用阴影/纹理。 */
+  --color-window: #f3f3f3; /* 标题栏 / 状态栏 */
+  --color-sidebar: #f3f3f3; /* 侧栏 / 检查器 */
+  --color-background: #f3f3f3; /* 主内容区页面底（TDesign page #f3f3f3） */
+  --color-card: #ffffff; /* 卡片 / 表格 / 面板（TDesign container） */
   --color-card-foreground: #1b1b1b;
   --color-popover: #ffffff;
   --color-popover-foreground: #1b1b1b;
 
-  /* ── 文本三级（§2.3）：主 ≥13:1 / 次 ≥7:1 / 弱灰 ≤15% 面积 ── */
+  /* ── 文本（v4.0 TDesign 对齐）：主 / 次 / 占位 / 禁用 ── */
   --color-foreground: #1b1b1b;
   --color-muted-foreground: #525252;
   --color-faint-foreground: #6e6e6e;
 
-  /* ── 描边三档（§2.2）── */
-  --color-border: #dcdcdc;
-  --color-border-strong: #c9c9c9;
-  --color-border-subtle: #eaeaea;
-  --color-border-hover: #b5b5b5;
-  /* 卡片 hover 专用：比普通描边深一档、比控件描边浅一档（§5.1） */
-  --color-border-card-hover: #c4c4c4;
-  --color-input: #c9c9c9;
-  /* 标题栏窗口按钮 hover 底（§3.1） */
+  /* ── 描边（v4.0 TDesign 对齐）──
+     TDesign border 层级：level-1 #e8e8e8（分隔）/ level-2 #ddd（控件）；
+     hover 态描边转品牌色，故不再单独定义"加深灰"。 */
+  --color-border: #e7e7e7; /* 卡片/容器描边（TDesign level-1） */
+  --color-border-strong: #dcdcdc; /* 控件描边（TDesign level-2） */
+  --color-border-subtle: #f0f0f0; /* 表格行分隔 */
+  --color-border-hover: var(--color-primary); /* hover 转品牌色 */
+  --color-input: #dcdcdc;
+  /* 标题栏窗口按钮 hover 底 */
   --color-caption-hover: rgb(0 0 0 / 0.06);
   --color-caption-close: #c42b1c;
 
@@ -68,40 +70,38 @@
   --color-plat-index: #14608f;
   --color-plat-breeze: #8a5f00;
 
-  /* ── 圆角四档（§2.6）：禁止非圆形元素使用 rounded-full ── */
-  --radius-chip: 4px;
-  --radius-control: 6px;
-  --radius-menu: 8px;
-  --radius-card: 10px;
+  /* ── 圆角（v4.0 TDesign 对齐）──
+     TDesign radius 刻度：2 / 3 / 6 / 9 / 12px。控件默认 3px、卡片/弹层 6px。
+     （此前自定的 10/8/6/4 已废弃 —— 大圆角是"网页感/虚浮感"来源之一） */
+  --radius-chip: 2px; /* 徽标、chips */
+  --radius-control: 3px; /* 按钮、输入框、菜单项（TDesign 默认） */
+  --radius-menu: 6px; /* 下拉/弹层容器 */
+  --radius-card: 6px; /* 卡片、表格容器、弹窗 */
 
-  /* ── 阴影（v2.0 §3）：彩色双层环境影（外层主色 6–16%）+ 顶部内高光 ──
-     外层 = 环境影（带色相，营造浮起高度）；内层 = 接触影（中性深色，勾勒贴边）
-     禁单层纯黑阴影；暗色主题覆盖为亮边 halo（见 .dark） */
-  --shadow-card:
-    0 1px 2px color-mix(in oklab, var(--color-primary) 6%, transparent),
-    0 6px 20px color-mix(in oklab, var(--color-primary) 8%, transparent),
-    inset 0 1px 0 rgb(255 255 255 / 0.9);
-  --shadow-raised:
-    0 2px 4px color-mix(in oklab, var(--color-primary) 7%, transparent),
-    0 12px 32px color-mix(in oklab, var(--color-primary) 12%, transparent),
-    inset 0 1px 0 rgb(255 255 255 / 0.95);
+  /* ── 阴影（v4.0 TDesign 对齐）：中性灰、只用于浮层 ──
+     TDesign 原则："视觉层级主要依赖背景、描边和留白，阴影集中用于浮层，不铺满所有卡片"。
+     故卡片默认**无阴影**（仅 1px 描边），仅浮层/弹层带阴影。 */
+  --shadow-card: none;
+  --shadow-raised: 0 2px 8px rgb(0 0 0 / 0.08);
   --shadow-pop:
-    0 4px 8px color-mix(in oklab, var(--color-primary) 8%, transparent),
-    0 16px 48px color-mix(in oklab, var(--color-primary) 16%, transparent);
-  --shadow-control:
-    0 1px 1px rgb(0 0 0 / 0.05), inset 0 1px 0 rgb(255 255 255 / 0.75);
-  /* 面板内高光（v2.0 §4）：独立可用，表"顶面受光" */
-  --shadow-inset-top: inset 0 1px 0 rgb(255 255 255 / 0.9);
-  /* 主按钮内高光：深色底上的顶面受光 */
-  --shadow-inset-primary: inset 0 1px 0 rgb(255 255 255 / 0.18);
-  /* 紧凑阴影：吸顶栏/表头等贴边元素，只留接触影 */
-  --shadow-contact: 0 1px 1px rgb(0 0 0 / 0.05);
+    0 4px 16px rgb(0 0 0 / 0.1), 0 8px 24px rgb(0 0 0 / 0.08);
+  /* 控件无阴影（TDesign 按钮/输入框均为平面） */
+  --shadow-control: none;
+  --shadow-inset-top: none;
+  --shadow-inset-primary: none;
+  --shadow-contact: none;
+  /* 浮层通用的"卡片描边"（TDesign border-level-1 #e8e8e8） */
+  --pop-border: rgb(0 0 0 / 0.08);
 
-  /* ── 三层背景材质（v2.0 §2）：底色 + 品牌 wash + 细噪点 ── */
+  /* ── 背景（v4.0 TDesign 对齐）：纯平面，无纹理 ──
+     TDesign 页面底 #eee + 白色容器；不使用网格/噪点/光斑等装饰
+     （此前三层材质已废弃 —— 纹理是"廉价感"来源） */
   --bg-base: var(--color-background);
-  --wash-primary: color-mix(in oklab, var(--color-primary) 7%, transparent);
-  --wash-plat: color-mix(in oklab, var(--color-plat-gsv) 5%, transparent);
-  --noise-opacity: 0.03;
+  --wash-primary: transparent;
+  --wash-plat: transparent;
+  --noise-opacity: 0;
+  --grid-line: transparent;
+  --grid-opacity: 0;
 
   /* ── 字号阶梯（§2.8）：收小 + 行高收紧 ── */
   --text-2xs: 11px;
@@ -132,12 +132,22 @@
   --z-cmdk: 70;
   --z-tooltip: 80;
 
-  /* ── 字体栈（§2.8）：系统栈优先，去 Inter ── */
-  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",
-    "Microsoft YaHei", system-ui, sans-serif;
-  --font-display: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI",
-    "Microsoft YaHei", system-ui, sans-serif;
-  --font-mono: "Cascadia Mono", Consolas, "Courier New", monospace;
+  /* ── 字体栈（v3.0 §1）──
+     拉丁/数字：Inter Variable —— x-height 大、字形开阔，暗色/浅色下都清晰
+     中文：Noto Sans SC Variable —— 与 Inter 字重匹配，非"哪儿都能装"的雅黑
+     等宽：JetBrains Mono —— 数值/路径/哈希可读性最佳
+     三者均为 variable font，字重连续可调，不再依赖系统雅黑（消除虚浮感的一半） */
+  --font-sans: "Inter Variable", "Inter", "Noto Sans SC Variable", "Noto Sans SC",
+    "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  --font-display: "Inter Variable", "Inter", "Noto Sans SC Variable", "Noto Sans SC",
+    "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Mono", Consolas,
+    "Courier New", monospace;
+
+  /* ── 排版细节（v3.0）：中文与数字混排的呼吸感 ── */
+  --tracking-tight: -0.011em; /* 标题收紧，避免大字松散 */
+  --tracking-normal: 0;
+  --tracking-wide: 0.02em; /* 小号大写标签用 */
 }
 
 /* ============================================================
@@ -192,24 +202,22 @@
   --color-plat-index: #4fa3d1;
   --color-plat-breeze: #d9a441;
 
-  /* 暗色：彩色环境影不可见，改用「亮边 halo + 深外影」表达高度（v2.0 §3.2） */
-  --shadow-card:
-    0 1px 2px rgb(0 0 0 / 0.5), inset 0 1px 0 rgb(255 255 255 / 0.05);
-  --shadow-raised:
-    0 2px 6px rgb(0 0 0 / 0.55), inset 0 1px 0 rgb(255 255 255 / 0.07);
-  --shadow-pop:
-    0 4px 10px rgb(0 0 0 / 0.55), 0 12px 32px rgb(0 0 0 / 0.45),
-    inset 0 1px 0 rgb(255 255 255 / 0.06);
-  --shadow-control:
-    0 1px 1px rgb(0 0 0 / 0.35), inset 0 1px 0 rgb(255 255 255 / 0.05);
-  --shadow-inset-top: inset 0 1px 0 rgb(255 255 255 / 0.05);
-  --shadow-inset-primary: inset 0 1px 0 rgb(255 255 255 / 0.1);
-  --shadow-contact: 0 1px 1px rgb(0 0 0 / 0.35);
+  /* 暗色：TDesign 深色主题同用平面 + 描边分层，阴影仅浮层 */
+  --shadow-card: none;
+  --shadow-raised: 0 2px 8px rgb(0 0 0 / 0.4);
+  --shadow-pop: 0 4px 16px rgb(0 0 0 / 0.5);
+  --shadow-control: none;
+  --shadow-inset-top: none;
+  --shadow-inset-primary: none;
+  --shadow-contact: none;
+  --pop-border: rgb(255 255 255 / 0.12);
 
-  /* 暗色 wash：降不透明度，避免深底上出现彩斑 */
-  --wash-primary: color-mix(in oklab, var(--color-primary) 10%, transparent);
-  --wash-plat: color-mix(in oklab, var(--color-plat-gsv) 7%, transparent);
-  --noise-opacity: 0.05;
+  /* 暗色同样无背景装饰 */
+  --wash-primary: transparent;
+  --wash-plat: transparent;
+  --noise-opacity: 0;
+  --grid-line: transparent;
+  --grid-opacity: 0;
 }
 
 /* ============================================================
@@ -268,7 +276,10 @@
   --ambient: var(--color-plat-breeze);
 }
 
-/* 三层背景材质类（v2.0 §2）：挂载于全局，位于三栏骨架之下 */
+/* ============================================================
+   背景（v4.0 TDesign 对齐）：纯平面
+   层级完全依赖「背景色 + 1px 描边 + 留白」，不使用网格/噪点/光斑等装饰。
+   ============================================================ */
 .app-canvas {
   position: fixed;
   inset: 0;
@@ -276,30 +287,7 @@
   pointer-events: none;
   background: var(--bg-base);
 }
-/* 第 2 层 · 品牌 wash：主色 + 平台色柔光斑，固定不随滚动 */
-.app-canvas::before {
-  content: "";
-  position: absolute;
-  inset: -20%;
-  background:
-    radial-gradient(38% 42% at 82% 6%, var(--wash-primary), transparent 70%),
-    radial-gradient(34% 38% at 6% 92%, var(--wash-plat), transparent 70%);
-  filter: blur(40px);
-}
-/* 第 3 层 · 细噪点：SVG feTurbulence 内联，消除大面积纯色的塑料感 */
-.app-canvas::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  opacity: var(--noise-opacity);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E");
-  background-size: 160px 160px;
-}
-/* 关闭噪点开关（设置页可选） */
-.noise-off .app-canvas::after {
-  display: none;
-}
-/* 纯色工作台覆盖：数据密集页需要干净底时使用 */
+/* 纯色工作台覆盖（保留该类名以兼容既有引用） */
 .surface-solid {
   background: var(--color-background) !important;
 }
@@ -316,9 +304,17 @@ body {
   background: var(--color-background);
   color: var(--color-foreground);
   font-size: var(--text-base);
-  line-height: 1.4;
-  -webkit-font-smoothing: antialiased;
+  line-height: 1.5;
+  /* ── 文字渲染（v3.0 §1 关键修复）──
+     Windows 上 `-webkit-font-smoothing: antialiased` 会**关闭 ClearType 次像素渲染**，
+     使文字变细、发虚 —— 这正是"虚浮感"的主因。改为 auto 让系统 ClearType 生效；
+     同时用 font-optical-sizing 让 variable font 按字号自动调整字距与笔画。 */
+  -webkit-font-smoothing: auto;
+  -moz-osx-font-smoothing: auto;
+  font-optical-sizing: auto;
+  font-variant-ligatures: contextual;
   text-rendering: optimizeLegibility;
+  letter-spacing: var(--tracking-normal);
 }
 
 /* 滚动条：12px Windows 原生（§6.1），替代 6px 网页细线 */
@@ -353,12 +349,113 @@ body {
   outline-offset: 0;
 }
 
+/* ============================================================
+   排版层级（v3.0 §1）
+   目标：用 font-weight / letter-spacing / 行高 建立清晰的三级层次，
+   解决"标题不够重、正文太松、小字太淡"的普遍虚浮问题。
+   ============================================================ */
+/* 页面标题 / 区块标题 / 标签 三级语义类（配合字号工具类使用） */
+.type-display {
+  font-family: var(--font-display);
+  font-weight: 650;
+  letter-spacing: var(--tracking-tight);
+  line-height: 1.2;
+}
+.type-title {
+  font-weight: 600;
+  letter-spacing: var(--tracking-tight);
+  line-height: 1.3;
+}
+.type-label {
+  font-weight: 600;
+  letter-spacing: var(--tracking-wide);
+  text-transform: none;
+  line-height: 1.4;
+}
+/* 元信息：次级说明文字，统一降到 11px 并保持可读对比度 */
+.type-meta {
+  font-size: var(--text-2xs);
+  line-height: 1.45;
+  color: var(--color-muted-foreground);
+}
+/* 数值/路径：等宽 + 表格数字，避免跳动 */
+.type-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+}
+/* 长路径/哈希：等宽并在必要时截断 */
+.type-path {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  word-break: break-all;
+}
+
+/* ============================================================
+   关键交互动效（v4.0 · TDesign 对齐）
+   TDesign Duration：Base 200ms / Moderate 240ms / Slow 280ms；
+   缓动 Standard cubic-bezier(.38,0,.24,1)，入场 Ease Out cubic-bezier(0,0,.15,1)。
+   TDesign 明确"不建议为列表和卡片编排逐项入场动画" —— 故不再提供 stagger 逐项延迟。
+   ============================================================ */
+
+/* 弹层入场：轻微下移 + 淡入（下拉/对话框/通知，280ms） */
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.anim-pop {
+  animation: pop-in var(--dur-layer) var(--ease-enter) both;
+}
+
+/* 纯淡入：页面首屏、内容替换（不做逐项编排） */
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.anim-fade {
+  animation: fade-in var(--dur-base) var(--ease-enter) both;
+}
+
+/* 骨架呼吸：透明度脉冲 */
+@keyframes breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.6;
+  }
+}
+.anim-breathe {
+  animation: breathe 1.6s ease-in-out infinite;
+}
+
+/* 旋转（加载指示） */
+@keyframes spin-smooth {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.anim-spin {
+  animation: spin-smooth 800ms linear infinite;
+}
+
 /* 数字表格（§2.8 字体决策） */
 .tnum {
   font-variant-numeric: tabular-nums;
 }
 
-/* 动效基线（§2.9）：只过渡颜色/描边/阴影/透明度，杜绝布局位移 */
+/* 动效基线：只过渡颜色/描边/透明度，杜绝布局位移 */
 .transi-feedback {
   transition-property: background-color, border-color, color, box-shadow, opacity;
   transition-duration: var(--dur-base);
@@ -376,149 +473,36 @@ body {
 }
 
 /* ============================================================
-   动效库（v1.2 动效基建）：入场 / 交错 / 微动效
-   原则：transform 仅用于 4-8px 微位移与透明度，无缩放无弹跳
+   兼容别名（v4.0 · TDesign 对齐）
+   旧类名统一降级为「淡入」或「无效果」，
+   避免残留的装饰性动效破坏 TDesign 的克制原则。
    ============================================================ */
-
-/* 页面内元素交错入场：配合 --stagger-i（0,1,2...）计算延迟 */
-@keyframes enter-up {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.enter-stagger {
-  opacity: 0;
-  animation: enter-up 380ms var(--ease-enter) forwards;
-  animation-delay: calc(var(--stagger-i, 0) * 55ms);
-}
-
-/* 列表行/卡片快速入场（比 stagger 更轻，用于表格行） */
-@keyframes enter-fade {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
+/* 逐项入场 → 单一淡入（TDesign 不建议为列表/卡片编排逐项动画） */
+.enter-stagger,
 .enter-fade {
-  animation: enter-fade 240ms var(--ease-fluent) both;
+  animation: fade-in var(--dur-base) var(--ease-enter) both;
 }
-
-/* 进度条流动光带：表示"进行中"（运行态专用，非循环滥用） */
-@keyframes progress-shimmer {
-  from {
-    transform: translateX(-100%);
-  }
-  to {
-    transform: translateX(250%);
-  }
-}
+/* 进度流光 / 不确定轨道 → 取消 */
 .progress-shimmer::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  width: 40%;
-  background: linear-gradient(
-    90deg,
-    transparent,
-    rgb(255 255 255 / 0.45),
-    transparent
-  );
-  animation: progress-shimmer 1.6s var(--ease-fluent) infinite;
-}
-
-/* 不确定进度（等待态）：轨道流光 */
-@keyframes track-shimmer {
-  from {
-    background-position: -200% 0;
-  }
-  to {
-    background-position: 200% 0;
-  }
+  content: none;
 }
 .progress-indeterminate {
-  background: linear-gradient(
-    90deg,
-    var(--color-muted) 25%,
-    var(--color-border) 50%,
-    var(--color-muted) 75%
-  );
-  background-size: 200% 100%;
-  animation: track-shimmer 1.8s linear infinite;
+  background: var(--color-muted);
+  animation: none;
 }
-
-/* 骨架屏呼吸：亮度渐变替代透明度脉冲，观感更细腻 */
-@keyframes skeleton-breathe {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.55;
-  }
-}
-.skeleton-breathe {
-  animation: skeleton-breathe 1.6s ease-in-out infinite;
-}
-
-/* ── v1.3 美化基建：背景光斑 / 图标浮动 / 渐变强调 ── */
-
-/* 背景光斑：极低对比的平台色柔光，只做氛围不做焦点（transform 位移动画，无重排） */
-.aurora-blob {
-  position: absolute;
-  border-radius: 9999px;
-  pointer-events: none;
-  filter: blur(72px);
-  opacity: 0.5;
-}
-@keyframes blob-drift {
-  0%,
-  100% {
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-  50% {
-    transform: translate3d(24px, -18px, 0) scale(1.06);
-  }
-}
-.blob-drift {
-  animation: blob-drift 14s ease-in-out infinite;
-}
-.blob-drift-slow {
-  animation: blob-drift 20s ease-in-out infinite reverse;
-}
-
-/* 图标浮动：3px 上下缓浮，用于空态/上传中心图标（配合 reduce-motion 全局降级） */
-@keyframes float-soft {
-  0%,
-  100% {
-    transform: translateY(0);
-  }
-  50% {
-    transform: translateY(-3px);
-  }
-}
+/* 背景光斑 / 图标浮动 → 停用（v4.0 背景为纯平面） */
+.aurora-blob,
+.blob-drift,
+.blob-drift-slow,
 .float-soft {
-  animation: float-soft 3.2s ease-in-out infinite;
+  display: none;
 }
-
-/* Hero 渐变强调字：主色→平台色斜向渐变，仅用于标题关键词 */
+/* 文字渐变 → 常规文字色 */
 .text-gradient {
-  background: linear-gradient(
-    100deg,
-    var(--color-primary) 20%,
-    var(--color-plat-gsv) 65%,
-    var(--color-plat-index) 100%
-  );
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
+  background: none;
+  -webkit-background-clip: initial;
+  background-clip: initial;
+  color: inherit;
 }
 
 /* 尊重系统"减少动态效果"设置（无障碍硬要求） */
@@ -530,7 +514,11 @@ body {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
-  .enter-stagger {
+  .enter-stagger,
+  .enter-fade,
+  .anim-fade,
+  .anim-pop {
     opacity: 1;
+    transform: none;
   }
 }

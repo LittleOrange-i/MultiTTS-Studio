@@ -1,14 +1,20 @@
 /**
- * 页面截图脚本：对全部路由页面逐一截图，供 UI 识图审计使用
- * 用法：node scripts/screenshot-pages.mjs [输出目录]
+ * 页面截图脚本：对全部路由页面逐一截图，供 UI 识图审计使用。
+ * v3.0：新增多分辨率支持（桌面/平板/移动），用于验证响应式布局。
+ *
+ * 用法：
+ *   node scripts/screenshot-pages.mjs [输出目录] [--all-sizes]
+ *   - 默认仅截 1440×900
+ *   - --all-sizes 额外截 834（平板）与 390（移动）
  */
 import { chromium } from "playwright";
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const BASE = "http://localhost:5180";
-// 输出目录：默认 .screenshots/audit，可通过命令行参数覆盖
-const outDir = resolve(process.cwd(), process.argv[2] ?? ".screenshots/audit");
+const args = process.argv.slice(2);
+const allSizes = args.includes("--all-sizes");
+const outDir = resolve(process.cwd(), args.find((a) => !a.startsWith("--")) ?? ".screenshots/audit");
 mkdirSync(outDir, { recursive: true });
 
 // 待截图页面清单（路由路径 -> 文件名）
@@ -21,15 +27,42 @@ const pages = [
   { path: "/settings", name: "settings" },
 ];
 
-const browser = await chromium.launch();
-const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+// 视口档位：桌面 / 平板 / 移动
+const viewports = allSizes
+  ? [
+      { label: "desktop", width: 1440, height: 900 },
+      { label: "tablet", width: 834, height: 1112 },
+      { label: "mobile", width: 390, height: 844 },
+    ]
+  : [{ label: "", width: 1440, height: 900 }];
 
-for (const p of pages) {
-  await page.goto(BASE + p.path, { waitUntil: "networkidle" });
-  // 等待字体、页面过渡（200ms）与卡片 stagger 入场（最长 6×55ms + 380ms）完全结束
-  await page.waitForTimeout(1400);
-  await page.screenshot({ path: join(outDir, `${p.name}.png`) });
-  console.log(`OK ${p.name}`);
+const browser = await chromium.launch();
+
+for (const vp of viewports) {
+  const page = await browser.newPage({
+    viewport: { width: vp.width, height: vp.height },
+    deviceScaleFactor: 2,
+  });
+
+  for (const p of pages) {
+    await page.goto(BASE + p.path, { waitUntil: "networkidle" });
+    // 等待字体、页面过渡（200ms）与卡片 stagger 入场完全结束
+    await page.waitForTimeout(1400);
+
+    // 检测横向溢出（响应式最常见缺陷）
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    if (overflow > 1) {
+      console.warn(`  ⚠ ${p.name}${vp.label ? "(" + vp.label + ")" : ""} 横向溢出 ${overflow}px`);
+    }
+
+    const suffix = vp.label ? `-${vp.label}` : "";
+    await page.screenshot({ path: join(outDir, `${p.name}${suffix}.png`) });
+    console.log(`OK ${p.name}${suffix}`);
+  }
+
+  await page.close();
 }
 
 await browser.close();

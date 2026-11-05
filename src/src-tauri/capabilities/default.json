@@ -1,12 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "MultiTTS Studio 主窗口默认权限：无边框标题栏需要的窗口控制与主题同步",
+  "description": "MultiTTS Studio 主窗口默认权限：无边框标题栏所需的窗口控制、拖拽与主题同步",
   "windows": ["main"],
   "permissions": [
     "core:default",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
+    "core:window:allow-internal-toggle-maximize",
     "core:window:allow-close",
     "core:window:allow-is-maximized",
     "core:window:allow-start-dragging",

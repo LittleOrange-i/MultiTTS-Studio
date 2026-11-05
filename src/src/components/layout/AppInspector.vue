@@ -18,9 +18,10 @@ const visible = computed(() => {
 </script>
 
 <template>
+  <!-- 检查器：仅宽屏（≥1024px）显示；窄屏时页面内容已自适应，无需右栏 -->
   <aside
     v-if="visible"
-    class="z-(--z-fixed-col) flex w-[300px] shrink-0 flex-col gap-4 overflow-y-auto border-l border-border bg-sidebar p-3"
+    class="z-(--z-fixed-col) hidden w-[300px] shrink-0 flex-col gap-4 overflow-y-auto border-l border-border bg-sidebar p-3 lg:flex"
   >
     <slot />
   </aside>

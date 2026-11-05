@@ -12,9 +12,13 @@ dist
 dist-ssr
 *.local
 
-# 类型检查产物兜底（vue-tsc 若 emit 会生成 src/**/*.js 遮蔽 .ts 源文件）
-# 源码目录只允许 .ts/.vue/.css，禁止 .js 落入
+# 类型检查产物兜底
+# 本项目 src/ 为 TypeScript 源目录（tsconfig include 仅 ts/tsx/vue），
+# 任何 src/ 下的 .js / .jsx 都是 vue-tsc 误 emit 的产物 —— 它会遮蔽同名 .ts 源文件
+# （曾发生：30 个 .js 产物被提交，Vite 优先解析 .js 指向过期编译代码）
 src/**/*.js
+src/**/*.jsx
+# 例外：允许显式的手写配置脚本
 !src/**/*.config.js
 
 # Editor directories and files

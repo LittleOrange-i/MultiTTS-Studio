@@ -6,8 +6,10 @@
 //! - `assets` 模块：引擎安装状态检测、素材目录扫描、音色资产持久化；
 //! - engine-manager / packager / device-bridge 等重型模块按《三引擎集成方案》后续接入。
 
-mod assets;
-mod hardware;
+// 模块公开：供集成测试 / 自证示例 / 后续 Rust 内部模块直接调用；
+// 下方 `#[tauri::command]` 函数只是这些能力的 IPC 薄封装。
+pub mod assets;
+pub mod hardware;
 
 use assets::{EngineStatus, MaterialItem, VoiceAsset};
 use hardware::HardwareInfo;
