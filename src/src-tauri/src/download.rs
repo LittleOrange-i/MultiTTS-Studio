@@ -743,7 +743,15 @@ async fn merge_and_verify(
     out.flush().await.map_err(|e| format!("合并文件刷盘失败：{e}"))?;
     drop(out);
 
-    // 校验：大小（由分片长度保证）+ 哈希（镜像提供了才校验）
+    // 合并后先核大小，再核哈希（镜像提供了哈希才校验）
+    let merged_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if file.size > 0 && merged_len != file.size {
+        cleanup_file_partials(dst);
+        return Err(format!(
+            "{} 合并后大小异常（{}/{} 字节），已丢弃，请重试",
+            file.path, merged_len, file.size
+        ));
+    }
     if let (Some(expected), Some(hasher)) = (file.sha256.clone(), hasher) {
         let actual = format!("{:x}", hasher.finalize());
         if !actual.eq_ignore_ascii_case(&expected) {
@@ -1175,12 +1183,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        let make_ctx = || DlCtx {
+        let make_ctx = |control: Arc<DownloadControl>| DlCtx {
             client: client.clone(),
             mirror: DownloadMirror::HfMirror,
             repo: repo.into(),
             root: root.clone(),
-            control: Arc::new(DownloadControl::new(true)),
+            control,
             permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             bytes_done: Arc::new(AtomicU64::new(0)),
             files_done: Arc::new(AtomicU32::new(0)),
@@ -1189,7 +1197,7 @@ mod tests {
             on_event: Channel::new(|_| Ok(())),
         };
 
-        let ctx = make_ctx();
+        let ctx = make_ctx(Arc::new(DownloadControl::new(true)));
         let skipped = download_file(&ctx, target, 0).await.unwrap();
         assert!(!skipped, "首次下载不应命中跳过");
 
@@ -1198,16 +1206,46 @@ mod tests {
         assert!(!part_path(&dst).exists(), "完成后应清理合并临时文件");
         assert!(!chunk_path(&dst, 0).exists(), "完成后应清理分片文件");
 
-        // 续传验证：手工造出"一半分片已存在"的状态，确认只补缺失分片
+        // ── 续传验证：中途取消保留分片 → 再次下载应复用已下分片 ──
         let chunk_size = choose_chunk_size(target.size);
         let total_chunks = target.size.div_ceil(chunk_size) as u32;
         assert!(total_chunks > 1, "该文件应被切成多片");
         std::fs::remove_file(&dst).unwrap();
-        for index in 1..total_chunks {
-            let (start, end) = chunk_range(target.size, chunk_size, index);
-            let bytes = std::fs::read(chunk_path(&dst, index)).unwrap_or_default();
-            let _ = (start, end, bytes);
+
+        let control = Arc::new(DownloadControl::new(true));
+        let cancel_ctx = make_ctx(control.clone());
+        let owned = target.clone();
+        let task = tokio::spawn(async move { download_file(&cancel_ctx, &owned, 0).await });
+
+        // 等到有分片落盘再取消（避免环境过快导致"取消时已下载完"的假失败）
+        for _ in 0..20 {
+            if task.is_finished() || (0..total_chunks).any(|i| chunk_path(&dst, i).is_file()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
+
+        if task.is_finished() {
+            println!("下载速度过快，本次跳过续传验证");
+        } else {
+            control.cancel(Some(true));
+            let first = task.await.unwrap();
+            assert!(first.is_err(), "取消后应返回错误而非成功");
+            let kept = (0..total_chunks)
+                .filter(|i| chunk_path(&dst, *i).is_file())
+                .count();
+            println!("取消后保留完整分片 {kept}/{total_chunks} 个");
+            assert!(kept > 0, "取消后应保留已完成分片（否则无法续传）");
+            assert!(!dst.exists(), "取消时不应产出最终文件");
+
+            let resume_ctx = make_ctx(Arc::new(DownloadControl::new(true)));
+            let skipped = download_file(&resume_ctx, target, 0).await.unwrap();
+            assert!(!skipped, "续传不应被判为跳过");
+            assert_eq!(std::fs::metadata(&dst).unwrap().len(), target.size);
+            assert!(!chunk_path(&dst, 0).exists(), "续传完成后应清理分片");
+            println!("断点续传验证通过：{}", dst.display());
+        }
+
         println!("分片下载与校验通过：{}", dst.display());
     }
 }

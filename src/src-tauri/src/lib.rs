@@ -16,10 +16,9 @@ pub mod hardware;
 pub mod settings;
 
 use assets::{EngineStatus, MaterialItem, VoiceAsset};
-use download::{DownloadCatalogItem, DownloadEvent, DownloadTasks};
+use download::{DownloadCatalogItem, DownloadControl, DownloadEvent, DownloadTasks};
 use hardware::HardwareInfo;
 use settings::{MigrateEvent, Settings};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::ipc::Channel;
 
@@ -128,7 +127,15 @@ fn get_download_catalog() -> Vec<DownloadCatalogItem> {
     download::catalog()
 }
 
+/// 设置"取消下载时是否保留已下载分片"的默认策略（默认保留，便于续传）。
+#[tauri::command]
+fn set_keep_partial_downloads(keep: bool) -> Result<Settings, String> {
+    settings::update_settings(|s| s.keep_partial_downloads = keep)
+}
+
 /// 下载某引擎的模型权重到 `数据目录/models/<engine_id>/`（带进度、可取消）。
+///
+/// 采用分片并发 + 分片独立落盘，中断后再次下载会复用已完成分片。
 #[tauri::command]
 async fn download_engine_weights(
     engine_id: String,
@@ -136,18 +143,20 @@ async fn download_engine_weights(
     on_event: Channel<DownloadEvent>,
     tasks: tauri::State<'_, DownloadTasks>,
 ) -> Result<(), String> {
-    let cancel = Arc::new(AtomicBool::new(false));
+    // 取消策略的默认值来自设置（取消时用户还可以在弹窗里临时改）
+    let keep_partial = settings::settings_snapshot().keep_partial_downloads;
+    let control = Arc::new(DownloadControl::new(keep_partial));
     {
         let mut map = tasks
             .0
             .lock()
             .map_err(|_| "下载任务表已损坏".to_string())?;
-        map.insert(task_id.clone(), cancel.clone());
+        map.insert(task_id.clone(), control.clone());
     }
 
-    let result = download::download_weights(&engine_id, cancel, on_event).await;
+    let result = download::download_weights(&engine_id, control, on_event).await;
 
-    // 任务结束（无论成败）都要摘掉取消标志，避免任务表泄漏
+    // 任务结束（无论成败）都要摘掉任务项，避免任务表泄漏
     if let Ok(mut map) = tasks.0.lock() {
         map.remove(&task_id);
     }
@@ -155,9 +164,11 @@ async fn download_engine_weights(
 }
 
 /// 取消进行中的下载任务。
+/// `keep_partial` 决定是否保留已下载分片（None = 沿用设置里的默认策略）。
 #[tauri::command]
 fn cancel_engine_download(
     task_id: String,
+    keep_partial: Option<bool>,
     tasks: tauri::State<'_, DownloadTasks>,
 ) -> Result<(), String> {
     let map = tasks
@@ -165,8 +176,8 @@ fn cancel_engine_download(
         .lock()
         .map_err(|_| "下载任务表已损坏".to_string())?;
     match map.get(&task_id) {
-        Some(flag) => {
-            flag.store(true, Ordering::Relaxed);
+        Some(control) => {
+            control.cancel(keep_partial);
             Ok(())
         }
         None => Err("没有找到该下载任务（可能已结束）".into()),
@@ -193,6 +204,7 @@ pub fn run() {
             get_legacy_data_dir,
             set_data_dir,
             get_download_catalog,
+            set_keep_partial_downloads,
             download_engine_weights,
             cancel_engine_download,
         ])
