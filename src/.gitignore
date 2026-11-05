@@ -12,6 +12,11 @@ dist
 dist-ssr
 *.local
 
+# 类型检查产物兜底（vue-tsc 若 emit 会生成 src/**/*.js 遮蔽 .ts 源文件）
+# 源码目录只允许 .ts/.vue/.css，禁止 .js 落入
+src/**/*.js
+!src/**/*.config.js
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

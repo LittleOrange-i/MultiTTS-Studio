@@ -5,6 +5,11 @@
     "types": ["vite/client"],
     "allowArbitraryExtensions": true,
 
+    /* 显式 noEmit：vue-tsc 仅做类型检查，绝不产出 .js
+     * （曾因仅靠 @vue/tsconfig 继承的 noEmit 未生效，导致 30 个编译产物
+     *   .js 落入 src/ 并被 git 追踪，且被 Vite 优先解析遮蔽 .ts 源文件） */
+    "noEmit": true,
+
     /* 与 vite.config.ts 的 resolve.alias 对齐：vue-tsc 需要 paths 才能解析 @/ 别名
      * （TS6 弃用 baseUrl，paths 条目需以 ./ 开头相对 tsconfig 目录解析） */
     "paths": {
