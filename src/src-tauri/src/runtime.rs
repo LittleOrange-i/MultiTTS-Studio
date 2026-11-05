@@ -53,8 +53,8 @@ pub const ENV_SPECS: &[EnvSpec] = &[EnvSpec {
     label: "PyTorch TTS 环境（IndexTTS-2.5）",
     python: "3.10",
     packages: &[],
-    // 官方实现：推理代码在仓库里（`indextts.infer_v2_5`），不在 PyPI
-    source_repo: Some("https://github.com/index-tts/index-tts/archive/refs/heads/main.zip"),
+    // 官方实现：推理代码在仓库里。锁定发布 tag（比 main 分支稳定，避免上游改动导致依赖漂移）
+    source_repo: Some("https://github.com/index-tts/index-tts/archive/refs/tags/v2.5.0.zip"),
     entry_script: Some("mt_synth.py"),
     engines: &["index"],
     cli: "",
@@ -646,8 +646,11 @@ fn apply_uv_env(cmd: &mut Command) {
     cmd.env("UV_PYTHON_INSTALL_MIRROR", PYTHON_MIRROR);
     // Windows 上避免硬链接跨盘失败
     cmd.env("UV_LINK_MODE", "copy");
-    // 非交互，避免任何提示卡住安装
-    cmd.env("UV_NO_PROGRESS", "1");
+    // 并发下载数（uv 默认 50，这里按需求显式设为 16）
+    cmd.env("UV_CONCURRENT_DOWNLOADS", "16");
+    // 打开 uv 的输出（之前设为 1 会把"正在下载某个包"这类进度也静音掉）。
+    // 非 TTY 下 uv 不会画动画进度条，但会逐行输出正在下载/已安装的包名，
+    // 这些行会通过 Log 事件实时显示在界面上。
     // 显式透传代理（进程环境已设置，这里再兜一层，确保子进程一定被代理到）
     for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
         if let Ok(value) = std::env::var(key) {

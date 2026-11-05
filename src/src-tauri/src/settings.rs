@@ -99,7 +99,12 @@ impl Default for Settings {
 // 代理解析（让"开了代理"真的生效）
 // ============================================================
 
-/// 解析当前生效的代理地址：手动填写 > 环境变量 > Windows 系统代理设置
+/// 解析当前生效的代理地址，优先级：
+/// 1. 手动填写的代理（最高）
+/// 2. 环境变量 `HTTP(S)_PROXY` / `ALL_PROXY`
+/// 3. 系统代理设置（受"自动使用系统代理"开关控制）
+/// 4. **本机常见代理端口探测**（不受开关影响——多数代理软件并不打开系统代理开关，
+///    只是在本机监听端口；若把它绑在开关上，用户一关开关就等于彻底没代理）
 pub fn resolve_proxy() -> Option<String> {
     let snapshot = settings_snapshot();
 
@@ -110,10 +115,6 @@ pub fn resolve_proxy() -> Option<String> {
         .filter(|v| !v.is_empty())
     {
         return Some(normalize_proxy(url));
-    }
-
-    if !snapshot.use_system_proxy {
-        return None;
     }
 
     for key in [
@@ -132,7 +133,13 @@ pub fn resolve_proxy() -> Option<String> {
         }
     }
 
-    system_proxy_from_registry().or_else(detect_local_proxy_port)
+    if snapshot.use_system_proxy {
+        if let Some(proxy) = system_proxy_from_registry() {
+            return Some(proxy);
+        }
+    }
+
+    detect_local_proxy_port()
 }
 
 /// 补全协议前缀（用户常只填 `127.0.0.1:7890`）

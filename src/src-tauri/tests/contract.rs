@@ -152,7 +152,17 @@ fn resource_usage_is_a_3_tuple() {
 
 #[test]
 fn proxy_resolution_reads_system_settings() {
-    // 真实读取：手动设置 > 环境变量 > Windows 系统代理；解析结果只做可用性校验
+    // 诊断：先看设置快照与本机代理端口连通性，再看解析结果
+    let snapshot = multitts_studio_lib::settings::settings_snapshot();
+    println!(
+        "设置快照：use_system_proxy={} proxy_url={:?}",
+        snapshot.use_system_proxy, snapshot.proxy_url
+    );
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 7897));
+    let reachable =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok();
+    println!("本机 7897 可连 = {reachable}");
+
     let proxy = multitts_studio_lib::settings::resolve_proxy();
     if let Some(url) = &proxy {
         assert!(url.contains("://"), "代理地址应带协议前缀：{url}");
