@@ -11,9 +11,10 @@ import {
   AlertTriangle,
   Download,
   Play,
+  FolderOpen,
 } from "lucide-vue-next";
 import { PLATFORMS, useAppStore, type Platform } from "@/stores/app";
-import { synthesizeIndexTts, fetchDataFileBytes } from "@/api";
+import { synthesizeIndexTts, fetchDataFileBytes, isTauri } from "@/api";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Card from "@/components/ui/Card.vue";
@@ -160,6 +161,33 @@ async function runSynth() {
     synthesizing.value = false;
   }
 }
+/** 从本地导入参考音频（真实复制落盘到素材库，并自动选中） */
+async function pickRefFile() {
+  if (!isTauri()) {
+    toast.error("仅在桌面应用中可导入本地文件");
+    return;
+  }
+  try {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({
+      multiple: false,
+      filters: [{ name: "音频", extensions: ["wav", "mp3", "m4a", "flac", "ogg", "aac"] }],
+    });
+    if (typeof picked !== "string") return;
+    const err = await store.importMaterialToLibrary(picked);
+    if (err) {
+      toast.error(err);
+      return;
+    }
+    toast.success("已导入素材库");
+    const name = picked.split(/[\\/]/).pop() ?? "";
+    const found = store.materials.find((m) => m.name === name);
+    if (found) refAudio.value = found.path;
+  } catch (e) {
+    toast.error(`导入失败：${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
 /** 未实现步骤的诚实说明（按平台差异化，不复用同一句占位文案） */
 const notImplementedWhy = computed(() => {
   const name = meta.value?.name ?? "该平台";
@@ -353,10 +381,15 @@ const notImplementedWhy = computed(() => {
                   </Button>
                 </div>
 
-                <!-- 参考音频：来自素材库真实文件 -->
+                <!-- 参考音频：来自素材库真实文件，可直接从本地导入 -->
                 <div class="space-y-1.5">
-                  <div class="text-xs text-muted-foreground">
-                    参考音频（3~10 秒干净人声，来自素材库 {{ store.appDataDir }}\materials）
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="text-xs text-muted-foreground">
+                      参考音频（3~10 秒干净人声，素材库位于 {{ store.appDataDir }}\materials）
+                    </div>
+                    <Button size="sm" variant="outline" @click="pickRefFile">
+                      <FolderOpen class="size-3.5" /> 从本地导入
+                    </Button>
                   </div>
                   <div v-if="refOptions.length" class="flex flex-wrap gap-1.5">
                     <button

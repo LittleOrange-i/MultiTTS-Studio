@@ -22,12 +22,46 @@ use tauri::ipc::Channel;
 // 常量
 // ============================================================
 
-/// Python 版本（index-tts-2.5-onnx 要求 >=3.10）
-const PYTHON_VERSION: &str = "3.10";
-/// ONNX 推理包（官方 ONNX 发行版）
-const TTS_PACKAGE: &str = "index-tts-2.5-onnx";
-/// 默认用 CPU 版 onnxruntime（无需 CUDA，装完即可跑；GPU 版需 CUDA 12）
-const ORT_PACKAGE: &str = "onnxruntime";
+/// 引擎环境规格：**相同规格 = 共用同一个环境目录**。
+///
+/// 这是"环境隔离 + 按需共用"的核心：不同依赖集合各自隔离，
+/// 依赖集合相同的引擎复用同一个 venv，不重复下载、不重复占空间。
+/// 另外 Python 解释器（`runtimes/python`）与包缓存（`runtimes/uv-cache`）
+/// 是所有环境共享的，同一份包只会真正下载一次。
+pub struct EnvSpec {
+    /// 环境标识（同时作为环境目录名）
+    pub id: &'static str,
+    /// 展示名
+    pub label: &'static str,
+    /// Python 版本
+    pub python: &'static str,
+    /// 依赖包（顺序即安装顺序）
+    pub packages: &'static [&'static str],
+    /// 使用该环境的引擎
+    pub engines: &'static [&'static str],
+    /// 用于判定"依赖已装好"的 CLI 入口名
+    pub cli: &'static str,
+}
+
+/// 全部环境规格（新增引擎只需在这里加一条）
+pub const ENV_SPECS: &[EnvSpec] = &[EnvSpec {
+    id: "onnx-tts-py310",
+    label: "ONNX TTS 环境",
+    python: "3.10",
+    packages: &["index-tts-2.5-onnx", "onnxruntime"],
+    engines: &["index"],
+    cli: "index-tts-2.5-onnx",
+}];
+
+/// 查找某引擎使用的环境规格
+pub fn spec_for_engine(engine_id: &str) -> Option<&'static EnvSpec> {
+    ENV_SPECS.iter().find(|s| s.engines.contains(&engine_id))
+}
+
+/// 按环境标识查找规格
+pub fn spec_by_id(env_id: &str) -> Option<&'static EnvSpec> {
+    ENV_SPECS.iter().find(|s| s.id == env_id)
+}
 /// PyPI 国内镜像（uv 两个环境变量都设，兼容新旧版本）
 const PYPI_MIRROR: &str = "https://pypi.tuna.tsinghua.edu.cn/simple";
 /// uv 官方下载地址（Windows x86_64）
@@ -65,26 +99,31 @@ fn uv_cache_dir() -> PathBuf {
     runtimes_root().join("uv-cache")
 }
 
-/// Index 引擎的虚拟环境目录
-pub fn index_env_dir() -> PathBuf {
-    runtimes_root().join("index")
+/// 全部引擎环境的根目录：`runtimes/envs`
+pub fn envs_root() -> PathBuf {
+    runtimes_root().join("envs")
 }
 
-/// 虚拟环境里的 python 解释器
-fn index_python() -> PathBuf {
+/// 某个环境规格的固有目录：`runtimes/envs/<env-id>`
+pub fn env_dir(spec: &EnvSpec) -> PathBuf {
+    envs_root().join(spec.id)
+}
+
+/// 环境里的 python 解释器
+fn env_python(spec: &EnvSpec) -> PathBuf {
     if cfg!(windows) {
-        index_env_dir().join("Scripts").join("python.exe")
+        env_dir(spec).join("Scripts").join("python.exe")
     } else {
-        index_env_dir().join("bin").join("python")
+        env_dir(spec).join("bin").join("python")
     }
 }
 
-/// 虚拟环境里的 CLI 入口（pip 安装 index-tts-2.5-onnx 后生成）
-fn index_cli() -> PathBuf {
+/// 环境里的 CLI 入口
+fn env_cli(spec: &EnvSpec) -> PathBuf {
     if cfg!(windows) {
-        index_env_dir().join("Scripts").join("index-tts-2.5-onnx.exe")
+        env_dir(spec).join("Scripts").join(format!("{}.exe", spec.cli))
     } else {
-        index_env_dir().join("bin").join("index-tts-2.5-onnx")
+        env_dir(spec).join("bin").join(spec.cli)
     }
 }
 
@@ -97,9 +136,11 @@ pub fn outputs_dir() -> PathBuf {
 // 对外结构（供 IPC / 前端）
 // ============================================================
 
-/// Index 运行时状态（全部来自真实文件检测）
+/// 某引擎的运行时状态（全部来自真实文件检测）
 #[derive(Debug, Clone, Serialize)]
-pub struct IndexRuntimeStatus {
+pub struct EngineEnvStatus {
+    /// 引擎标识
+    pub engine_id: String,
     /// 是否已就绪（可开始合成）
     pub ready: bool,
     /// uv 是否已安装
@@ -110,14 +151,34 @@ pub struct IndexRuntimeStatus {
     pub venv_ready: bool,
     /// 推理依赖是否已装（CLI 入口存在即视为装好）
     pub deps_ready: bool,
-    /// ONNX 权重是否已下载（复用 assets 的权重检测）
+    /// 模型权重是否可用（ONNX 图，复用 assets 的检测）
     pub weights_ready: bool,
-    /// 运行时目录（展示给用户，便于排查）
+    /// 使用的环境标识（未配置环境的引擎为 None）
+    pub env_id: Option<String>,
+    /// 环境展示名
+    pub env_label: Option<String>,
+    /// 环境目录（便于用户排查/清理）
+    pub env_dir: String,
+    /// 运行时根目录
     pub runtime_dir: String,
     /// 权重目录
     pub weights_dir: String,
     /// 人话状态说明
     pub note: String,
+}
+
+/// 单个环境的信息（供 UI 展示"谁在共用这个环境"）
+#[derive(Debug, Clone, Serialize)]
+pub struct EngineEnvInfo {
+    pub id: String,
+    pub label: String,
+    pub python: String,
+    pub packages: Vec<String>,
+    /// 使用该环境的引擎（共用者）
+    pub engines: Vec<String>,
+    pub path: String,
+    pub ready: bool,
+    pub size_mb: Option<u64>,
 }
 
 /// 安装进度事件（Channel 推送，字段名即前端 TS 字段名）
@@ -183,54 +244,139 @@ fn uv_ready() -> bool {
 }
 
 /// 引擎虚拟环境是否已建
-fn venv_ready() -> bool {
-    index_python().is_file()
+fn venv_ready(spec: &EnvSpec) -> bool {
+    env_python(spec).is_file()
 }
 
 /// 推理依赖是否已装（CLI 入口存在即视为就绪）
-fn deps_ready() -> bool {
-    index_cli().is_file()
+fn deps_ready(spec: &EnvSpec) -> bool {
+    env_cli(spec).is_file()
 }
 
-/// 组装运行时状态（纯文件检测，不联网）
-pub fn status() -> IndexRuntimeStatus {
+/// 组装某引擎的运行时状态（纯文件检测，不联网）
+pub fn status(engine_id: &str) -> EngineEnvStatus {
     let uv = uv_ready();
     let py = python_ready();
-    let venv = venv_ready();
-    let deps = deps_ready();
-    let (weights_marked, weights_path, _) = crate::assets::detect_weights("index");
+
+    // 尚未接入推理链路的引擎：如实说明，不假装就绪
+    let Some(spec) = spec_for_engine(engine_id) else {
+        let (weights, weights_path, _) = crate::assets::detect_weights(engine_id);
+        return EngineEnvStatus {
+            engine_id: engine_id.to_string(),
+            ready: false,
+            uv_ready: uv,
+            python_ready: py,
+            venv_ready: false,
+            deps_ready: false,
+            weights_ready: false,
+            env_id: None,
+            env_label: None,
+            env_dir: String::new(),
+            runtime_dir: runtimes_root().to_string_lossy().to_string(),
+            weights_dir: weights_path.unwrap_or_else(|| {
+                crate::assets::weights_dir(engine_id).to_string_lossy().to_string()
+            }),
+            note: if weights {
+                "该引擎的推理链路尚未接入（权重已在本地，但还没有可用的运行环境）".to_string()
+            } else {
+                "该引擎的推理链路尚未接入".to_string()
+            },
+        };
+    };
+
+    let venv = venv_ready(spec);
+    let deps = deps_ready(spec);
+    let (weights_marked, weights_path, _) = crate::assets::detect_weights(engine_id);
     // ONNX 推理包需要的是 ONNX 图；只有完成标记而目录里没有 .onnx 视为不可用
-    let onnx_present = crate::assets::has_onnx_weights("index");
+    let onnx_present = crate::assets::has_onnx_weights(engine_id);
     let weights = weights_marked && onnx_present;
-    let weights_dir = crate::assets::weights_dir("index");
+    let weights_dir = crate::assets::weights_dir(engine_id);
+    let env_path = env_dir(spec);
 
     let note = if !uv {
         "尚未安装运行时（需要先下载 uv 组件，约 15MB）".to_string()
     } else if !py {
-        "已装 uv，尚未下载自带的 Python 3.10 环境".to_string()
+        format!("已装 uv，尚未下载自带的 Python {} 环境", spec.python)
     } else if !venv {
-        "Python 已就绪，尚未创建 Index 引擎环境".to_string()
+        format!("Python 已就绪，尚未创建「{}」", spec.label)
     } else if !deps {
-        "引擎环境已建，尚未安装推理依赖（onnxruntime 等）".to_string()
+        format!(
+            "「{}」已创建，尚未安装推理依赖（{}）",
+            spec.label,
+            spec.packages.join(" + ")
+        )
     } else if !weights_marked {
-        "运行时就绪；还缺模型权重（到「引擎中心」下载 IndexTTS-2.5 ONNX 权重）".to_string()
+        "运行时就绪；还缺模型权重（到「引擎中心」下载 ONNX 权重）".to_string()
     } else if !onnx_present {
-        "运行时就绪；但权重目录里没有 ONNX 图（可能是旧的 PyTorch 权重），请在「引擎中心」重新下载 ONNX 权重"
+        "运行时就绪；但权重目录里没有 ONNX 图（可能是旧的 PyTorch 权重），请重新下载 ONNX 权重"
             .to_string()
     } else {
-        "Index 引擎已就绪，可以开始合成试听".to_string()
+        "引擎已就绪，可以开始合成试听".to_string()
     };
 
-    IndexRuntimeStatus {
+    EngineEnvStatus {
+        engine_id: engine_id.to_string(),
         ready: uv && py && venv && deps && weights,
         uv_ready: uv,
         python_ready: py,
         venv_ready: venv,
         deps_ready: deps,
         weights_ready: weights,
+        env_id: Some(spec.id.to_string()),
+        env_label: Some(spec.label.to_string()),
+        env_dir: env_path.to_string_lossy().to_string(),
         runtime_dir: runtimes_root().to_string_lossy().to_string(),
         weights_dir: weights_path.unwrap_or_else(|| weights_dir.to_string_lossy().to_string()),
         note,
+    }
+}
+
+/// 列出全部环境（供 UI 展示隔离/共用情况与占用空间）
+pub fn list_envs() -> Vec<EngineEnvInfo> {
+    ENV_SPECS
+        .iter()
+        .map(|spec| {
+            let path = env_dir(spec);
+            EngineEnvInfo {
+                id: spec.id.to_string(),
+                label: spec.label.to_string(),
+                python: spec.python.to_string(),
+                packages: spec.packages.iter().map(|s| s.to_string()).collect(),
+                engines: spec.engines.iter().map(|s| s.to_string()).collect(),
+                ready: venv_ready(spec) && deps_ready(spec),
+                size_mb: crate::assets::dir_size_mb(&path, 3),
+                path: path.to_string_lossy().to_string(),
+            }
+        })
+        .collect()
+}
+
+/// 删除某个环境目录（释放空间）；引擎会回到"未就绪"，需要时重新安装即可。
+pub fn remove_env(env_id: &str) -> Result<(), String> {
+    let spec = spec_by_id(env_id).ok_or_else(|| format!("未知环境：{env_id}"))?;
+    let dir = env_dir(spec);
+    if !dir.exists() {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(&dir).map_err(|e| format!("删除环境失败：{e}"))
+}
+
+/// 把早期版本建在 `runtimes/<engine_id>` 的环境迁移到规范位置，避免重复下载。
+/// 迁移后若环境不可用（venv 内可能记录了绝对路径），删掉让后续流程重建。
+fn migrate_legacy_env(engine_id: &str, spec: &EnvSpec) {
+    let legacy = runtimes_root().join(engine_id);
+    let target = env_dir(spec);
+    if !legacy.is_dir() || target.exists() {
+        return;
+    }
+    if std::fs::create_dir_all(envs_root()).is_err() {
+        return;
+    }
+    if std::fs::rename(&legacy, &target).is_err() {
+        return;
+    }
+    if !venv_ready(spec) || !deps_ready(spec) {
+        let _ = std::fs::remove_dir_all(&target);
     }
 }
 

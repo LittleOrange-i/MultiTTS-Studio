@@ -282,6 +282,11 @@ export function fetchMaterials(): Promise<MaterialItem[]> {
   return call<MaterialItem[]>("scan_materials", undefined, []);
 }
 
+/** 把本地音频/视频导入素材库（真实复制落盘），返回最新清单 */
+export function importMaterial(srcPath: string): Promise<MaterialItem[]> {
+  return callStrict<MaterialItem[]>("import_material", { srcPath }, []);
+}
+
 /** 读取音色资产（文件不存在返回空数组） */
 export function fetchVoices(): Promise<VoiceAsset[]> {
   return call<VoiceAsset[]>("get_voices", undefined, []);

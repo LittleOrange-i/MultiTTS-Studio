@@ -51,6 +51,12 @@ fn scan_materials() -> Vec<MaterialItem> {
     assets::scan_materials()
 }
 
+/// 把本地音频/视频文件导入素材库（真实复制落盘），返回最新清单。
+#[tauri::command]
+fn import_material(src_path: String) -> Result<Vec<MaterialItem>, String> {
+    assets::import_material(&src_path)
+}
+
 /// 读取已保存的音色资产（文件不存在则返回空列表，非 mock）。
 #[tauri::command]
 fn get_voices() -> Vec<VoiceAsset> {
@@ -263,6 +269,7 @@ pub fn run() {
             get_resource_usage,
             get_engine_status,
             scan_materials,
+            import_material,
             get_voices,
             add_voice,
             remove_voice,

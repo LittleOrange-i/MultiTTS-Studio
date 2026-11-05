@@ -61,7 +61,8 @@ const ENGINE_SPECS: &[EngineSpec] = &[
     },
     EngineSpec {
         id: "index",
-        dir_names: &["indextts", "index-tts", "index_tts"],
+        // `index` 是历史落点里实际用过的目录名，必须一并识别
+        dir_names: &["index", "indextts", "index-tts", "index_tts"],
         license: "Bilibili Model License",
         recommend_vram_gb: 6,
     },
@@ -111,33 +112,76 @@ pub fn weights_dir(engine_id: &str) -> PathBuf {
     models_root().join(weights_dir_name(engine_id))
 }
 
-/// ONNX 推理包所需的权重是否可用：目录内必须真的有 ONNX 图
-pub fn has_onnx_weights(engine_id: &str) -> bool {
-    let dir = weights_dir(engine_id);
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+/// 递归查找目录内是否存在 `.onnx` 文件（ONNX 权重可能嵌套在子目录里）
+fn has_onnx_file(dir: &Path, depth: u8) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
-    entries.flatten().any(|e| {
-        e.path().is_dir() || e.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".onnx")
-    })
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if has_onnx_file(&path, depth - 1) {
+                return true;
+            }
+        } else if path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase().ends_with(".onnx"))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
-/// 探测权重状态：返回 (是否已下载, 目录路径, 占盘 MB)
+/// ONNX 推理包所需的权重是否可用：候选目录里必须真的有 ONNX 图
+/// （仅凭"目录非空"会误判——官方 PyTorch 权重目录同样有子目录与文件）
+pub fn has_onnx_weights(engine_id: &str) -> bool {
+    weights_candidates(engine_id)
+        .iter()
+        .any(|dir| has_onnx_file(dir, 3))
+}
+
+/// 权重目录候选：标准位置 `models/<name>`，并兼容历史落点 `engines/<id>`
+/// （早期版本的下载器把权重直接下到了 engines 下，不能让这些数据"失联"）。
+pub fn weights_candidates(engine_id: &str) -> Vec<PathBuf> {
+    let mut list = vec![models_root().join(weights_dir_name(engine_id))];
+    let legacy = engines_root().join(engine_id);
+    if !list.contains(&legacy) {
+        list.push(legacy);
+    }
+    list
+}
+
+/// 探测权重状态：返回 (是否已下载, 目录路径, 占盘 MB)。
+/// 依次检查候选目录，命中第一个带完成标记的目录。
 pub fn detect_weights(engine_id: &str) -> (bool, Option<String>, Option<u64>) {
-    let dir = weights_dir(engine_id);
-    let installed = dir.join(WEIGHTS_COMPLETE_MARKER).is_file();
-    let path = if dir.is_dir() {
-        Some(dir.to_string_lossy().to_string())
-    } else {
-        None
-    };
-    // 仅完整下载后才报体积，避免把半包体积当成"已占用"
-    let size_mb = if installed { dir_size_mb(&dir, 4) } else { None };
-    (installed, path, size_mb)
+    let candidates = weights_candidates(engine_id);
+    let mut existing_dir: Option<PathBuf> = None;
+
+    for dir in &candidates {
+        if dir.join(WEIGHTS_COMPLETE_MARKER).is_file() {
+            return (
+                true,
+                Some(dir.to_string_lossy().to_string()),
+                dir_size_mb(dir, 4),
+            );
+        }
+        if existing_dir.is_none() && dir.is_dir() {
+            existing_dir = Some(dir.clone());
+        }
+    }
+
+    // 没下完（无完成标记）：报告目录但不声称"已下载"
+    let path = existing_dir.map(|p| p.to_string_lossy().to_string());
+    (false, path, None)
 }
 
 /// 递归求目录大小（MB）；目录不存在或超大时返回 None（限深度避免卡死）
-fn dir_size_mb(path: &Path, depth: u8) -> Option<u64> {
+pub fn dir_size_mb(path: &Path, depth: u8) -> Option<u64> {
     if !path.is_dir() || depth == 0 {
         return None;
     }
@@ -248,6 +292,27 @@ const VIDEO_EXT: &[&str] = &["mp4", "mkv", "mov", "avi", "webm"];
 /// 素材库目录（用户上传的原始素材落盘处）
 pub fn materials_dir() -> PathBuf {
     app_data_dir().join("materials")
+}
+
+/// 把外部音频/视频文件复制进素材库（同名覆盖），返回最新素材清单。
+/// 这是"上传素材"真正落盘的那一步——前端只负责选文件，落盘与扫描都由 Rust 完成。
+pub fn import_material(src_path: &str) -> Result<Vec<MaterialItem>, String> {
+    let src = Path::new(src_path.trim());
+    if !src.is_file() {
+        return Err(format!("文件不存在：{}", src.display()));
+    }
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .ok_or_else(|| "文件名无效".to_string())?;
+    let dir = materials_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建素材目录失败：{e}"))?;
+    let dst = dir.join(&name);
+    // 已在素材库内的文件无需重复复制
+    if src != dst {
+        std::fs::copy(src, &dst).map_err(|e| format!("导入素材失败：{e}"))?;
+    }
+    Ok(scan_materials())
 }
 
 /// 用 ffprobe 读取媒体元数据。ffprobe 不存在或失败时返回 None（不编造数值）。

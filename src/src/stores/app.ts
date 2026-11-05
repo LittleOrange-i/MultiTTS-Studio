@@ -4,6 +4,7 @@ import {
   fetchHardwareInfo,
   fetchEngineStatus,
   fetchMaterials,
+  importMaterial as apiImportMaterial,
   fetchVoices,
   fetchResourceUsage,
   fetchAppDataDir,
@@ -277,6 +278,17 @@ export const useAppStore = defineStore("app", () => {
     materialsState.value = "ready"; // 空数组是合法结果（素材库为空）
   }
 
+  /** 导入本地文件到素材库（真实复制落盘），返回错误文案或 null */
+  async function importMaterialToLibrary(path: string): Promise<string | null> {
+    try {
+      materials.value = await apiImportMaterial(path);
+      materialsState.value = "ready";
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+  }
+
   /** 加载音色资产 */
   async function loadVoices() {
     voicesState.value = "loading";
@@ -521,6 +533,7 @@ export const useAppStore = defineStore("app", () => {
     refreshUsage,
     loadEngines,
     loadMaterials,
+    importMaterialToLibrary,
     loadVoices,
     loadAppDataDir,
     loadSettings,
