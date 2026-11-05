@@ -41,6 +41,8 @@ pub struct EnvSpec {
     pub engines: &'static [&'static str],
     /// 用于判定"依赖已装好"的 CLI 入口名
     pub cli: &'static str,
+    /// CLI 入口缺失时的回退模块名（`python -m <module>`）
+    pub module: &'static str,
 }
 
 /// 全部环境规格（新增引擎只需在这里加一条）
@@ -51,6 +53,7 @@ pub const ENV_SPECS: &[EnvSpec] = &[EnvSpec {
     packages: &["index-tts-2.5-onnx", "onnxruntime"],
     engines: &["index"],
     cli: "index-tts-2.5-onnx",
+    module: "index_tts_2_5_onnx",
 }];
 
 /// 查找某引擎使用的环境规格
@@ -585,48 +588,47 @@ fn run_uv(
     }
 }
 
-/// 安装完整环境：uv → Python 3.10 → 引擎 venv → 推理依赖（阻塞流程）
-fn setup_env(cancel: &AtomicBool, on_event: &Channel<RuntimeEvent>) -> Result<(), String> {
+/// 安装某引擎所需的环境：uv → Python → 环境 venv → 推理依赖（阻塞流程）。
+/// 依赖集合相同的引擎会落到同一个环境目录，天然共用、不重复下载。
+fn setup_env(
+    spec: &EnvSpec,
+    cancel: &AtomicBool,
+    on_event: &Channel<RuntimeEvent>,
+) -> Result<(), String> {
     if !python_ready() {
         let _ = on_event.send(RuntimeEvent::Stage {
             stage: "python".into(),
-            message: format!("正在下载自带的 Python {PYTHON_VERSION} 环境…"),
+            message: format!("正在下载自带的 Python {} 环境…", spec.python),
         });
-        run_uv(&["python", "install", PYTHON_VERSION], cancel, on_event)?;
+        run_uv(&["python", "install", spec.python], cancel, on_event)?;
     }
 
-    if !venv_ready() {
+    if !venv_ready(spec) {
         let _ = on_event.send(RuntimeEvent::Stage {
             stage: "venv".into(),
-            message: "正在创建 Index 引擎虚拟环境…".into(),
+            message: format!("正在创建「{}」（Python {}）…", spec.label, spec.python),
         });
-        let env_dir = index_env_dir();
-        let env_arg = env_dir.to_string_lossy().to_string();
+        let env_arg = env_dir(spec).to_string_lossy().to_string();
         run_uv(
-            &["venv", "--python", PYTHON_VERSION, &env_arg],
+            &["venv", "--python", spec.python, &env_arg],
             cancel,
             on_event,
         )?;
     }
 
-    if !deps_ready() {
+    if !deps_ready(spec) {
         let _ = on_event.send(RuntimeEvent::Stage {
             stage: "deps".into(),
-            message: format!("正在安装推理依赖（{TTS_PACKAGE} + {ORT_PACKAGE}），约数百 MB…"),
+            message: format!(
+                "正在为「{}」安装推理依赖（{}），已有缓存不会重复下载…",
+                spec.label,
+                spec.packages.join(" + ")
+            ),
         });
-        let python_arg = index_python().to_string_lossy().to_string();
-        run_uv(
-            &[
-                "pip",
-                "install",
-                "--python",
-                &python_arg,
-                TTS_PACKAGE,
-                ORT_PACKAGE,
-            ],
-            cancel,
-            on_event,
-        )?;
+        let python_arg = env_python(spec).to_string_lossy().to_string();
+        let mut args: Vec<&str> = vec!["pip", "install", "--python", &python_arg];
+        args.extend_from_slice(spec.packages);
+        run_uv(&args, cancel, on_event)?;
     }
 
     Ok(())
@@ -634,9 +636,17 @@ fn setup_env(cancel: &AtomicBool, on_event: &Channel<RuntimeEvent>) -> Result<()
 
 /// 安装入口（异步：先下载 uv，再把阻塞安装放到阻塞线程池）
 pub async fn install(
+    engine_id: &str,
     cancel: Arc<AtomicBool>,
     on_event: Channel<RuntimeEvent>,
-) -> Result<IndexRuntimeStatus, String> {
+) -> Result<EngineEnvStatus, String> {
+    let Some(spec) = spec_for_engine(engine_id) else {
+        return Err(format!("{engine_id} 暂未配置运行环境，无法安装"));
+    };
+
+    // 早期版本把环境建在 runtimes/<engine_id>，先迁移避免重复下载
+    migrate_legacy_env(engine_id, spec);
+
     let result = async {
         if !uv_ready() {
             let zip_path = download_uv(&cancel, &on_event).await?;
@@ -649,7 +659,7 @@ pub async fn install(
 
         let ctl = cancel.clone();
         let ev = on_event.clone();
-        tauri::async_runtime::spawn_blocking(move || setup_env(&ctl, &ev))
+        tauri::async_runtime::spawn_blocking(move || setup_env(spec, &ctl, &ev))
             .await
             .map_err(|e| format!("安装任务异常：{e}"))??;
         Ok::<(), String>(())
@@ -658,7 +668,7 @@ pub async fn install(
 
     match result {
         Ok(()) => {
-            let status = status();
+            let status = status(engine_id);
             let _ = on_event.send(RuntimeEvent::Done {
                 ok: true,
                 message: status.note.clone(),
@@ -679,8 +689,9 @@ pub async fn install(
 // 合成调用
 // ============================================================
 
-/// 用 Index 引擎合成一段语音（真实子进程调用，输出到 `数据目录/outputs/`）
+/// 用某引擎的本地环境合成一段语音（真实子进程调用，输出到 `数据目录/outputs/`）
 pub async fn synthesize(
+    engine_id: &str,
     ref_audio: String,
     text: String,
     on_event: Channel<SynthEvent>,
@@ -692,28 +703,36 @@ pub async fn synthesize(
     if !ref_path.is_file() {
         return Err(format!("参考音频不存在：{}", ref_path.display()));
     }
-    if !deps_ready() {
-        return Err("Index 引擎环境尚未安装完成，请先在设置页安装运行时".into());
+    let spec = spec_for_engine(engine_id)
+        .ok_or_else(|| format!("{engine_id} 暂未配置运行环境，无法合成"))?;
+    if !deps_ready(spec) {
+        return Err(format!(
+            "「{}」尚未安装完成，请先在设置页安装运行时",
+            spec.label
+        ));
     }
-    if !crate::assets::detect_weights("index").0 || !crate::assets::has_onnx_weights("index") {
-        return Err(
-            "Index 的 ONNX 权重尚未就绪，请先在「引擎中心」下载 IndexTTS-2.5 ONNX 权重".into(),
-        );
+    // 用实际找到权重的目录（可能是规范位置，也可能是历史落点）
+    let (weights_ready, weights_path, _) = crate::assets::detect_weights(engine_id);
+    if !weights_ready || !crate::assets::has_onnx_weights(engine_id) {
+        return Err("ONNX 权重尚未就绪，请先在「引擎中心」下载对应权重".into());
     }
+    let model_dir = weights_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::assets::weights_dir(engine_id));
 
     let out_dir = outputs_dir();
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("创建输出目录失败：{e}"))?;
     let stamp = crate::assets::now_rfc3339().replace([':', '-'], "");
-    let out_path = out_dir.join(format!("tts-{stamp}.wav"));
+    let out_path = out_dir.join(format!("{engine_id}-{stamp}.wav"));
 
-    let cli = index_cli();
+    let cli = env_cli(spec);
     let mut cmd = if cli.is_file() {
         Command::new(cli)
     } else {
-        // 回退：用 venv 的 python 调模块（CLI 入口缺失时）
-        let mut c = Command::new(index_python());
-        c.arg("-m").arg("index_tts_2_5_onnx");
-        c
+        // 回退：用环境里的 python 调模块（CLI 入口缺失时）
+        let mut fallback = Command::new(env_python(spec));
+        fallback.arg("-m").arg(spec.module);
+        fallback
     };
     cmd.arg("synth")
         .arg("--ref")
@@ -723,7 +742,7 @@ pub async fn synthesize(
         .arg("--out")
         .arg(&out_path)
         .arg("--model-dir")
-        .arg(crate::assets::weights_dir("index"))
+        .arg(model_dir)
         .arg("--device")
         .arg("auto")
         .arg("--lang")
@@ -825,17 +844,57 @@ mod tests {
     fn runtime_paths_live_under_data_dir() {
         let root = crate::assets::app_data_dir();
         assert!(runtimes_root().starts_with(&root));
-        assert!(index_env_dir().starts_with(runtimes_root()));
+        assert!(envs_root().starts_with(runtimes_root()));
         assert!(outputs_dir().starts_with(root));
         assert_eq!(uv_exe().file_name().unwrap(), if cfg!(windows) { "uv.exe" } else { "uv" });
+        // 每个环境都隔离在 runtimes/envs/<id> 下
+        for spec in ENV_SPECS {
+            assert!(env_dir(spec).starts_with(envs_root()));
+        }
+    }
+
+    #[test]
+    fn env_specs_support_isolation_and_sharing() {
+        // 环境标识唯一 → 目录唯一 → 相同规格的引擎天然共用同一环境
+        let mut ids: Vec<&str> = ENV_SPECS.iter().map(|s| s.id).collect();
+        ids.sort();
+        let total = ids.len();
+        ids.dedup();
+        assert_eq!(total, ids.len(), "环境标识不能重复（决定目录唯一性）");
+
+        for spec in ENV_SPECS {
+            assert!(!spec.id.is_empty() && !spec.label.is_empty());
+            assert!(spec.python.starts_with('3'), "Python 版本应形如 3.x");
+            assert!(!spec.packages.is_empty(), "环境必须声明依赖");
+            assert!(!spec.engines.is_empty(), "环境必须声明使用它的引擎");
+            assert!(!spec.cli.is_empty() && !spec.module.is_empty());
+            for engine in spec.engines {
+                assert!(
+                    std::ptr::eq(spec_for_engine(engine).unwrap(), spec),
+                    "同一引擎只能挂一个环境（{engine}）"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn status_reports_unwired_engines_honestly() {
+        // 尚未接入推理链路的引擎：必须如实报"未就绪 + 没有环境"
+        for id in ["gsv", "breeze", "offline"] {
+            let s = status(id);
+            assert!(!s.ready, "{id} 尚未接入，不应报就绪");
+            assert!(s.env_id.is_none(), "{id} 不应有环境标识");
+            assert!(!s.note.is_empty(), "{id} 必须给出人话说明");
+        }
     }
 
     #[test]
     fn status_note_is_human_readable() {
         // 不依赖真实安装：只断言状态结构字段自洽、note 非空
-        let s = status();
+        let s = status("index");
         assert!(!s.note.is_empty(), "状态说明不能为空");
         assert_eq!(s.ready, s.uv_ready && s.python_ready && s.venv_ready && s.deps_ready && s.weights_ready);
+        assert_eq!(s.env_id.as_deref(), Some("onnx-tts-py310"));
         assert!(!s.runtime_dir.is_empty());
         assert!(!s.weights_dir.is_empty());
     }
@@ -855,7 +914,7 @@ mod tests {
         });
         let cancel = Arc::new(AtomicBool::new(false));
 
-        let st = install(cancel, ev).await.expect("安装应成功");
+        let st = install("index", cancel, ev).await.expect("安装应成功");
         assert!(st.uv_ready, "uv 应已就绪");
         assert!(st.python_ready, "自带 Python 应已就绪");
         assert!(st.venv_ready, "引擎环境应已就绪");
