@@ -24,6 +24,13 @@ windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_System_Re
 dirs = "7"
 # 权重下载：异步 HTTP（rustls 避免 Windows schannel / Linux openssl 依赖）
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "webpki-roots", "json"] }
-tokio = { version = "1", features = ["fs", "io-util"] }
+# fs/io-util：流式写盘；rt：分片与多文件并发任务
+tokio = { version = "1", features = ["fs", "io-util", "rt"] }
+# 下载完整性校验（SHA-256）
+sha2 = "0.10"
 # 原生"选择文件夹"对话框
 tauri-plugin-dialog = "2"
+
+[dev-dependencies]
+# 仅供测试使用：async 测试宏与多线程运行时（生产依赖不含 macros）
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "io-util"] }
