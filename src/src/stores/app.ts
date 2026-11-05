@@ -453,7 +453,8 @@ export const useAppStore = defineStore("app", () => {
         }
       });
       downloads.value[id] = { ...downloads.value[id], status: "done", percent: 100 };
-      await loadEngines(); // 权重状态变化，刷新引擎列表
+      // 权重状态变化会影响引擎列表与环境就绪状态，一起刷新
+      await Promise.all([loadEngines(), loadEngineEnv()]);
       return null;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

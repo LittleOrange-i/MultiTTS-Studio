@@ -70,14 +70,13 @@ function engineSizeText(id: string): string {
   return formatBytes(e.size_mb * 1024 * 1024);
 }
 
-/** 权重状态文案（真实扫描结果） */
+/** 权重状态文案（真实扫描结果；区分"有权重"与"推理可用"） */
 function weightsText(id: string): string {
   const e = store.engineOf(id as Platform);
-  if (!e) return "权重未下载";
-  if (!e.weights_installed) return "权重未下载";
-  return e.weights_size_mb !== null
-    ? `权重已下载 ${formatBytes(e.weights_size_mb * 1024 * 1024)}`
-    : "权重已下载";
+  if (!e) return "权重状态未知";
+  const size =
+    e.weights_size_mb !== null ? ` · ${formatBytes(e.weights_size_mb * 1024 * 1024)}` : "";
+  return `${e.weights_note}${size}`;
 }
 
 /** Index 运行时各项就绪情况（全部来自真实检测） */
@@ -366,6 +365,17 @@ function segClass(active: boolean) {
               >
                 {{ store.engineOf(p.id)!.detection }}
               </div>
+              <!-- 已有权重但推理用不了：明确告知并给出下载入口 -->
+              <div
+                v-if="
+                  store.engineOf(p.id)?.weights_installed &&
+                  !store.engineOf(p.id)?.inference_weights_ready
+                "
+                class="truncate text-2xs text-warning"
+                :title="store.engineOf(p.id)!.weights_note"
+              >
+                {{ store.engineOf(p.id)!.weights_note }} —— 点右侧按钮下载可用的 ONNX 权重
+              </div>
 
               <!-- 下载进度（真实字节/文件计数） -->
               <div v-if="dlOf(p.id).status === 'running'" class="mt-1.5 space-y-1">
@@ -390,15 +400,15 @@ function segClass(active: boolean) {
             </div>
 
             <div class="flex shrink-0 items-center gap-1.5">
-              <Badge :variant="store.engineOf(p.id)?.weights_installed ? 'success' : 'outline'">
-                {{ store.engineOf(p.id)?.weights_installed ? "权重已下载" : "权重未下载" }}
+              <Badge :variant="store.engineOf(p.id)?.inference_weights_ready ? 'success' : 'outline'">
+                {{ store.engineOf(p.id)?.inference_weights_ready ? "权重已就绪" : "权重未就绪" }}
               </Badge>
               <template v-if="dlOf(p.id).status === 'running'">
                 <Button size="sm" variant="outline" @click="askCancel(p.id, p.name)">
                   <X class="size-3.5" /> 取消
                 </Button>
               </template>
-              <template v-else-if="!store.engineOf(p.id)?.weights_installed">
+              <template v-else-if="!store.engineOf(p.id)?.inference_weights_ready">
                 <Button
                   size="sm"
                   variant="outline"
@@ -407,7 +417,13 @@ function segClass(active: boolean) {
                   @click="downloadEngine(p.id, p.name)"
                 >
                   <Download class="size-3.5" />
-                  {{ dlOf(p.id).status === "error" ? "重试" : "下载" }}
+                  {{
+                    dlOf(p.id).status === "error"
+                      ? "重试"
+                      : store.engineOf(p.id)?.weights_installed
+                        ? "重下 ONNX"
+                        : "下载"
+                  }}
                 </Button>
               </template>
             </div>

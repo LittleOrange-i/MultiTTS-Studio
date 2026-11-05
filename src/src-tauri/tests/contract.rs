@@ -59,11 +59,13 @@ fn engine_status_field_names_match_frontend() {
         size_mb: None, path: None, license: "MIT".into(),
         recommend_vram_gb: 6, detection: "x".into(),
         weights_installed: false, weights_path: None, weights_size_mb: None,
+        inference_weights_ready: false, weights_note: "权重未下载".into(),
     };
     let k = keys(&serde_json::to_value(&e).unwrap());
     for f in [
         "id", "installed", "running", "size_mb", "path", "license", "recommend_vram_gb",
-        "weights_installed", "weights_path", "weights_size_mb", "detection",
+        "weights_installed", "weights_path", "weights_size_mb",
+        "inference_weights_ready", "weights_note", "detection",
     ] {
         assert!(k.contains(&f.to_string()), "EngineStatus 缺少字段 {f}");
     }

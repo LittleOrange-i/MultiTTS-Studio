@@ -104,12 +104,16 @@ export interface EngineStatus {
   path: string | null;
   license: string;
   recommend_vram_gb: number;
-  /** 模型权重是否已下载（判定依据：models/<id>/.download_complete.json 存在） */
+  /** 模型权重是否已下载（任意格式，判定依据：完成标记存在） */
   weights_installed: boolean;
   /** 权重目录（目录不存在为 null） */
   weights_path: string | null;
   /** 权重完整下载后的占盘（MB），未下载为 null */
   weights_size_mb: number | null;
+  /** **推理可用**的权重是否就绪（ONNX 路线要求目录里真的有 .onnx 图） */
+  inference_weights_ready: boolean;
+  /** 权重情况的人话说明（如"已有权重但缺少 ONNX 图"） */
+  weights_note: string;
   /** 检测依据说明（人话，展示给用户"凭什么叫未安装"） */
   detection: string;
 }

@@ -66,3 +66,4 @@ analysis/*
 *_token*
 
 src/.screenshots/
+src/src-tauri/.target-verify/

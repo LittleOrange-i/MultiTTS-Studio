@@ -27,12 +27,18 @@ pub struct EngineStatus {
     pub license: String,
     /// 建议显存（GB）—— 性能建议值，非准入
     pub recommend_vram_gb: u32,
-    /// 模型权重是否已下载（判定依据：models/<id>/.download_complete.json 存在）
+    /// 模型权重是否已下载（判定依据：完成标记存在，任意格式）
     pub weights_installed: bool,
     /// 权重目录（目录不存在为 None）
     pub weights_path: Option<String>,
     /// 权重完整下载后的占盘（MB），未下载为 None
     pub weights_size_mb: Option<u64>,
+    /// **推理可用**的权重是否就绪：ONNX 路线要求目录里真的有 `.onnx` 图。
+    /// 与 `weights_installed` 区分开——否则用户下成 PyTorch 权重时会误以为"已就绪"
+    /// 而看不到下载入口。
+    pub inference_weights_ready: bool,
+    /// 权重情况的人话说明（如"检测到的是 PyTorch 权重"）
+    pub weights_note: String,
     /// 检测方式说明（诚实告知用户"依据什么判断"）
     pub detection: String,
 }
@@ -44,6 +50,8 @@ struct EngineSpec {
     dir_names: &'static [&'static str],
     license: &'static str,
     recommend_vram_gb: u32,
+    /// 该引擎的推理路线是否依赖 ONNX 图（决定"权重是否可用"的判定标准）
+    requires_onnx_weights: bool,
 }
 
 const ENGINE_SPECS: &[EngineSpec] = &[
@@ -52,12 +60,15 @@ const ENGINE_SPECS: &[EngineSpec] = &[
         dir_names: &["sherpa-onnx", "offline", "sherpa"],
         license: "MIT",
         recommend_vram_gb: 6,
+        // sherpa-onnx 的 VITS 就是 ONNX 模型
+        requires_onnx_weights: true,
     },
     EngineSpec {
         id: "gsv",
         dir_names: &["gpt-sovits", "gpt_sovits", "gsv"],
         license: "MIT",
         recommend_vram_gb: 6,
+        requires_onnx_weights: false,
     },
     EngineSpec {
         id: "index",
@@ -65,12 +76,15 @@ const ENGINE_SPECS: &[EngineSpec] = &[
         dir_names: &["index", "indextts", "index-tts", "index_tts"],
         license: "Bilibili Model License",
         recommend_vram_gb: 6,
+        // 本应用用 ONNX Runtime 跑 IndexTTS-2.5
+        requires_onnx_weights: true,
     },
     EngineSpec {
         id: "breeze",
         dir_names: &["breeze-tts", "breezetts", "breeze"],
         license: "仅限研究与非商业用途",
         recommend_vram_gb: 12,
+        requires_onnx_weights: false,
     },
 ];
 
@@ -206,10 +220,22 @@ pub fn dir_size_mb(path: &Path, depth: u8) -> Option<u64> {
 fn detect_engine(spec: &EngineSpec) -> EngineStatus {
     let root = engines_root();
     let (weights_installed, weights_path, weights_size_mb) = detect_weights(spec.id);
-    let weights_note = if weights_installed {
-        "权重已下载"
+
+    // ONNX 推理路线要求权重目录里真的有 .onnx 图；否则"已下载"并不代表"能推理"
+    let onnx_present = has_onnx_weights(spec.id);
+    let inference_weights_ready = if spec.requires_onnx_weights {
+        weights_installed && onnx_present
     } else {
-        "权重未下载"
+        weights_installed
+    };
+    let weights_note = if !weights_installed {
+        "权重未下载".to_string()
+    } else if spec.requires_onnx_weights && !onnx_present {
+        "已有权重但缺少 ONNX 图（可能下成了 PyTorch 权重），需重新下载 ONNX 权重".to_string()
+    } else if spec.requires_onnx_weights {
+        "ONNX 权重已就绪".to_string()
+    } else {
+        "权重已下载".to_string()
     };
 
     for dir_name in spec.dir_names {
@@ -231,6 +257,8 @@ fn detect_engine(spec: &EngineSpec) -> EngineStatus {
                     weights_installed,
                     weights_path,
                     weights_size_mb,
+                    inference_weights_ready,
+                    weights_note: weights_note.clone(),
                     detection: format!("检测到引擎目录 engines/{dir_name}；{weights_note}"),
                 };
             }
@@ -248,6 +276,8 @@ fn detect_engine(spec: &EngineSpec) -> EngineStatus {
         weights_installed,
         weights_path,
         weights_size_mb,
+        inference_weights_ready,
+        weights_note: weights_note.clone(),
         detection: format!("未在 {} 下找到引擎目录；{weights_note}", root.to_string_lossy()),
     }
 }
