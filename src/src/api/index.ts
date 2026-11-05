@@ -151,6 +151,10 @@ export interface Settings {
   download_mirror: DownloadMirror;
   /** 取消/中断下载时是否保留已下载分片（默认 true，便于续传） */
   keep_partial_downloads: boolean;
+  /** 是否自动使用系统代理（环境变量 → Windows Internet 设置） */
+  use_system_proxy: boolean;
+  /** 手动代理地址（如 http://127.0.0.1:7890）；填写后优先于系统代理 */
+  proxy_url: string | null;
 }
 
 /** 当前镜像下某引擎的可下载状态 */
@@ -216,6 +220,8 @@ export interface EngineEnvInfo {
   label: string;
   python: string;
   packages: string[];
+  /** 官方源码仓库（源码安装路线的环境才有） */
+  source_repo: string | null;
   /** 共用该环境的引擎 */
   engines: string[];
   path: string;
@@ -265,6 +271,8 @@ export const EMPTY_SETTINGS: Settings = {
   data_dir: null,
   download_mirror: "modelscope",
   keep_partial_downloads: true,
+  use_system_proxy: true,
+  proxy_url: null,
 };
 
 /** 未检测到运行时时的占位：全部「未就绪」，不伪造任何"已安装" */
@@ -356,6 +364,19 @@ export function updateDownloadMirror(mirror: DownloadMirror): Promise<Settings |
 /** 设置"取消下载时是否保留已下载分片"的默认策略 */
 export function updateKeepPartialDownloads(keep: boolean): Promise<Settings | null> {
   return callStrict<Settings | null>("set_keep_partial_downloads", { keep }, null);
+}
+
+/** 设置网络代理（proxyUrl 为空 = 不使用手动代理，转用系统代理） */
+export function updateProxy(
+  proxyUrl: string | null,
+  useSystemProxy: boolean,
+): Promise<Settings | null> {
+  return callStrict<Settings | null>("set_proxy", { proxyUrl, useSystemProxy }, null);
+}
+
+/** 当前实际生效的代理地址（用于确认"有没有被代理到"） */
+export function fetchEffectiveProxy(): Promise<string | null> {
+  return call<string | null>("get_effective_proxy", undefined, null);
 }
 
 /** 当前镜像下的下载能力清单（只做本地判定，不联网） */

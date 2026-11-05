@@ -234,11 +234,18 @@ struct DlCtx {
 
 /// 构造 HTTP 客户端。
 /// 只设连接超时——整体 timeout 会误杀 GB 级大文件下载。
+/// 代理来自设置（手动 / 环境变量 / 系统代理），避免"开了代理却没被代理到"。
 fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .user_agent("MultiTTS-Studio/0.1 (Tauri desktop)")
         .connect_timeout(std::time::Duration::from_secs(30))
-        .pool_max_idle_per_host(MAX_CONNECTIONS)
+        .pool_max_idle_per_host(MAX_CONNECTIONS);
+    if let Some(proxy) = crate::settings::resolve_proxy() {
+        builder = builder.proxy(
+            reqwest::Proxy::all(&proxy).map_err(|e| format!("代理地址无效（{proxy}）：{e}"))?,
+        );
+    }
+    builder
         .build()
         .map_err(|e| format!("初始化下载客户端失败：{e}"))
 }

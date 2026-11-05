@@ -71,6 +71,13 @@ pub fn spec_by_id(env_id: &str) -> Option<&'static EnvSpec> {
 }
 /// PyPI 国内镜像（uv 两个环境变量都设，兼容新旧版本）
 const PYPI_MIRROR: &str = "https://pypi.tuna.tsinghua.edu.cn/simple";
+/// 自带 Python 下载源的国内代理（uv 用它替换 GitHub release 前缀）
+const PYTHON_MIRROR: &str =
+    "https://gh-proxy.org/https://github.com/astral-sh/python-build-standalone/releases/download";
+/// PyTorch CUDA wheel 国内镜像（实测 0.6s 响应，wheel 齐全）
+const TORCH_MIRROR_ALIYUN: &str = "https://mirrors.aliyun.com/pytorch-wheels/cu121/";
+/// PyTorch 官方 CUDA 索引（国内通常很慢，仅作兜底）
+const TORCH_INDEX_OFFICIAL: &str = "https://download.pytorch.org/whl/cu121/";
 /// uv 官方下载地址（Windows x86_64）
 const UV_URL: &str = "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip";
 /// uv 下载的国内代理（直连失败时回退）
@@ -191,6 +198,8 @@ pub struct EngineEnvInfo {
     pub label: String,
     pub python: String,
     pub packages: Vec<String>,
+    /// 官方源码仓库（源码安装路线的环境才有）
+    pub source_repo: Option<String>,
     /// 使用该环境的引擎（共用者）
     pub engines: Vec<String>,
     pub path: String,
@@ -364,6 +373,7 @@ pub fn list_envs() -> Vec<EngineEnvInfo> {
                 label: spec.label.to_string(),
                 python: spec.python.to_string(),
                 packages: spec.packages.iter().map(|s| s.to_string()).collect(),
+                source_repo: spec.source_repo.map(|s| s.to_string()),
                 engines: spec.engines.iter().map(|s| s.to_string()).collect(),
                 ready: venv_ready(spec) && deps_ready(spec),
                 size_mb: crate::assets::dir_size_mb(&path, 3),
@@ -405,6 +415,21 @@ fn migrate_legacy_env(engine_id: &str, spec: &EnvSpec) {
 // ============================================================
 // uv 下载与解压
 // ============================================================
+
+/// 构造带代理的 HTTP 客户端（代理来自设置/环境变量/系统代理）
+fn http_client() -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent("MultiTTS-Studio/0.1 (Tauri desktop)")
+        .connect_timeout(std::time::Duration::from_secs(30));
+    if let Some(proxy) = crate::settings::resolve_proxy() {
+        builder = builder.proxy(
+            reqwest::Proxy::all(&proxy).map_err(|e| format!("代理地址无效（{proxy}）：{e}"))?,
+        );
+    }
+    builder
+        .build()
+        .map_err(|e| format!("初始化下载客户端失败：{e}"))
+}
 
 /// 流式下载单个 URL 到文件（带字节进度与取消）
 async fn fetch_to_file(
@@ -466,11 +491,7 @@ async fn download_repo_zip(
     let Some(url) = spec.source_repo else {
         return Err("该环境没有配置源码仓库".into());
     };
-    let client = reqwest::Client::builder()
-        .user_agent("MultiTTS-Studio/0.1 (Tauri desktop)")
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("初始化下载客户端失败：{e}"))?;
+    let client = http_client()?;
 
     let dest = runtimes_root().join(format!("{}-src.zip", spec.id));
     if let Some(parent) = dest.parent() {
@@ -507,11 +528,7 @@ async fn download_repo_zip(
 
 /// 下载 uv 压缩包（带字节进度；直连失败自动走 gh-proxy 代理）
 async fn download_uv(cancel: &AtomicBool, on_event: &Channel<RuntimeEvent>) -> Result<PathBuf, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("MultiTTS-Studio/0.1 (Tauri desktop)")
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("初始化下载客户端失败：{e}"))?;
+    let client = http_client()?;
 
     let cache = runtimes_root();
     std::fs::create_dir_all(&cache).map_err(|e| format!("创建运行时目录失败：{e}"))?;
@@ -618,17 +635,92 @@ fn extract_uv(zip_path: &Path) -> Result<(), String> {
 // 环境安装（阻塞子进程）
 // ============================================================
 
-/// 给 uv 命令注入隔离环境变量（Python/缓存放进数据目录，走国内 PyPI 镜像）
+/// 给 uv 命令注入隔离环境变量（Python/缓存放进数据目录，走国内镜像；代理走进程环境）
 fn apply_uv_env(cmd: &mut Command) {
     cmd.env("UV_PYTHON_INSTALL_DIR", python_dir());
     cmd.env("UV_CACHE_DIR", uv_cache_dir());
     cmd.env("UV_DEFAULT_INDEX", PYPI_MIRROR);
     cmd.env("UV_INDEX_URL", PYPI_MIRROR);
     cmd.env("UV_HTTP_TIMEOUT", "120");
+    // 自带 Python 的下载源也走国内代理（GitHub 直连在国内常超时）
+    cmd.env("UV_PYTHON_INSTALL_MIRROR", PYTHON_MIRROR);
     // Windows 上避免硬链接跨盘失败
     cmd.env("UV_LINK_MODE", "copy");
     // 非交互，避免任何提示卡住安装
     cmd.env("UV_NO_PROGRESS", "1");
+    // 显式透传代理（进程环境已设置，这里再兜一层，确保子进程一定被代理到）
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        if let Ok(value) = std::env::var(key) {
+            cmd.env(key, value);
+        }
+    }
+}
+
+/// 安装 PyTorch：优先国内镜像（阿里云 pytorch-wheels），失败回退官方源。
+/// 这一步单独做，避免官方 pyproject 里的 CUDA 索引把国内网络卡死。
+fn install_pytorch(
+    python_arg: &str,
+    cancel: &AtomicBool,
+    on_event: &Channel<RuntimeEvent>,
+) -> Result<(), String> {
+    let gpu = has_nvidia_gpu();
+
+    if !gpu {
+        let _ = on_event.send(RuntimeEvent::Stage {
+            stage: "torch".into(),
+            message: "未检测到 NVIDIA 显卡：安装 CPU 版 PyTorch（推理会明显较慢）…".into(),
+        });
+        return run_uv(
+            &["pip", "install", "--python", python_arg, "torch", "torchaudio"],
+            cancel,
+            on_event,
+        );
+    }
+
+    // GPU：cu121。国内镜像优先，官方源兜底
+    let sources = [
+        ("阿里云镜像", TORCH_MIRROR_ALIYUN),
+        ("官方源", TORCH_INDEX_OFFICIAL),
+    ];
+    let mut last_err = String::new();
+    for (label, source) in sources {
+        let _ = on_event.send(RuntimeEvent::Stage {
+            stage: "torch".into(),
+            message: format!("正在安装 CUDA 版 PyTorch（{label}，约 2.5GB，可随时取消）…"),
+        });
+        let result = run_uv(
+            &[
+                "pip",
+                "install",
+                "--python",
+                python_arg,
+                "torch",
+                "torchaudio",
+                "--index-url",
+                PYPI_MIRROR,
+                "--find-links",
+                source,
+                "--upgrade",
+            ],
+            cancel,
+            on_event,
+        );
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if e.contains("已取消") {
+                    return Err(e);
+                }
+                last_err = e;
+                let _ = on_event.send(RuntimeEvent::Log {
+                    line: format!("{label}不可用（{last_err}），尝试备用源…"),
+                });
+            }
+        }
+    }
+    Err(format!(
+        "CUDA 版 PyTorch 安装失败：{last_err}。可在「设置 → 网络」里配置代理后重试"
+    ))
 }
 
 /// 跑一条 uv 命令，逐行回传日志；返回是否成功
@@ -738,9 +830,14 @@ fn setup_env(
         let python_arg = env_python(spec).to_string_lossy().to_string();
 
         if spec.source_repo.is_some() {
-            // 官方实现：源码安装（推理代码在仓库里），首次会拉取较多依赖
+            // 官方实现：源码安装（推理代码在仓库里）
             let src = src_dir(spec);
             let src_arg = src.to_string_lossy().to_string();
+
+            // 先单独装 PyTorch（国内镜像优先）：既避免官方 pyproject 触发境外
+            // CUDA 索引导致卡死，也保证装的是 CUDA 版而不是 CPU 版
+            install_pytorch(&python_arg, cancel, on_event)?;
+
             let _ = on_event.send(RuntimeEvent::Stage {
                 stage: "deps".into(),
                 message: format!(
@@ -753,35 +850,6 @@ fn setup_env(
                 cancel,
                 on_event,
             )?;
-
-            // 官方依赖默认解析到 CPU 版 PyTorch；有 N 卡则换成 CUDA 版
-            if has_nvidia_gpu() {
-                let _ = on_event.send(RuntimeEvent::Stage {
-                    stage: "torch".into(),
-                    message: "检测到 NVIDIA 显卡，正在安装 CUDA 版 PyTorch（约 2.5GB）…".into(),
-                });
-                run_uv(
-                    &[
-                        "pip",
-                        "install",
-                        "--python",
-                        &python_arg,
-                        "torch",
-                        "torchaudio",
-                        "--index-url",
-                        "https://download.pytorch.org/whl/cu121",
-                        "--extra-index-url",
-                        PYPI_MIRROR,
-                        "--upgrade",
-                    ],
-                    cancel,
-                    on_event,
-                )?;
-            } else {
-                let _ = on_event.send(RuntimeEvent::Log {
-                    line: "未检测到 NVIDIA 显卡：使用 CPU 版 PyTorch（推理会明显较慢）".into(),
-                });
-            }
 
             // 依赖装完后写入统一入口脚本（也是"就绪"的判据）
             write_entry_script(spec)?;
@@ -930,6 +998,15 @@ pub async fn install(
     // 早期版本把环境建在 runtimes/<engine_id>，先迁移避免重复下载
     migrate_legacy_env(engine_id, spec);
 
+    // 让"开了代理"真的生效：uv / Python 下载 / pip / 子进程统一继承
+    let proxy = crate::settings::apply_proxy_to_process();
+    let _ = on_event.send(RuntimeEvent::Log {
+        line: match &proxy {
+            Some(p) => format!("已启用代理：{p}"),
+            None => "未检测到代理，直连（优先国内镜像）".to_string(),
+        },
+    });
+
     let result = async {
         if !uv_ready() {
             let zip_path = download_uv(&cancel, &on_event).await?;
@@ -992,6 +1069,8 @@ pub async fn synthesize(
     if text.trim().is_empty() {
         return Err("合成文本不能为空".into());
     }
+    // 首次合成会下载辅助模型（w2v-bert / CAMPPlus 等），同样需要代理
+    let _ = crate::settings::apply_proxy_to_process();
     let ref_path = PathBuf::from(ref_audio.trim());
     if !ref_path.is_file() {
         return Err(format!("参考音频不存在：{}", ref_path.display()));
@@ -1171,9 +1250,16 @@ mod tests {
         for spec in ENV_SPECS {
             assert!(!spec.id.is_empty() && !spec.label.is_empty());
             assert!(spec.python.starts_with('3'), "Python 版本应形如 3.x");
-            assert!(!spec.packages.is_empty(), "环境必须声明依赖");
+            assert!(
+                !spec.packages.is_empty() || spec.source_repo.is_some(),
+                "环境必须声明依赖包或官方源码仓库"
+            );
             assert!(!spec.engines.is_empty(), "环境必须声明使用它的引擎");
-            assert!(!spec.cli.is_empty() && !spec.module.is_empty());
+            if spec.source_repo.is_some() {
+                assert!(spec.entry_script.is_some(), "源码仓库路线必须提供入口脚本");
+            } else {
+                assert!(!spec.cli.is_empty(), "非源码路线必须提供 CLI 入口名");
+            }
             for engine in spec.engines {
                 assert_eq!(
                     spec_for_engine(engine).map(|s| s.id),
@@ -1201,7 +1287,7 @@ mod tests {
         let s = status("index");
         assert!(!s.note.is_empty(), "状态说明不能为空");
         assert_eq!(s.ready, s.uv_ready && s.python_ready && s.venv_ready && s.deps_ready && s.weights_ready);
-        assert_eq!(s.env_id.as_deref(), Some("onnx-tts-py310"));
+        assert_eq!(s.env_id.as_deref(), Some("pytorch-tts-py310"));
         assert!(!s.runtime_dir.is_empty());
         assert!(!s.weights_dir.is_empty());
     }

@@ -14,6 +14,8 @@ import {
   fetchDownloadCatalog,
   updateDownloadMirror,
   updateKeepPartialDownloads,
+  updateProxy,
+  fetchEffectiveProxy,
   setDataDir as apiSetDataDir,
   downloadEngineWeights,
   cancelEngineDownload,
@@ -153,6 +155,8 @@ export const useAppStore = defineStore("app", () => {
   const legacyDataDir = ref<string | null>(null);
   /** 当前镜像下各引擎的可下载状态 */
   const catalog = ref<DownloadCatalogItem[]>([]);
+  /** 当前实际生效的代理（用于确认"有没有被代理到"） */
+  const effectiveProxy = ref<string | null>(null);
 
   // ── 引擎权重下载状态（进度条驱动）──
   const downloads = ref<Record<Platform, DownloadState>>({
@@ -414,6 +418,23 @@ export const useAppStore = defineStore("app", () => {
     if (next) settings.value = next;
   }
 
+  /** 刷新当前生效的代理 */
+  async function loadEffectiveProxy() {
+    effectiveProxy.value = await fetchEffectiveProxy();
+  }
+
+  /** 设置网络代理；返回 null 成功，否则错误文案 */
+  async function setProxy(proxyUrl: string | null, useSystemProxy: boolean): Promise<string | null> {
+    try {
+      const next = await updateProxy(proxyUrl, useSystemProxy);
+      if (next) settings.value = next;
+      await loadEffectiveProxy();
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+  }
+
   /** 切换数据目录（可选迁移旧数据）；成功后刷新所有与路径相关的数据 */
   async function changeDataDir(
     dir: string,
@@ -490,6 +511,7 @@ export const useAppStore = defineStore("app", () => {
       loadCatalog(),
       loadEngineEnv(),
       loadEngineEnvs(),
+      loadEffectiveProxy(),
     ]);
   }
 
@@ -545,6 +567,7 @@ export const useAppStore = defineStore("app", () => {
     catalog,
     downloads,
     catalogOf,
+    effectiveProxy,
     // 引擎运行环境
     engineEnvStatus,
     engineEnvs,
@@ -574,6 +597,8 @@ export const useAppStore = defineStore("app", () => {
     removeEnv,
     setMirror,
     setKeepPartial,
+    setProxy,
+    loadEffectiveProxy,
     changeDataDir,
     startDownload,
     cancelDownload,

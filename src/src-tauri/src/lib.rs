@@ -88,7 +88,24 @@ fn get_app_data_dir() -> String {
     assets::app_data_dir().to_string_lossy().to_string()
 }
 
-/// 读取应用设置（数据目录、下载镜像）。
+/// 设置网络代理（proxyUrl 为空 = 不使用手动代理，转用系统代理）
+#[tauri::command]
+fn set_proxy(proxy_url: Option<String>, use_system_proxy: bool) -> Result<Settings, String> {
+    settings::update_settings(|s| {
+        s.proxy_url = proxy_url
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        s.use_system_proxy = use_system_proxy;
+    })
+}
+
+/// 当前实际生效的代理地址（供 UI 确认"到底有没有被代理到"）
+#[tauri::command]
+fn get_effective_proxy() -> Option<String> {
+    settings::resolve_proxy()
+}
+
+/// 读取应用设置（数据目录、下载镜像、代理）。
 #[tauri::command]
 fn get_settings() -> Settings {
     settings::settings_snapshot()
@@ -289,6 +306,8 @@ pub fn run() {
             remove_voice,
             get_app_data_dir,
             get_settings,
+            set_proxy,
+            get_effective_proxy,
             set_download_mirror,
             get_default_data_dir,
             get_legacy_data_dir,

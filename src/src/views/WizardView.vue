@@ -429,7 +429,7 @@ const notImplementedWhy = computed(() => {
                     <Play class="size-3.5" /> {{ synthesizing ? "合成中…" : "开始合成" }}
                   </Button>
                   <span v-if="synthesizing" class="text-2xs text-muted-foreground">
-                    CPU 推理较慢（RTF≈3），请耐心等待
+                    首次合成要加载模型（约 10~60 秒），之后会快很多
                   </span>
                 </div>
 

@@ -70,6 +70,12 @@ pub struct Settings {
     /// 取消/中断下载时是否保留已下载分片（默认保留，便于下次续传）
     #[serde(default = "default_keep_partial")]
     pub keep_partial_downloads: bool,
+    /// 是否自动使用系统代理（环境变量 → Windows Internet 设置）
+    #[serde(default = "default_keep_partial")]
+    pub use_system_proxy: bool,
+    /// 手动代理地址（如 `http://127.0.0.1:7890`）；填写后优先于系统代理
+    #[serde(default)]
+    pub proxy_url: Option<String>,
 }
 
 /// 分片保留策略的默认值（缺字段的旧配置也按"保留"处理）
@@ -83,8 +89,107 @@ impl Default for Settings {
             data_dir: None,
             download_mirror: DownloadMirror::default(),
             keep_partial_downloads: default_keep_partial(),
+            use_system_proxy: true,
+            proxy_url: None,
         }
     }
+}
+
+// ============================================================
+// 代理解析（让"开了代理"真的生效）
+// ============================================================
+
+/// 解析当前生效的代理地址：手动填写 > 环境变量 > Windows 系统代理设置
+pub fn resolve_proxy() -> Option<String> {
+    let snapshot = settings_snapshot();
+
+    if let Some(url) = snapshot
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        return Some(normalize_proxy(url));
+    }
+
+    if !snapshot.use_system_proxy {
+        return None;
+    }
+
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(normalize_proxy(value));
+            }
+        }
+    }
+
+    system_proxy_from_registry()
+}
+
+/// 补全协议前缀（用户常只填 `127.0.0.1:7890`）
+fn normalize_proxy(raw: &str) -> String {
+    let value = raw.trim();
+    if value.contains("://") {
+        value.to_string()
+    } else {
+        format!("http://{value}")
+    }
+}
+
+/// Windows：读取 Internet 设置里的系统代理（大多数"代理软件"会写这里）
+fn system_proxy_from_registry() -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let output = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$p = Get-ItemProperty 'HKCU:/Software/Microsoft/Windows/CurrentVersion/Internet Settings'; \
+             if ($p.ProxyEnable -eq 1) { $p.ProxyServer }",
+        ])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    // 可能是 "127.0.0.1:7890"，也可能是 "http=127.0.0.1:7890;https=..." 形式
+    let server = text
+        .split(';')
+        .next()
+        .and_then(|part| part.split('=').next_back())
+        .unwrap_or(&text)
+        .trim();
+    if server.is_empty() {
+        None
+    } else {
+        Some(normalize_proxy(server))
+    }
+}
+
+/// 把解析到的代理写入进程环境变量。
+/// uv 与我们自己的 HTTP 客户端都遵循 `HTTP(S)_PROXY/ALL_PROXY`，
+/// 子进程（python）也会继承——这样"开了代理却没被代理到"就不会再发生。
+pub fn apply_proxy_to_process() -> Option<String> {
+    let proxy = resolve_proxy();
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        match &proxy {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+    proxy
 }
 
 // ============================================================

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { toast } from "vue-sonner";
 import { useAppStore, PLATFORMS, type Platform } from "@/stores/app";
 import {
@@ -16,11 +16,13 @@ import {
   Download,
   X,
   Box,
+  Globe,
   AlertTriangle,
 } from "lucide-vue-next";
 import Card from "@/components/ui/Card.vue";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
+import Input from "@/components/ui/Input.vue";
 import Skeleton from "@/components/ui/Skeleton.vue";
 import Progress from "@/components/ui/Progress.vue";
 import Dialog from "@/components/ui/Dialog.vue";
@@ -216,6 +218,37 @@ async function removeEnv(env: { id: string; label: string; engines: string[] }) 
   }
   const shared = env.engines.length > 1 ? `（${env.engines.length} 个引擎共用该环境，均会回到未就绪）` : "";
   toast.success(`已删除「${env.label}」${shared}`);
+}
+
+// ── 网络代理 ──
+const proxyDraft = ref("");
+const proxySaving = ref(false);
+
+/** 设置加载/变更后同步手动代理输入框 */
+watch(
+  () => store.settings.proxy_url,
+  (value) => {
+    proxyDraft.value = value ?? "";
+  },
+  { immediate: true },
+);
+
+/** 保存手动代理（留空 = 不使用手动代理） */
+async function saveProxy() {
+  proxySaving.value = true;
+  const err = await store.setProxy(
+    proxyDraft.value.trim() || null,
+    store.settings.use_system_proxy,
+  );
+  proxySaving.value = false;
+  if (err) toast.error(err);
+  else toast.success("代理设置已保存");
+}
+
+/** 切换"自动使用系统代理" */
+async function toggleSystemProxy() {
+  const err = await store.setProxy(store.settings.proxy_url, !store.settings.use_system_proxy);
+  if (err) toast.error(err);
 }
 
 /** 切换下载镜像 */
@@ -492,8 +525,15 @@ function segClass(active: boolean) {
                   </Badge>
                   <span class="text-2xs text-faint-foreground">Python {{ env.python }}</span>
                 </div>
-                <div class="truncate text-2xs text-faint-foreground" :title="env.packages.join(' + ')">
-                  依赖：{{ env.packages.join(" + ") }}
+                <div
+                  class="truncate text-2xs text-faint-foreground"
+                  :title="env.source_repo ?? env.packages.join(' + ')"
+                >
+                  {{
+                    env.source_repo
+                      ? `源码：${env.source_repo}`
+                      : `依赖：${env.packages.join(" + ")}`
+                  }}
                 </div>
                 <div class="text-2xs text-faint-foreground">
                   使用者：{{ env.engines.join("、") }}
@@ -529,7 +569,8 @@ function segClass(active: boolean) {
               <X class="size-3.5" /> 取消安装
             </Button>
             <span class="text-2xs text-faint-foreground">
-              安装内容：uv 组件 + 自带 Python 3.10 + onnxruntime（约 300MB）
+              安装内容：uv + 自带 Python 3.10 + 官方 IndexTTS 源码与依赖（有 N 卡会装 CUDA 版
+              PyTorch，约 2.5GB；包缓存共用不重复下载）
             </span>
           </div>
         </div>
