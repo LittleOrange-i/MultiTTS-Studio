@@ -27,6 +27,12 @@ pub struct EngineStatus {
     pub license: String,
     /// 建议显存（GB）—— 性能建议值，非准入
     pub recommend_vram_gb: u32,
+    /// 模型权重是否已下载（判定依据：models/<id>/.download_complete.json 存在）
+    pub weights_installed: bool,
+    /// 权重目录（目录不存在为 None）
+    pub weights_path: Option<String>,
+    /// 权重完整下载后的占盘（MB），未下载为 None
+    pub weights_size_mb: Option<u64>,
     /// 检测方式说明（诚实告知用户"依据什么判断"）
     pub detection: String,
 }
@@ -67,24 +73,43 @@ const ENGINE_SPECS: &[EngineSpec] = &[
     },
 ];
 
-/// 应用数据目录：`%APPDATA%/MultiTTS-Studio`（Windows）
-/// 或 `~/.local/share/MultiTTS-Studio`（Linux/macOS）
+/// 应用数据目录（用户在设置页可更改）。
+/// 默认：系统桌面下的 `MultiTTS-Studio`（见 `settings::default_data_dir`）。
 pub fn app_data_dir() -> PathBuf {
-    let base = if cfg!(windows) {
-        std::env::var("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("."))
-    } else {
-        std::env::var("HOME")
-            .map(|h| PathBuf::from(h).join(".local/share"))
-            .unwrap_or_else(|_| PathBuf::from("."))
-    };
-    base.join("MultiTTS-Studio")
+    crate::settings::resolve_data_dir()
 }
 
-/// 引擎安装根目录
+/// 引擎安装根目录（引擎代码包）
 fn engines_root() -> PathBuf {
     app_data_dir().join("engines")
+}
+
+/// 权重完成标记：存在即视为"权重已完整下载"。
+/// 用它而非"目录非空"作判据，避免下载中断留下的半包目录被误判为已下载。
+pub const WEIGHTS_COMPLETE_MARKER: &str = ".download_complete.json";
+
+/// 模型权重根目录（各家权重，与引擎代码包 engines/ 分离存放）
+pub fn models_root() -> PathBuf {
+    app_data_dir().join("models")
+}
+
+/// 某引擎的权重目录：`models/<engine_id>`
+pub fn weights_dir(engine_id: &str) -> PathBuf {
+    models_root().join(engine_id)
+}
+
+/// 探测权重状态：返回 (是否已下载, 目录路径, 占盘 MB)
+fn detect_weights(engine_id: &str) -> (bool, Option<String>, Option<u64>) {
+    let dir = weights_dir(engine_id);
+    let installed = dir.join(WEIGHTS_COMPLETE_MARKER).is_file();
+    let path = if dir.is_dir() {
+        Some(dir.to_string_lossy().to_string())
+    } else {
+        None
+    };
+    // 仅完整下载后才报体积，避免把半包体积当成"已占用"
+    let size_mb = if installed { dir_size_mb(&dir, 4) } else { None };
+    (installed, path, size_mb)
 }
 
 /// 递归求目录大小（MB）；目录不存在或超大时返回 None（限深度避免卡死）
@@ -109,9 +134,15 @@ fn dir_size_mb(path: &Path, depth: u8) -> Option<u64> {
     Some(total / 1024 / 1024)
 }
 
-/// 检测单个引擎的安装状态。
+/// 检测单个引擎的安装状态（引擎代码包 + 模型权重分别判定）。
 fn detect_engine(spec: &EngineSpec) -> EngineStatus {
     let root = engines_root();
+    let (weights_installed, weights_path, weights_size_mb) = detect_weights(spec.id);
+    let weights_note = if weights_installed {
+        "权重已下载"
+    } else {
+        "权重未下载"
+    };
 
     for dir_name in spec.dir_names {
         let candidate = root.join(dir_name);
@@ -129,7 +160,10 @@ fn detect_engine(spec: &EngineSpec) -> EngineStatus {
                     path: Some(candidate.to_string_lossy().to_string()),
                     license: spec.license.into(),
                     recommend_vram_gb: spec.recommend_vram_gb,
-                    detection: format!("检测到引擎目录 {}/{}", "engines", dir_name),
+                    weights_installed,
+                    weights_path,
+                    weights_size_mb,
+                    detection: format!("检测到引擎目录 engines/{dir_name}；{weights_note}"),
                 };
             }
         }
@@ -143,7 +177,10 @@ fn detect_engine(spec: &EngineSpec) -> EngineStatus {
         path: None,
         license: spec.license.into(),
         recommend_vram_gb: spec.recommend_vram_gb,
-        detection: format!("未在 {} 下找到引擎目录", root.to_string_lossy()),
+        weights_installed,
+        weights_path,
+        weights_size_mb,
+        detection: format!("未在 {} 下找到引擎目录；{weights_note}", root.to_string_lossy()),
     }
 }
 

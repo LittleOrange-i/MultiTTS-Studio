@@ -1,18 +1,27 @@
 //! Tauri 2 应用入口。
 //!
-//! 当前阶段承载「外壳 + 真实系统探测」能力：
+//! 当前阶段承载「外壳 + 真实系统探测 + 设置与引擎权重下载」能力：
 //! - 窗口控制（最小化/最大化/关闭）与主题同步由前端调用 `@tauri-apps/api/window`；
 //! - `hardware` 模块：真实 GPU/CPU/内存/磁盘检测（三级降级，检测不到就诚实返回未知）；
 //! - `assets` 模块：引擎安装状态检测、素材目录扫描、音色资产持久化；
+//! - `settings` 模块：数据目录与下载镜像的持久化、数据目录迁移；
+//! - `download` 模块：从镜像仓库（魔搭/HuggingFace/hf-mirror）流式下载引擎权重；
 //! - engine-manager / packager / device-bridge 等重型模块按《三引擎集成方案》后续接入。
 
 // 模块公开：供集成测试 / 自证示例 / 后续 Rust 内部模块直接调用；
 // 下方 `#[tauri::command]` 函数只是这些能力的 IPC 薄封装。
 pub mod assets;
+pub mod download;
 pub mod hardware;
+pub mod settings;
 
 use assets::{EngineStatus, MaterialItem, VoiceAsset};
+use download::{DownloadCatalogItem, DownloadEvent, DownloadTasks};
 use hardware::HardwareInfo;
+use settings::{MigrateEvent, Settings};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tauri::ipc::Channel;
 
 /// 采集完整硬件快照（GPU/CPU/内存/磁盘）。
 /// 前端启动时调用一次，之后按需刷新。
@@ -28,7 +37,7 @@ fn get_resource_usage() -> (f32, u64, u64) {
     hardware::collect_resource_usage()
 }
 
-/// 检测全部 TTS 引擎的安装状态（真实扫描引擎目录）。
+/// 检测全部 TTS 引擎的安装状态（真实扫描引擎目录与权重目录）。
 #[tauri::command]
 fn get_engine_status() -> Vec<EngineStatus> {
     assets::detect_all_engines()
@@ -65,14 +74,110 @@ fn remove_voice(id: String) -> Result<Vec<VoiceAsset>, String> {
 }
 
 /// 返回应用数据目录（供前端展示"文件都存这里"，也便于用户排查）。
+/// 该目录可在设置页更改，默认位于系统桌面下的 MultiTTS-Studio。
 #[tauri::command]
 fn get_app_data_dir() -> String {
     assets::app_data_dir().to_string_lossy().to_string()
 }
 
+/// 读取应用设置（数据目录、下载镜像）。
+#[tauri::command]
+fn get_settings() -> Settings {
+    settings::settings_snapshot()
+}
+
+/// 设置权重下载镜像（modelscope / huggingface / hf-mirror）。
+#[tauri::command]
+fn set_download_mirror(mirror: String) -> Result<Settings, String> {
+    let parsed = settings::DownloadMirror::parse(&mirror)?;
+    settings::update_settings(|s| s.download_mirror = parsed)
+}
+
+/// 默认数据目录（系统桌面下的 MultiTTS-Studio），供设置页展示"默认位置"。
+#[tauri::command]
+fn get_default_data_dir() -> String {
+    settings::default_data_dir().to_string_lossy().to_string()
+}
+
+/// 旧版本数据目录（存在且确有数据时返回），用于提示用户迁移已有数据。
+#[tauri::command]
+fn get_legacy_data_dir() -> Option<String> {
+    settings::legacy_data_dir().map(|p| p.to_string_lossy().to_string())
+}
+
+/// 切换数据目录（可选迁移旧数据），迁移过程通过 Channel 推送进度。
+#[tauri::command]
+async fn set_data_dir(
+    new_dir: String,
+    migrate: bool,
+    on_event: Channel<MigrateEvent>,
+) -> Result<Settings, String> {
+    // 复制 GB 级数据是阻塞操作，放到阻塞线程池，避免占用异步运行时
+    tauri::async_runtime::spawn_blocking(move || {
+        settings::set_data_dir(&new_dir, migrate, |ev| {
+            let _ = on_event.send(ev);
+        })
+    })
+    .await
+    .map_err(|e| format!("迁移任务执行失败：{e}"))?
+}
+
+/// 当前镜像下各引擎的可下载状态（只做本地映射表判定，不联网）。
+#[tauri::command]
+fn get_download_catalog() -> Vec<DownloadCatalogItem> {
+    download::catalog()
+}
+
+/// 下载某引擎的模型权重到 `数据目录/models/<engine_id>/`（带进度、可取消）。
+#[tauri::command]
+async fn download_engine_weights(
+    engine_id: String,
+    task_id: String,
+    on_event: Channel<DownloadEvent>,
+    tasks: tauri::State<'_, DownloadTasks>,
+) -> Result<(), String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = tasks
+            .0
+            .lock()
+            .map_err(|_| "下载任务表已损坏".to_string())?;
+        map.insert(task_id.clone(), cancel.clone());
+    }
+
+    let result = download::download_weights(&engine_id, cancel, on_event).await;
+
+    // 任务结束（无论成败）都要摘掉取消标志，避免任务表泄漏
+    if let Ok(mut map) = tasks.0.lock() {
+        map.remove(&task_id);
+    }
+    result
+}
+
+/// 取消进行中的下载任务。
+#[tauri::command]
+fn cancel_engine_download(
+    task_id: String,
+    tasks: tauri::State<'_, DownloadTasks>,
+) -> Result<(), String> {
+    let map = tasks
+        .0
+        .lock()
+        .map_err(|_| "下载任务表已损坏".to_string())?;
+    match map.get(&task_id) {
+        Some(flag) => {
+            flag.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+        None => Err("没有找到该下载任务（可能已结束）".into()),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(DownloadTasks::default())
         .invoke_handler(tauri::generate_handler![
             get_hardware_info,
             get_resource_usage,
@@ -82,6 +187,14 @@ pub fn run() {
             add_voice,
             remove_voice,
             get_app_data_dir,
+            get_settings,
+            set_download_mirror,
+            get_default_data_dir,
+            get_legacy_data_dir,
+            set_data_dir,
+            get_download_catalog,
+            download_engine_weights,
+            cancel_engine_download,
         ])
         .run(tauri::generate_context!())
         .expect("启动 MultiTTS Studio 失败");

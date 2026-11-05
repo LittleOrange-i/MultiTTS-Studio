@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { toast } from "vue-sonner";
-import { useAppStore, PLATFORMS } from "@/stores/app";
+import { useAppStore, PLATFORMS, type Platform } from "@/stores/app";
 import {
   HardDrive,
   Palette,
@@ -11,21 +11,42 @@ import {
   MemoryStick,
   MonitorSmartphone,
   FolderCog,
+  FolderOpen,
   RefreshCw,
+  Download,
+  X,
+  AlertTriangle,
 } from "lucide-vue-next";
 import Card from "@/components/ui/Card.vue";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Skeleton from "@/components/ui/Skeleton.vue";
+import Progress from "@/components/ui/Progress.vue";
+import Dialog from "@/components/ui/Dialog.vue";
 import LicenseBadge from "@/components/business/LicenseBadge.vue";
-import { formatBytes } from "@/api";
+import { formatBytes, isTauri, type DownloadMirror } from "@/api";
 import { cn } from "@/lib/utils";
 
-/** 设置页（v2.0）
- * 引擎卡片展示**真实**安装状态（Rust 扫描引擎目录）；
- * 新增"设备信息"卡片展示真实硬件（GPU/CPU/内存/磁盘/系统）；
- * 数据目录可查（便于用户放置引擎与查看落盘位置）。 */
+/** 设置页（v3.0）
+ * 引擎卡片展示**真实**安装状态与**权重下载状态**（Rust 扫描引擎目录与权重目录）；
+ * 下载镜像可切换（魔搭社区 / HuggingFace / hf-mirror）；
+ * 数据目录可在桌面端更改（默认系统桌面，改目录时可选择迁移旧数据）。 */
 const store = useAppStore();
+
+/** 下载镜像选项（默认魔搭社区，与 Rust DownloadMirror 对齐） */
+const MIRRORS: { id: DownloadMirror; label: string; hint: string }[] = [
+  { id: "modelscope", label: "魔搭社区", hint: "魔搭社区（国内直连 · 默认）" },
+  { id: "huggingface", label: "HuggingFace", hint: "HuggingFace 官方源（海外访问）" },
+  { id: "hf-mirror", label: "hf-mirror", hint: "HuggingFace 国内镜像（hf-mirror.com）" },
+];
+
+// ── 数据目录更改（二次确认 + 可选迁移）──
+const confirmOpen = ref(false);
+const pickedDir = ref("");
+const migrateOld = ref(true);
+const changing = ref(false);
+const migratePercent = ref(0);
+const migrateText = ref("");
 
 const engineLoading = computed(() => store.enginesState === "loading");
 
@@ -35,11 +56,21 @@ function licenseTypeOf(id: string, nonCommercial?: boolean) {
   return id === "gsv" || id === "offline" ? ("mit" as const) : ("bilibili" as const);
 }
 
-/** 引擎体积显示（真实扫描结果；未安装显示 "—"） */
+/** 引擎体积显示（真实扫描结果；未安装显示 "未安装"） */
 function engineSizeText(id: string): string {
-  const e = store.engineOf(id as any);
+  const e = store.engineOf(id as Platform);
   if (!e?.installed || e.size_mb === null) return "未安装";
   return formatBytes(e.size_mb * 1024 * 1024);
+}
+
+/** 权重状态文案（真实扫描结果） */
+function weightsText(id: string): string {
+  const e = store.engineOf(id as Platform);
+  if (!e) return "权重未下载";
+  if (!e.weights_installed) return "权重未下载";
+  return e.weights_size_mb !== null
+    ? `权重已下载 ${formatBytes(e.weights_size_mb * 1024 * 1024)}`
+    : "权重已下载";
 }
 
 /** 硬件摘要行 */
@@ -92,6 +123,115 @@ async function copyDir() {
     toast.error("复制失败，请手动选择复制");
   }
 }
+
+/** 某引擎的下载状态 */
+function dlOf(id: string) {
+  return store.downloads[id as Platform];
+}
+
+/** 该引擎在当前镜像下能否下载 */
+function canDownload(id: string): boolean {
+  return store.catalogOf(id as Platform)?.available ?? false;
+}
+
+/** 下载按钮提示（未收录原因等人话说明） */
+function downloadHint(id: string): string {
+  return store.catalogOf(id as Platform)?.note ?? "";
+}
+
+/** 下载引擎权重（进度由 store 维护） */
+async function downloadEngine(id: string, name: string) {
+  if (!canDownload(id)) {
+    toast.warning(downloadHint(id) || "当前镜像未收录该引擎，请切换镜像");
+    return;
+  }
+  const err = await store.startDownload(id as Platform);
+  if (err) toast.error(err);
+  else toast.success(`${name} 权重下载完成`);
+}
+
+/** 取消下载 */
+async function cancelEngine(id: string) {
+  await store.cancelDownload(id as Platform);
+}
+
+/** 切换下载镜像 */
+async function chooseMirror(mirror: DownloadMirror) {
+  if (store.settings.download_mirror === mirror) return;
+  try {
+    await store.setMirror(mirror);
+    toast.success("下载镜像已切换");
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : String(err));
+  }
+}
+
+/** 打开系统文件夹选择器（仅桌面端可用） */
+async function pickDir() {
+  if (!isTauri()) {
+    toast.error("仅在桌面应用中可更改数据目录");
+    return;
+  }
+  try {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({ directory: true, title: "选择数据目录" });
+    if (typeof picked !== "string") return; // 用户取消
+    pickedDir.value = picked;
+    migrateOld.value = true;
+    migratePercent.value = 0;
+    migrateText.value = "";
+    confirmOpen.value = true;
+  } catch (err) {
+    toast.error(`打开目录选择器失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** 确认更改目录（可选迁移旧数据） */
+async function confirmChangeDir() {
+  changing.value = true;
+  migratePercent.value = 0;
+  migrateText.value = "";
+  try {
+    await store.changeDataDir(pickedDir.value, migrateOld.value, (e) => {
+      if (e.kind === "scanning") {
+        migrateText.value = e.files_total ? `正在迁移 ${e.files_total} 个文件…` : "正在迁移…";
+      } else if (e.kind === "progress") {
+        migratePercent.value = e.percent;
+        migrateText.value = `已复制 ${e.files_done}/${e.files_total} 个文件`;
+      }
+    });
+    toast.success("数据目录已切换");
+    confirmOpen.value = false;
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : String(err));
+  } finally {
+    changing.value = false;
+  }
+}
+
+/** 把旧版本数据目录里的数据迁移到当前目录 */
+async function migrateLegacy() {
+  changing.value = true;
+  migratePercent.value = 0;
+  try {
+    await store.changeDataDir(store.appDataDir, true, (e) => {
+      if (e.kind === "progress") migratePercent.value = e.percent;
+    });
+    toast.success("旧数据已迁移到当前数据目录");
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : String(err));
+  } finally {
+    changing.value = false;
+  }
+}
+
+/** 镜像分段按钮样式（与主题分段保持一致） */
+function segClass(active: boolean) {
+  return cn(
+    "inline-flex h-6 items-center rounded-[var(--radius-chip)] px-2 text-xs transi-feedback focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring",
+    active ? "bg-card font-medium text-foreground" : "text-muted-foreground hover:text-foreground",
+  );
+}
 </script>
 
 <template>
@@ -107,12 +247,31 @@ async function copyDir() {
         </Button>
       </header>
 
-      <!-- 引擎中心（真实安装状态） -->
+      <!-- 引擎中心（真实安装状态 + 权重下载） -->
       <Card class="enter-stagger p-4" style="--stagger-i: 1">
         <div
-          class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
+          class="mb-3 flex items-center justify-between gap-3 border-b border-border pb-2.5"
         >
-          <HardDrive class="size-4 text-faint-foreground" /> 引擎中心
+          <div class="flex items-center gap-2 text-sm font-semibold text-foreground">
+            <HardDrive class="size-4 text-faint-foreground" /> 引擎中心
+          </div>
+          <!-- 权重下载镜像（默认魔搭社区） -->
+          <div class="flex items-center gap-1.5">
+            <span class="text-2xs text-muted-foreground">下载镜像</span>
+            <div
+              class="flex gap-0.5 rounded-[var(--radius-control)] border border-border-strong bg-muted p-0.5"
+            >
+              <button
+                v-for="m in MIRRORS"
+                :key="m.id"
+                :title="m.hint"
+                :class="segClass(store.settings.download_mirror === m.id)"
+                @click="chooseMirror(m.id)"
+              >
+                {{ m.label }}
+              </button>
+            </div>
+          </div>
         </div>
 
         <div v-if="engineLoading" class="space-y-2">
@@ -132,7 +291,8 @@ async function copyDir() {
                 <LicenseBadge :type="licenseTypeOf(p.id, p.licenseNote === 'non-commercial')" />
               </div>
               <div class="text-2xs text-muted-foreground">
-                建议 {{ p.recommendVram }}GB 显存 · {{ engineSizeText(p.id) }}
+                建议 {{ p.recommendVram }}GB 显存 · {{ engineSizeText(p.id) }} ·
+                {{ weightsText(p.id) }}
               </div>
               <!-- 检测依据（诚实告知判断标准） -->
               <div
@@ -142,9 +302,51 @@ async function copyDir() {
               >
                 {{ store.engineOf(p.id)!.detection }}
               </div>
+
+              <!-- 下载进度（真实字节/文件计数） -->
+              <div v-if="dlOf(p.id).status === 'running'" class="mt-1.5 space-y-1">
+                <Progress
+                  :model-value="dlOf(p.id).percent"
+                  :platform="p.id"
+                  status="running"
+                />
+                <div class="text-2xs text-muted-foreground tnum">
+                  {{ dlOf(p.id).filesDone }}/{{ dlOf(p.id).filesTotal }} 文件 ·
+                  {{ formatBytes(dlOf(p.id).bytesDone) }} /
+                  {{ formatBytes(dlOf(p.id).bytesTotal) }}
+                </div>
+              </div>
+              <div
+                v-else-if="dlOf(p.id).status === 'error'"
+                class="mt-1 truncate text-2xs text-destructive"
+                :title="dlOf(p.id).error"
+              >
+                下载失败：{{ dlOf(p.id).error }}
+              </div>
             </div>
-            <Badge v-if="store.engineOf(p.id)?.installed" variant="success">已安装</Badge>
-            <Badge v-else variant="secondary">未安装</Badge>
+
+            <div class="flex shrink-0 items-center gap-1.5">
+              <Badge :variant="store.engineOf(p.id)?.weights_installed ? 'success' : 'outline'">
+                {{ store.engineOf(p.id)?.weights_installed ? "权重已下载" : "权重未下载" }}
+              </Badge>
+              <template v-if="dlOf(p.id).status === 'running'">
+                <Button size="sm" variant="outline" @click="cancelEngine(p.id)">
+                  <X class="size-3.5" /> 取消
+                </Button>
+              </template>
+              <template v-else-if="!store.engineOf(p.id)?.weights_installed">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  :disabled="!canDownload(p.id)"
+                  :title="downloadHint(p.id)"
+                  @click="downloadEngine(p.id, p.name)"
+                >
+                  <Download class="size-3.5" />
+                  {{ dlOf(p.id).status === "error" ? "重试" : "下载" }}
+                </Button>
+              </template>
+            </div>
           </div>
         </div>
       </Card>
@@ -189,7 +391,7 @@ async function copyDir() {
         </div>
         <div class="space-y-2">
           <p class="text-xs text-muted-foreground">
-            素材、音色资产与引擎都存放在此目录，便于备份与迁移。
+            素材、音色资产、引擎与权重都存放在此目录，便于备份与迁移。
           </p>
           <div class="flex items-center gap-2">
             <code
@@ -201,6 +403,35 @@ async function copyDir() {
             <Button size="sm" variant="outline" :disabled="!store.appDataDir" @click="copyDir">
               复制
             </Button>
+            <Button size="sm" variant="outline" :disabled="!isTauri()" @click="pickDir">
+              <FolderOpen class="size-3.5" /> 更改目录
+            </Button>
+          </div>
+          <p
+            v-if="store.defaultDataDir"
+            class="truncate text-2xs text-faint-foreground"
+            :title="store.defaultDataDir"
+          >
+            默认位置：{{ store.defaultDataDir }}
+          </p>
+
+          <!-- 旧版本数据目录提示（避免升级后数据"静默失联"） -->
+          <div
+            v-if="store.legacyDataDir"
+            class="flex items-start gap-2 rounded-[var(--radius-control)] border border-warning-line bg-warning-soft px-2.5 py-2 text-2xs text-warning"
+          >
+            <AlertTriangle class="mt-0.5 size-3.5 shrink-0" />
+            <div class="min-w-0 flex-1 space-y-1.5">
+              <div class="truncate" :title="store.legacyDataDir">
+                检测到旧数据目录：{{ store.legacyDataDir }}
+              </div>
+              <div class="text-warning">
+                其中已有的引擎、素材与音色不会自动出现在当前目录。
+              </div>
+              <Button size="sm" variant="outline" :disabled="changing" @click="migrateLegacy">
+                迁移到当前目录
+              </Button>
+            </div>
           </div>
         </div>
       </Card>
@@ -217,16 +448,13 @@ async function copyDir() {
             <div class="text-sm text-foreground">主题</div>
             <div class="text-2xs text-muted-foreground">浅色为主推 · 暗色随时可切</div>
           </div>
-          <div class="flex gap-0.5 rounded-[var(--radius-control)] border border-border-strong bg-muted p-0.5">
+          <div
+            class="flex gap-0.5 rounded-[var(--radius-control)] border border-border-strong bg-muted p-0.5"
+          >
             <button
               v-for="t in ['dark', 'light'] as const"
               :key="t"
-              class="inline-flex h-6 items-center gap-1.5 rounded-[var(--radius-chip)] px-2.5 text-xs transi-feedback focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
-              :class="
-                store.theme === t
-                  ? 'bg-card font-medium text-foreground'
-                  : 'text-muted-foreground hover:text-foreground'
-              "
+              :class="segClass(store.theme === t)"
               @click="store.theme = t"
             >
               <Moon v-if="t === 'dark'" class="size-3.5" />
@@ -237,5 +465,44 @@ async function copyDir() {
         </div>
       </Card>
     </div>
+
+    <!-- 更改数据目录确认（默认迁移旧数据） -->
+    <Dialog
+      v-model="confirmOpen"
+      title="更改数据目录"
+      confirm-text="确认更改"
+      :loading="changing"
+      @confirm="confirmChangeDir"
+    >
+      <div class="space-y-3">
+        <p class="text-xs text-muted-foreground">将把数据目录切换到：</p>
+        <code
+          class="block truncate rounded-[var(--radius-control)] border border-border bg-muted px-2 py-1.5 text-2xs text-foreground"
+          :title="pickedDir"
+        >
+          {{ pickedDir }}
+        </code>
+        <div
+          class="flex gap-0.5 rounded-[var(--radius-control)] border border-border-strong bg-muted p-0.5"
+        >
+          <button :class="segClass(migrateOld)" @click="migrateOld = true">
+            迁移旧数据（推荐）
+          </button>
+          <button :class="segClass(!migrateOld)" @click="migrateOld = false">
+            仅切换不迁移
+          </button>
+        </div>
+        <p v-if="migrateOld" class="text-2xs text-muted-foreground">
+          将把当前数据目录的全部内容复制到新目录，视体积可能需要数分钟，期间请勿关闭应用。
+        </p>
+        <p v-else class="text-2xs text-warning">
+          新目录将为空：引擎、素材与音色都不会出现在这里（旧数据仍保留在原处）。
+        </p>
+        <div v-if="changing" class="space-y-1">
+          <Progress :model-value="migratePercent" status="running" />
+          <div class="text-2xs text-muted-foreground">{{ migrateText || "正在准备…" }}</div>
+        </div>
+      </div>
+    </Dialog>
   </main>
 </template>

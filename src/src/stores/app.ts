@@ -7,13 +7,26 @@ import {
   fetchVoices,
   fetchResourceUsage,
   fetchAppDataDir,
+  fetchSettings,
+  fetchDefaultDataDir,
+  fetchLegacyDataDir,
+  fetchDownloadCatalog,
+  updateDownloadMirror,
+  setDataDir as apiSetDataDir,
+  downloadEngineWeights,
+  cancelEngineDownload,
   createVoice,
   deleteVoice,
   EMPTY_HARDWARE,
+  EMPTY_SETTINGS,
   type HardwareInfo,
   type EngineStatus,
   type MaterialItem,
   type VoiceAsset,
+  type Settings,
+  type DownloadMirror,
+  type DownloadCatalogItem,
+  type MigrateEvent,
 } from "@/api";
 
 /** 平台类型（三平台适配架构：项目级单平台锁定） */
@@ -57,6 +70,29 @@ export const PLATFORMS: PlatformMeta[] = [
 /** 数据加载状态（供 UI 区分"加载中 / 已加载 / 不可用"） */
 export type LoadState = "idle" | "loading" | "ready" | "unavailable";
 
+/** 单个引擎的权重下载状态（驱动进度条与按钮） */
+export interface DownloadState {
+  status: "idle" | "running" | "done" | "error";
+  percent: number;
+  filesDone: number;
+  filesTotal: number;
+  bytesDone: number;
+  bytesTotal: number;
+  error: string;
+}
+
+function emptyDownload(): DownloadState {
+  return {
+    status: "idle",
+    percent: 0,
+    filesDone: 0,
+    filesTotal: 0,
+    bytesDone: 0,
+    bytesTotal: 0,
+    error: "",
+  };
+}
+
 /**
  * 应用全局状态。
  *
@@ -98,6 +134,30 @@ export const useAppStore = defineStore("app", () => {
   // ── 音色资产（真实落盘读取）──
   const voices = ref<VoiceAsset[]>([]);
   const voicesState = ref<LoadState>("idle");
+
+  // ── 应用设置（数据目录 + 下载镜像）──
+  const settings = ref<Settings>({ ...EMPTY_SETTINGS });
+  /** 默认数据目录（桌面/MultiTTS-Studio），供设置页展示 */
+  const defaultDataDir = ref("");
+  /** 旧版本数据目录（存在且有数据时非空），用于提示迁移 */
+  const legacyDataDir = ref<string | null>(null);
+  /** 当前镜像下各引擎的可下载状态 */
+  const catalog = ref<DownloadCatalogItem[]>([]);
+
+  // ── 引擎权重下载状态（进度条驱动）──
+  const downloads = ref<Record<Platform, DownloadState>>({
+    offline: emptyDownload(),
+    gsv: emptyDownload(),
+    index: emptyDownload(),
+    breeze: emptyDownload(),
+  });
+  /** 各引擎当前下载任务 id（供取消） */
+  const downloadTaskIds = ref<Record<Platform, string>>({
+    offline: "",
+    gsv: "",
+    index: "",
+    breeze: "",
+  });
 
   // ── 训练状态（由后续 aggregator_svc 推送；无训练时不活跃）──
   const training = ref({
@@ -212,6 +272,98 @@ export const useAppStore = defineStore("app", () => {
     appDataDir.value = await fetchAppDataDir();
   }
 
+  /** 加载应用设置与默认/旧数据目录信息 */
+  async function loadSettings() {
+    const [s, def, legacy] = await Promise.all([
+      fetchSettings(),
+      fetchDefaultDataDir(),
+      fetchLegacyDataDir(),
+    ]);
+    settings.value = s;
+    defaultDataDir.value = def;
+    legacyDataDir.value = legacy;
+  }
+
+  /** 加载当前镜像下的下载清单 */
+  async function loadCatalog() {
+    catalog.value = await fetchDownloadCatalog();
+  }
+
+  /** 某引擎在当前镜像下的可下载信息 */
+  function catalogOf(id: Platform): DownloadCatalogItem | undefined {
+    return catalog.value.find((c) => c.engine_id === id);
+  }
+
+  /** 切换权重下载镜像（镜像变了，可下载清单随之变化） */
+  async function setMirror(mirror: DownloadMirror) {
+    const next = await updateDownloadMirror(mirror);
+    if (next) settings.value = next;
+    await loadCatalog();
+  }
+
+  /** 切换数据目录（可选迁移旧数据）；成功后刷新所有与路径相关的数据 */
+  async function changeDataDir(
+    dir: string,
+    migrate: boolean,
+    onEvent?: (e: MigrateEvent) => void,
+  ) {
+    settings.value = await apiSetDataDir(dir, migrate, onEvent);
+    // 路径全变：引擎、素材、音色、数据目录展示都要重取
+    await Promise.all([loadAppDataDir(), loadEngines(), loadMaterials(), loadVoices()]);
+    await loadSettings();
+  }
+
+  /** 下载某引擎权重；返回 null 表示成功（含用户取消），否则为错误文案 */
+  async function startDownload(id: Platform): Promise<string | null> {
+    const taskId = `${id}-${Date.now()}`;
+    downloadTaskIds.value[id] = taskId;
+    downloads.value[id] = { ...emptyDownload(), status: "running" };
+
+    try {
+      await downloadEngineWeights(id, taskId, (e) => {
+        const d = downloads.value[id];
+        if (e.kind === "started") {
+          d.filesTotal = e.files_total;
+          d.bytesTotal = e.bytes_total;
+        } else if (e.kind === "progress") {
+          d.percent = e.percent;
+          d.filesDone = e.files_done;
+          d.filesTotal = e.files_total;
+          d.bytesDone = e.bytes_done;
+          d.bytesTotal = e.bytes_total;
+        } else if (e.kind === "finished") {
+          d.status = "done";
+          d.percent = 100;
+        } else if (e.kind === "error") {
+          d.status = "error";
+          d.error = e.message;
+        }
+      });
+      downloads.value[id] = { ...downloads.value[id], status: "done", percent: 100 };
+      await loadEngines(); // 权重状态变化，刷新引擎列表
+      return null;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      // 用户主动取消不算失败：回到未下载状态
+      if (message.includes("已取消")) {
+        downloads.value[id] = emptyDownload();
+        await loadEngines();
+        return null;
+      }
+      downloads.value[id] = { ...downloads.value[id], status: "error", error: message };
+      return message;
+    } finally {
+      downloadTaskIds.value[id] = "";
+    }
+  }
+
+  /** 取消某引擎正在进行的下载 */
+  async function cancelDownload(id: Platform) {
+    const taskId = downloadTaskIds.value[id];
+    if (!taskId) return;
+    await cancelEngineDownload(taskId);
+  }
+
   /** 首次启动总加载 */
   async function bootstrap() {
     await Promise.all([
@@ -220,6 +372,8 @@ export const useAppStore = defineStore("app", () => {
       loadMaterials(),
       loadVoices(),
       loadAppDataDir(),
+      loadSettings(),
+      loadCatalog(),
     ]);
   }
 
@@ -268,6 +422,13 @@ export const useAppStore = defineStore("app", () => {
     // 音色
     voices,
     voicesState,
+    // 设置与下载
+    settings,
+    defaultDataDir,
+    legacyDataDir,
+    catalog,
+    downloads,
+    catalogOf,
     // 训练 / 命令面板
     training,
     cmdkOpen,
@@ -280,6 +441,12 @@ export const useAppStore = defineStore("app", () => {
     loadMaterials,
     loadVoices,
     loadAppDataDir,
+    loadSettings,
+    loadCatalog,
+    setMirror,
+    changeDataDir,
+    startDownload,
+    cancelDownload,
     bootstrap,
     addVoice,
     removeVoice,

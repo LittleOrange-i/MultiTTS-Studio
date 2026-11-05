@@ -58,11 +58,49 @@ fn engine_status_field_names_match_frontend() {
         id: "gsv".into(), installed: false, running: false,
         size_mb: None, path: None, license: "MIT".into(),
         recommend_vram_gb: 6, detection: "x".into(),
+        weights_installed: false, weights_path: None, weights_size_mb: None,
     };
     let k = keys(&serde_json::to_value(&e).unwrap());
-    for f in ["id", "installed", "running", "size_mb", "path", "license", "recommend_vram_gb", "detection"] {
+    for f in [
+        "id", "installed", "running", "size_mb", "path", "license", "recommend_vram_gb",
+        "weights_installed", "weights_path", "weights_size_mb", "detection",
+    ] {
         assert!(k.contains(&f.to_string()), "EngineStatus 缺少字段 {f}");
     }
+}
+
+#[test]
+fn settings_field_names_match_frontend() {
+    // 前端 src/api/index.ts Settings 期望的字段与镜像取值
+    let s = multitts_studio_lib::settings::Settings {
+        data_dir: None,
+        download_mirror: multitts_studio_lib::settings::DownloadMirror::Modelscope,
+    };
+    let j = serde_json::to_value(&s).unwrap();
+    let k = keys(&j);
+    for f in ["data_dir", "download_mirror"] {
+        assert!(k.contains(&f.to_string()), "Settings 缺少字段 {f}（实际：{k:?}）");
+    }
+    assert_eq!(j["download_mirror"], "modelscope", "镜像标识应为 kebab-case");
+    assert_eq!(
+        serde_json::to_value(multitts_studio_lib::settings::DownloadMirror::HfMirror).unwrap(),
+        "hf-mirror"
+    );
+}
+
+#[test]
+fn download_event_tag_is_kind() {
+    // 前端按 kind 判别下载事件类型
+    let ev = multitts_studio_lib::download::DownloadEvent::Started {
+        engine_id: "index".into(),
+        files_total: 3,
+        bytes_total: 10,
+    };
+    let j = serde_json::to_value(&ev).unwrap();
+    assert_eq!(j["kind"], "started");
+    assert_eq!(j["engine_id"], "index");
+    assert_eq!(j["files_total"], 3);
+    assert_eq!(j["bytes_total"], 10);
 }
 
 #[test]

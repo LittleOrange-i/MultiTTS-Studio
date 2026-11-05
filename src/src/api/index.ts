@@ -38,6 +38,34 @@ async function call<T>(
   }
 }
 
+/**
+ * 严格调用：Tauri 态下失败直接抛出，供「下载 / 迁移」这类
+ * 必须让用户看到真实错误（如"该镜像未收录"）的场景使用。
+ * 浏览器态仍返回 fallback —— 与 `call()` 的降级约定保持一致。
+ */
+async function callStrict<T>(
+  cmd: string,
+  args: Record<string, unknown> | undefined,
+  fallback: T,
+): Promise<T> {
+  const invoke = await getInvoke();
+  if (!invoke) return fallback;
+  return await invoke<T>(cmd, args);
+}
+
+/**
+ * 动态构造 Tauri Channel（进度推送用）。
+ * Channel 是命令参数，走 invoke 通道，无需 event 插件或额外权限；
+ * 浏览器态返回 undefined，命令退化为无进度回调。
+ */
+async function makeChannel<T>(onMessage: (msg: T) => void): Promise<unknown> {
+  if (!isTauri()) return undefined;
+  const { Channel } = await import("@tauri-apps/api/core");
+  const channel = new Channel<T>();
+  channel.onmessage = onMessage;
+  return channel;
+}
+
 // ============================================================
 // 类型定义（与 Rust serde 结构对齐）
 // ============================================================
@@ -76,6 +104,12 @@ export interface EngineStatus {
   path: string | null;
   license: string;
   recommend_vram_gb: number;
+  /** 模型权重是否已下载（判定依据：models/<id>/.download_complete.json 存在） */
+  weights_installed: boolean;
+  /** 权重目录（目录不存在为 null） */
+  weights_path: string | null;
+  /** 权重完整下载后的占盘（MB），未下载为 null */
+  weights_size_mb: number | null;
   /** 检测依据说明（人话，展示给用户"凭什么叫未安装"） */
   detection: string;
 }
@@ -103,6 +137,54 @@ export interface VoiceAsset {
   avatar: string | null;
 }
 
+/** 权重下载镜像（与 Rust DownloadMirror 的 kebab-case 序列化对齐） */
+export type DownloadMirror = "modelscope" | "huggingface" | "hf-mirror";
+
+/** 应用设置（数据目录 + 下载镜像） */
+export interface Settings {
+  /** 自定义数据目录；null = 使用默认（桌面/MultiTTS-Studio） */
+  data_dir: string | null;
+  download_mirror: DownloadMirror;
+}
+
+/** 当前镜像下某引擎的可下载状态 */
+export interface DownloadCatalogItem {
+  engine_id: string;
+  mirror: string;
+  available: boolean;
+  repo: string | null;
+  note: string;
+}
+
+/** 权重下载进度事件（按 kind 判别） */
+export type DownloadEvent =
+  | { kind: "started"; engine_id: string; files_total: number; bytes_total: number }
+  | { kind: "file_start"; path: string; index: number; files_total: number }
+  | {
+      kind: "progress";
+      bytes_done: number;
+      bytes_total: number;
+      files_done: number;
+      files_total: number;
+      percent: number;
+    }
+  | { kind: "file_done"; path: string; skipped: boolean }
+  | { kind: "finished"; engine_id: string }
+  | { kind: "error"; message: string };
+
+/** 数据目录迁移进度事件（按 kind 判别） */
+export type MigrateEvent =
+  | { kind: "scanning"; files_total: number; bytes_total: number }
+  | {
+      kind: "progress";
+      bytes_done: number;
+      bytes_total: number;
+      files_done: number;
+      files_total: number;
+      percent: number;
+    }
+  | { kind: "finished" };
+
 // ============================================================
 // 浏览器态的空值（语义为"未检测到"，非 mock 数据）
 // ============================================================
@@ -120,6 +202,12 @@ export const EMPTY_HARDWARE: HardwareInfo = {
   disk_total_gb: null,
   os_name: "",
   os_version: "",
+};
+
+/** 未读到设置时的默认值（与 Rust `Settings::default()` 对齐） */
+export const EMPTY_SETTINGS: Settings = {
+  data_dir: null,
+  download_mirror: "modelscope",
 };
 
 // ============================================================
@@ -164,6 +252,56 @@ export function deleteVoice(id: string): Promise<VoiceAsset[]> {
 /** 应用数据目录（展示"文件存哪儿"） */
 export function fetchAppDataDir(): Promise<string> {
   return call<string>("get_app_data_dir", undefined, "");
+}
+
+/** 默认数据目录（桌面/MultiTTS-Studio），供设置页展示"默认位置" */
+export function fetchDefaultDataDir(): Promise<string> {
+  return call<string>("get_default_data_dir", undefined, "");
+}
+
+/** 旧版本数据目录（存在且有数据时返回），用于提示迁移 */
+export function fetchLegacyDataDir(): Promise<string | null> {
+  return call<string | null>("get_legacy_data_dir", undefined, null);
+}
+
+/** 读取应用设置（数据目录 + 下载镜像） */
+export function fetchSettings(): Promise<Settings> {
+  return call<Settings>("get_settings", undefined, EMPTY_SETTINGS);
+}
+
+/** 设置权重下载镜像（失败抛出真实原因） */
+export function updateDownloadMirror(mirror: DownloadMirror): Promise<Settings | null> {
+  return callStrict<Settings | null>("set_download_mirror", { mirror }, null);
+}
+
+/** 当前镜像下的下载能力清单（只做本地判定，不联网） */
+export function fetchDownloadCatalog(): Promise<DownloadCatalogItem[]> {
+  return call<DownloadCatalogItem[]>("get_download_catalog", undefined, []);
+}
+
+/** 切换数据目录（可选迁移旧数据）；迁移进度通过回调推送，失败抛出真实原因 */
+export async function setDataDir(
+  newDir: string,
+  migrate: boolean,
+  onEvent?: (e: MigrateEvent) => void,
+): Promise<Settings> {
+  const channel = await makeChannel<MigrateEvent>((e) => onEvent?.(e));
+  return callStrict<Settings>("set_data_dir", { newDir, migrate, onEvent: channel }, EMPTY_SETTINGS);
+}
+
+/** 下载某引擎权重；进度通过回调推送，失败抛出真实原因（如"该镜像未收录"） */
+export async function downloadEngineWeights(
+  engineId: string,
+  taskId: string,
+  onEvent: (e: DownloadEvent) => void,
+): Promise<void> {
+  const channel = await makeChannel<DownloadEvent>(onEvent);
+  await callStrict<null>("download_engine_weights", { engineId, taskId, onEvent: channel }, null);
+}
+
+/** 取消进行中的下载任务（失败可忽略：任务可能已结束） */
+export async function cancelEngineDownload(taskId: string): Promise<void> {
+  await call<null>("cancel_engine_download", { taskId }, null);
 }
 
 // ============================================================
