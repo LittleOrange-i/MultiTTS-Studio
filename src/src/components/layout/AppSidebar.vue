@@ -101,7 +101,12 @@ const engineSummary = computed(() => {
     </div>
 
     <!-- 导航（TDesign：菜单项高 36px、圆角 3px、激活项 primary-light 底） -->
-    <nav class="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-2 pb-1" aria-label="主导航">
+    <!-- overflow-x-hidden：仅声明 overflow-y-auto 时 overflow-x 会被计算为 auto，
+         导致导航项右侧的 Tooltip 气泡撑出横向可滚动区域、在侧栏底部出现水平滚动条 -->
+    <nav
+      class="flex min-h-0 flex-1 flex-col gap-0.5 overflow-x-hidden overflow-y-auto px-2 pb-1"
+      aria-label="主导航"
+    >
       <!-- Tooltip 用 block 撑满（否则 <a> 坍缩为内容宽，选中底色不铺满整行） -->
       <Tooltip
         v-for="item in nav"
