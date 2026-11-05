@@ -187,8 +187,9 @@ export type MigrateEvent =
     }
   | { kind: "finished" };
 
-/** Index 引擎运行时状态（全部来自真实文件检测） */
-export interface IndexRuntimeStatus {
+/** 某引擎的运行时状态（全部来自真实文件检测） */
+export interface EngineEnvStatus {
+  engine_id: string;
   /** 是否全部就绪（可开始合成） */
   ready: boolean;
   uv_ready: boolean;
@@ -196,9 +197,26 @@ export interface IndexRuntimeStatus {
   venv_ready: boolean;
   deps_ready: boolean;
   weights_ready: boolean;
+  /** 使用的环境标识（未接入的引擎为 null） */
+  env_id: string | null;
+  env_label: string | null;
+  env_dir: string;
   runtime_dir: string;
   weights_dir: string;
   note: string;
+}
+
+/** 单个引擎环境（隔离与共用情况） */
+export interface EngineEnvInfo {
+  id: string;
+  label: string;
+  python: string;
+  packages: string[];
+  /** 共用该环境的引擎 */
+  engines: string[];
+  path: string;
+  ready: boolean;
+  size_mb: number | null;
 }
 
 /** 运行时安装进度事件（按 kind 判别） */
@@ -246,13 +264,17 @@ export const EMPTY_SETTINGS: Settings = {
 };
 
 /** 未检测到运行时时的占位：全部「未就绪」，不伪造任何"已安装" */
-export const EMPTY_RUNTIME_STATUS: IndexRuntimeStatus = {
+export const EMPTY_ENV_STATUS: EngineEnvStatus = {
+  engine_id: "",
   ready: false,
   uv_ready: false,
   python_ready: false,
   venv_ready: false,
   deps_ready: false,
   weights_ready: false,
+  env_id: null,
+  env_label: null,
+  env_dir: "",
   runtime_dir: "",
   weights_dir: "",
   note: "",
@@ -365,34 +387,54 @@ export async function cancelEngineDownload(
   await call<null>("cancel_engine_download", { taskId, keepPartial: keepPartial ?? null }, null);
 }
 
-/** 查询 Index 引擎运行时状态（uv / Python / 环境 / 依赖 / 权重，真实文件检测） */
-export function fetchIndexRuntimeStatus(): Promise<IndexRuntimeStatus> {
-  return call<IndexRuntimeStatus>("get_index_runtime_status", undefined, EMPTY_RUNTIME_STATUS);
+/** 查询某引擎的运行环境状态（uv / Python / 环境 / 依赖 / 权重，真实文件检测） */
+export function fetchEngineEnvStatus(engineId: string): Promise<EngineEnvStatus> {
+  return call<EngineEnvStatus>(
+    "get_engine_env_status",
+    { engineId },
+    { ...EMPTY_ENV_STATUS, engine_id: engineId },
+  );
 }
 
-/** 安装 Index 引擎运行时（真实下载 uv → Python → 依赖）；进度通过回调推送，失败抛出真实原因 */
-export async function installIndexRuntime(
+/** 列出全部引擎环境（隔离与共用情况、占用空间） */
+export function fetchEngineEnvs(): Promise<EngineEnvInfo[]> {
+  return call<EngineEnvInfo[]>("list_engine_envs", undefined, []);
+}
+
+/** 删除某个引擎环境目录（释放空间）；相同依赖的引擎共用同一环境，删除会影响所有使用者 */
+export async function removeEngineEnv(envId: string): Promise<void> {
+  await callStrict<null>("remove_engine_env", { envId }, null);
+}
+
+/** 安装某引擎的运行环境（真实下载 uv → Python → 依赖）；进度通过回调推送 */
+export async function installEngineEnv(
+  engineId: string,
   onEvent: (e: RuntimeEvent) => void,
-): Promise<IndexRuntimeStatus | null> {
+): Promise<EngineEnvStatus | null> {
   const channel = await makeChannel<RuntimeEvent>(onEvent);
-  return callStrict<IndexRuntimeStatus | null>("install_index_runtime", { onEvent: channel }, null);
+  return callStrict<EngineEnvStatus | null>(
+    "install_engine_env",
+    { engineId, onEvent: channel },
+    null,
+  );
 }
 
 /** 取消正在进行的运行时安装 */
-export async function cancelIndexRuntimeInstall(): Promise<void> {
-  await call<null>("cancel_index_runtime_install", undefined, null);
+export async function cancelEngineEnvInstall(): Promise<void> {
+  await call<null>("cancel_engine_env_install", undefined, null);
 }
 
-/** 用 Index 引擎合成语音（真实子进程；环境/权重缺失时抛出人话错误） */
-export async function synthesizeIndexTts(
+/** 用某引擎的本地环境合成语音（真实子进程；环境/权重缺失时抛出人话错误） */
+export async function synthesizeTts(
+  engineId: string,
   refAudio: string,
   text: string,
   onEvent: (e: SynthEvent) => void,
 ): Promise<SynthResult | null> {
   const channel = await makeChannel<SynthEvent>(onEvent);
   return callStrict<SynthResult | null>(
-    "synthesize_index_tts",
-    { refAudio, text, onEvent: channel },
+    "synthesize_tts",
+    { engineId, refAudio, text, onEvent: channel },
     null,
   );
 }

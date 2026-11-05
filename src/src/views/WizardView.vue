@@ -14,7 +14,7 @@ import {
   FolderOpen,
 } from "lucide-vue-next";
 import { PLATFORMS, useAppStore, type Platform } from "@/stores/app";
-import { synthesizeIndexTts, fetchDataFileBytes, isTauri } from "@/api";
+import { synthesizeTts, fetchDataFileBytes, isTauri } from "@/api";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Card from "@/components/ui/Card.vue";
@@ -127,7 +127,7 @@ const refOptions = computed(() =>
 
 const canSynth = computed(
   () =>
-    store.runtimeStatus.ready &&
+    store.engineEnvStatus.ready &&
     !!refAudio.value &&
     synthText.value.trim().length > 0 &&
     !synthesizing.value,
@@ -140,7 +140,7 @@ async function runSynth() {
   synthLogs.value = [];
   synthOutPath.value = "";
   try {
-    const res = await synthesizeIndexTts(refAudio.value, synthText.value, (e) => {
+    const res = await synthesizeTts(platform.value, refAudio.value, synthText.value, (e) => {
       if (e.kind === "log") {
         synthLogs.value.push(e.line);
         if (synthLogs.value.length > 200) synthLogs.value.shift();
@@ -365,17 +365,17 @@ const notImplementedWhy = computed(() => {
               <div class="space-y-3">
                 <div class="flex items-center justify-between gap-2">
                   <div class="text-sm font-semibold text-foreground">试听调节（本地真实合成）</div>
-                  <Badge :variant="store.runtimeStatus.ready ? 'success' : 'warning'">
-                    {{ store.runtimeStatus.ready ? "引擎已就绪" : "引擎未就绪" }}
+                  <Badge :variant="store.engineEnvStatus.ready ? 'success' : 'warning'">
+                    {{ store.engineEnvStatus.ready ? "引擎已就绪" : "引擎未就绪" }}
                   </Badge>
                 </div>
 
                 <!-- 引擎/权重未就绪：给出明确下一步 -->
                 <div
-                  v-if="!store.runtimeStatus.ready"
+                  v-if="!store.engineEnvStatus.ready"
                   class="space-y-2 rounded-[var(--radius-control)] border border-warning-line bg-warning-soft px-3 py-2"
                 >
-                  <p class="text-2xs text-warning">{{ store.runtimeStatus.note }}</p>
+                  <p class="text-2xs text-warning">{{ store.engineEnvStatus.note }}</p>
                   <Button size="sm" variant="outline" @click="router.push('/settings')">
                     <Download class="size-3.5" /> 去设置安装环境 / 下载权重
                   </Button>

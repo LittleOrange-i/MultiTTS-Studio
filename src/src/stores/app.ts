@@ -17,10 +17,12 @@ import {
   setDataDir as apiSetDataDir,
   downloadEngineWeights,
   cancelEngineDownload,
-  fetchIndexRuntimeStatus,
-  installIndexRuntime,
-  cancelIndexRuntimeInstall,
-  EMPTY_RUNTIME_STATUS,
+  fetchEngineEnvStatus,
+  fetchEngineEnvs,
+  removeEngineEnv,
+  installEngineEnv,
+  cancelEngineEnvInstall,
+  EMPTY_ENV_STATUS,
   createVoice,
   deleteVoice,
   EMPTY_HARDWARE,
@@ -33,7 +35,8 @@ import {
   type DownloadMirror,
   type DownloadCatalogItem,
   type MigrateEvent,
-  type IndexRuntimeStatus,
+  type EngineEnvStatus,
+  type EngineEnvInfo,
 } from "@/api";
 
 /** 平台类型（三平台适配架构：项目级单平台锁定） */
@@ -166,8 +169,11 @@ export const useAppStore = defineStore("app", () => {
     breeze: "",
   });
 
-  // ── Index 引擎运行时（uv / Python / 依赖 / 权重，全部真实检测）──
-  const runtimeStatus = ref<IndexRuntimeStatus>({ ...EMPTY_RUNTIME_STATUS });
+  // ── 引擎运行环境（uv / Python / 隔离环境 / 依赖 / 权重，全部真实检测）──
+  /** 当前关注引擎（index）的环境状态 */
+  const engineEnvStatus = ref<EngineEnvStatus>({ ...EMPTY_ENV_STATUS });
+  /** 全部环境（展示隔离与共用情况） */
+  const engineEnvs = ref<EngineEnvInfo[]>([]);
   /** 安装阶段说明（人话） */
   const runtimeStage = ref("");
   /** 安装进度百分比（仅 uv 下载阶段有精确值，其余阶段为 0） */
@@ -323,23 +329,32 @@ export const useAppStore = defineStore("app", () => {
     return catalog.value.find((c) => c.engine_id === id);
   }
 
-  // ── Index 运行时（真实安装流程）──
+  // ── 引擎运行环境（真实安装流程；环境按依赖集合隔离/共用）──
 
-  /** 刷新 Index 运行时状态 */
-  async function loadRuntimeStatus() {
-    runtimeStatus.value = await fetchIndexRuntimeStatus();
+  /** 当前已接入运行环境的引擎（其余引擎尚未接入推理链路） */
+  const WIRED_ENGINE: Platform = "index";
+
+  /** 刷新某引擎的环境状态 */
+  async function loadEngineEnv(engineId: Platform = WIRED_ENGINE) {
+    engineEnvStatus.value = await fetchEngineEnvStatus(engineId);
   }
 
-  /** 安装 Index 运行时：真实下载 uv → Python → 环境依赖，日志原样展示。
+  /** 刷新环境列表（隔离与共用情况） */
+  async function loadEngineEnvs() {
+    engineEnvs.value = await fetchEngineEnvs();
+  }
+
+  /** 安装某引擎的环境：真实下载 uv → Python → 依赖，日志原样展示。
+   *  依赖集合相同的引擎会复用同一个环境，不重复下载。
    *  返回 null 表示成功（含用户取消），否则为错误文案。 */
-  async function installRuntime(): Promise<string | null> {
+  async function installEnv(engineId: Platform = WIRED_ENGINE): Promise<string | null> {
     runtimeInstalling.value = true;
     runtimeStage.value = "准备中…";
     runtimePercent.value = 0;
     runtimeLogs.value = [];
 
     try {
-      const next = await installIndexRuntime((e) => {
+      const next = await installEngineEnv(engineId, (e) => {
         if (e.kind === "stage") {
           runtimeStage.value = e.message;
         } else if (e.kind === "progress") {
@@ -352,15 +367,15 @@ export const useAppStore = defineStore("app", () => {
           runtimeStage.value = e.message;
         }
       });
-      if (next) runtimeStatus.value = next;
-      await Promise.all([loadEngines(), loadRuntimeStatus()]);
+      if (next) engineEnvStatus.value = next;
+      await Promise.all([loadEngines(), loadEngineEnvs()]);
       return null;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       // 用户主动取消不算失败
       if (message.includes("已取消")) {
         runtimeStage.value = "已取消安装";
-        await loadRuntimeStatus();
+        await loadEngineEnv(engineId);
         return null;
       }
       runtimeStage.value = message;
@@ -371,8 +386,19 @@ export const useAppStore = defineStore("app", () => {
   }
 
   /** 取消正在进行的运行时安装 */
-  async function cancelRuntimeInstall() {
-    await cancelIndexRuntimeInstall();
+  async function cancelEnvInstall() {
+    await cancelEngineEnvInstall();
+  }
+
+  /** 删除某个环境（释放空间）；返回 null 成功，否则错误文案 */
+  async function removeEnv(envId: string): Promise<string | null> {
+    try {
+      await removeEngineEnv(envId);
+      await Promise.all([loadEngineEnvs(), loadEngineEnv()]);
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
   }
 
   /** 切换权重下载镜像（镜像变了，可下载清单随之变化） */
@@ -461,7 +487,8 @@ export const useAppStore = defineStore("app", () => {
       loadAppDataDir(),
       loadSettings(),
       loadCatalog(),
-      loadRuntimeStatus(),
+      loadEngineEnv(),
+      loadEngineEnvs(),
     ]);
   }
 
@@ -517,8 +544,9 @@ export const useAppStore = defineStore("app", () => {
     catalog,
     downloads,
     catalogOf,
-    // Index 运行时
-    runtimeStatus,
+    // 引擎运行环境
+    engineEnvStatus,
+    engineEnvs,
     runtimeStage,
     runtimePercent,
     runtimeLogs,
@@ -538,9 +566,11 @@ export const useAppStore = defineStore("app", () => {
     loadAppDataDir,
     loadSettings,
     loadCatalog,
-    loadRuntimeStatus,
-    installRuntime,
-    cancelRuntimeInstall,
+    loadEngineEnv,
+    loadEngineEnvs,
+    installEnv,
+    cancelEnvInstall,
+    removeEnv,
     setMirror,
     setKeepPartial,
     changeDataDir,

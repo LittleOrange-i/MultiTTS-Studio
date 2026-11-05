@@ -19,7 +19,7 @@ pub mod settings;
 use assets::{EngineStatus, MaterialItem, VoiceAsset};
 use download::{DownloadCatalogItem, DownloadControl, DownloadEvent, DownloadTasks};
 use hardware::HardwareInfo;
-use runtime::{IndexRuntimeStatus, RuntimeEvent, RuntimeTasks, SynthEvent, SynthResult};
+use runtime::{EngineEnvInfo, EngineEnvStatus, RuntimeEvent, RuntimeTasks, SynthEvent, SynthResult};
 use settings::{MigrateEvent, Settings};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -193,19 +193,32 @@ fn cancel_engine_download(
     }
 }
 
-/// 查询 Index 引擎运行时状态（uv / Python / 环境 / 依赖 / 权重，全部真实文件检测）。
+/// 查询某引擎的运行环境状态（uv / Python / 环境 / 依赖 / 权重，全部真实文件检测）。
 #[tauri::command]
-fn get_index_runtime_status() -> IndexRuntimeStatus {
-    runtime::status()
+fn get_engine_env_status(engine_id: String) -> EngineEnvStatus {
+    runtime::status(&engine_id)
 }
 
-/// 安装 Index 引擎运行时：下载 uv → Python 3.10 → 引擎环境 → 推理依赖。
-/// 全程真实子进程与真实进度，日志原样回传。
+/// 列出全部引擎环境（隔离与共用情况、占用空间）。
 #[tauri::command]
-async fn install_index_runtime(
+fn list_engine_envs() -> Vec<EngineEnvInfo> {
+    runtime::list_envs()
+}
+
+/// 删除某个引擎环境目录（释放空间；相同依赖的引擎共用同一环境，删除会影响所有使用者）。
+#[tauri::command]
+fn remove_engine_env(env_id: String) -> Result<(), String> {
+    runtime::remove_env(&env_id)
+}
+
+/// 安装某引擎所需的运行环境：下载 uv → Python → 环境 → 推理依赖。
+/// 依赖集合相同的引擎会复用同一个环境，已有包缓存不会重复下载。
+#[tauri::command]
+async fn install_engine_env(
+    engine_id: String,
     on_event: Channel<RuntimeEvent>,
     tasks: tauri::State<'_, RuntimeTasks>,
-) -> Result<IndexRuntimeStatus, String> {
+) -> Result<EngineEnvStatus, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut slot = tasks
@@ -218,7 +231,7 @@ async fn install_index_runtime(
         *slot = Some(cancel.clone());
     }
 
-    let result = runtime::install(cancel, on_event).await;
+    let result = runtime::install(&engine_id, cancel, on_event).await;
 
     if let Ok(mut slot) = tasks.0.lock() {
         *slot = None;
@@ -228,7 +241,7 @@ async fn install_index_runtime(
 
 /// 取消正在进行的运行时安装（会终止子进程）。
 #[tauri::command]
-fn cancel_index_runtime_install(tasks: tauri::State<'_, RuntimeTasks>) -> Result<(), String> {
+fn cancel_engine_env_install(tasks: tauri::State<'_, RuntimeTasks>) -> Result<(), String> {
     let slot = tasks
         .0
         .lock()
@@ -242,14 +255,15 @@ fn cancel_index_runtime_install(tasks: tauri::State<'_, RuntimeTasks>) -> Result
     }
 }
 
-/// 用 Index 引擎合成语音（真实子进程调用；环境或权重缺失时给出人话错误）。
+/// 用某引擎的本地环境合成语音（真实子进程调用；环境或权重缺失时给出人话错误）。
 #[tauri::command]
-async fn synthesize_index_tts(
+async fn synthesize_tts(
+    engine_id: String,
     ref_audio: String,
     text: String,
     on_event: Channel<SynthEvent>,
 ) -> Result<SynthResult, String> {
-    runtime::synthesize(ref_audio, text, on_event).await
+    runtime::synthesize(&engine_id, ref_audio, text, on_event).await
 }
 
 /// 读取数据目录内的文件字节（供前端播放合成产物；仅允许数据目录内）。
@@ -283,10 +297,12 @@ pub fn run() {
             set_keep_partial_downloads,
             download_engine_weights,
             cancel_engine_download,
-            get_index_runtime_status,
-            install_index_runtime,
-            cancel_index_runtime_install,
-            synthesize_index_tts,
+            get_engine_env_status,
+            list_engine_envs,
+            remove_engine_env,
+            install_engine_env,
+            cancel_engine_env_install,
+            synthesize_tts,
             read_data_file_bytes,
         ])
         .run(tauri::generate_context!())
