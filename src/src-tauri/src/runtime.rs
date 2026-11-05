@@ -406,6 +406,105 @@ fn migrate_legacy_env(engine_id: &str, spec: &EnvSpec) {
 // uv 下载与解压
 // ============================================================
 
+/// 流式下载单个 URL 到文件（带字节进度与取消）
+async fn fetch_to_file(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    cancel: &AtomicBool,
+    on_event: &Channel<RuntimeEvent>,
+) -> Result<u64, String> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("请求失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+
+    let total = resp.content_length().unwrap_or(0);
+    let mut out = tokio::fs::File::create(dest)
+        .await
+        .map_err(|e| format!("创建文件失败：{e}"))?;
+    let mut done: u64 = 0;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(out);
+            let _ = std::fs::remove_file(dest);
+            return Err("已取消".into());
+        }
+        let chunk = resp.chunk().await.map_err(|e| format!("传输中断：{e}"))?;
+        let Some(data) = chunk else { break };
+        out.write_all(&data)
+            .await
+            .map_err(|e| format!("写入失败：{e}"))?;
+        done += data.len() as u64;
+        let percent = if total > 0 {
+            (done as f64 / total as f64 * 100.0) as f32
+        } else {
+            0.0
+        };
+        let _ = on_event.send(RuntimeEvent::Progress {
+            downloaded: done,
+            total,
+            percent,
+        });
+    }
+    out.flush().await.map_err(|e| format!("刷盘失败：{e}"))?;
+    Ok(done)
+}
+
+/// 下载官方源码仓库 zip（直连失败自动走 gh-proxy 代理）
+async fn download_repo_zip(
+    spec: &EnvSpec,
+    cancel: &AtomicBool,
+    on_event: &Channel<RuntimeEvent>,
+) -> Result<PathBuf, String> {
+    let Some(url) = spec.source_repo else {
+        return Err("该环境没有配置源码仓库".into());
+    };
+    let client = reqwest::Client::builder()
+        .user_agent("MultiTTS-Studio/0.1 (Tauri desktop)")
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("初始化下载客户端失败：{e}"))?;
+
+    let dest = runtimes_root().join(format!("{}-src.zip", spec.id));
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建运行时目录失败：{e}"))?;
+    }
+
+    let proxied = format!("https://gh-proxy.org/{url}");
+    let mut last_err = String::new();
+    for candidate in [url, proxied.as_str()] {
+        let _ = on_event.send(RuntimeEvent::Stage {
+            stage: "source".into(),
+            message: format!("正在下载引擎源码：{candidate}"),
+        });
+        match fetch_to_file(&client, candidate, &dest, cancel, on_event).await {
+            Ok(bytes) => {
+                let _ = on_event.send(RuntimeEvent::Log {
+                    line: format!("源码包已下载（{bytes} 字节）"),
+                });
+                return Ok(dest);
+            }
+            Err(e) => {
+                if e.contains("已取消") {
+                    return Err(e);
+                }
+                last_err = e;
+                let _ = on_event.send(RuntimeEvent::Log {
+                    line: format!("该地址不可用（{last_err}），尝试备用地址…"),
+                });
+            }
+        }
+    }
+    Err(format!("引擎源码下载失败：{last_err}"))
+}
+
 /// 下载 uv 压缩包（带字节进度；直连失败自动走 gh-proxy 代理）
 async fn download_uv(cancel: &AtomicBool, on_event: &Channel<RuntimeEvent>) -> Result<PathBuf, String> {
     let client = reqwest::Client::builder()
@@ -636,18 +735,69 @@ fn setup_env(
     }
 
     if !deps_ready(spec) {
-        let _ = on_event.send(RuntimeEvent::Stage {
-            stage: "deps".into(),
-            message: format!(
-                "正在为「{}」安装推理依赖（{}），已有缓存不会重复下载…",
-                spec.label,
-                spec.packages.join(" + ")
-            ),
-        });
         let python_arg = env_python(spec).to_string_lossy().to_string();
-        let mut args: Vec<&str> = vec!["pip", "install", "--python", &python_arg];
-        args.extend_from_slice(spec.packages);
-        run_uv(&args, cancel, on_event)?;
+
+        if spec.source_repo.is_some() {
+            // 官方实现：源码安装（推理代码在仓库里），首次会拉取较多依赖
+            let src = src_dir(spec);
+            let src_arg = src.to_string_lossy().to_string();
+            let _ = on_event.send(RuntimeEvent::Stage {
+                stage: "deps".into(),
+                message: format!(
+                    "正在安装「{}」官方依赖（源码安装，首次较慢；已缓存的包不会重复下载）…",
+                    spec.label
+                ),
+            });
+            run_uv(
+                &["pip", "install", "--python", &python_arg, "-e", &src_arg],
+                cancel,
+                on_event,
+            )?;
+
+            // 官方依赖默认解析到 CPU 版 PyTorch；有 N 卡则换成 CUDA 版
+            if has_nvidia_gpu() {
+                let _ = on_event.send(RuntimeEvent::Stage {
+                    stage: "torch".into(),
+                    message: "检测到 NVIDIA 显卡，正在安装 CUDA 版 PyTorch（约 2.5GB）…".into(),
+                });
+                run_uv(
+                    &[
+                        "pip",
+                        "install",
+                        "--python",
+                        &python_arg,
+                        "torch",
+                        "torchaudio",
+                        "--index-url",
+                        "https://download.pytorch.org/whl/cu121",
+                        "--extra-index-url",
+                        PYPI_MIRROR,
+                        "--upgrade",
+                    ],
+                    cancel,
+                    on_event,
+                )?;
+            } else {
+                let _ = on_event.send(RuntimeEvent::Log {
+                    line: "未检测到 NVIDIA 显卡：使用 CPU 版 PyTorch（推理会明显较慢）".into(),
+                });
+            }
+
+            // 依赖装完后写入统一入口脚本（也是"就绪"的判据）
+            write_entry_script(spec)?;
+        } else if !spec.packages.is_empty() {
+            let _ = on_event.send(RuntimeEvent::Stage {
+                stage: "deps".into(),
+                message: format!(
+                    "正在为「{}」安装推理依赖（{}）…",
+                    spec.label,
+                    spec.packages.join(" + ")
+                ),
+            });
+            let mut args: Vec<&str> = vec!["pip", "install", "--python", &python_arg];
+            args.extend_from_slice(spec.packages);
+            run_uv(&args, cancel, on_event)?;
+        }
     }
 
     Ok(())
@@ -790,6 +940,16 @@ pub async fn install(
             extract_uv(&zip_path)?;
         }
 
+        // 官方源码仓库（推理代码不在 PyPI，必须取仓库本体）
+        if spec.source_repo.is_some() && !repo_ready(spec) {
+            let zip_path = download_repo_zip(spec, &cancel, &on_event).await?;
+            let _ = on_event.send(RuntimeEvent::Stage {
+                stage: "unpack".into(),
+                message: "正在解压引擎源码…".into(),
+            });
+            extract_repo_zip(spec, &zip_path)?;
+        }
+
         let ctl = cancel.clone();
         let ev = on_event.clone();
         tauri::async_runtime::spawn_blocking(move || setup_env(spec, &ctl, &ev))
@@ -858,28 +1018,41 @@ pub async fn synthesize(
     let stamp = crate::assets::now_rfc3339().replace([':', '-'], "");
     let out_path = out_dir.join(format!("{engine_id}-{stamp}.wav"));
 
-    let cli = env_cli(spec);
-    let mut cmd = if cli.is_file() {
-        Command::new(cli)
+    // 有入口脚本的环境（源码仓库路线）：python <script> --ref …
+    // 否则退回 CLI 入口：<cli> synth --ref …
+    let mut cmd = if let Some(script) = entry_script_path(spec) {
+        let mut c = Command::new(env_python(spec));
+        c.arg(script)
+            .arg("--ref")
+            .arg(&ref_path)
+            .arg("--text")
+            .arg(text.trim())
+            .arg("--out")
+            .arg(&out_path)
+            .arg("--model-dir")
+            .arg(&model_dir)
+            .arg("--lang")
+            .arg("zh")
+            .arg("--device")
+            .arg("auto");
+        c
     } else {
-        // 回退：用环境里的 python 调模块（CLI 入口缺失时）
-        let mut fallback = Command::new(env_python(spec));
-        fallback.arg("-m").arg(spec.module);
-        fallback
+        let mut c = Command::new(env_cli(spec));
+        c.arg("synth")
+            .arg("--ref")
+            .arg(&ref_path)
+            .arg("--text")
+            .arg(text.trim())
+            .arg("--out")
+            .arg(&out_path)
+            .arg("--model-dir")
+            .arg(&model_dir)
+            .arg("--device")
+            .arg("auto")
+            .arg("--lang")
+            .arg("zh");
+        c
     };
-    cmd.arg("synth")
-        .arg("--ref")
-        .arg(&ref_path)
-        .arg("--text")
-        .arg(text.trim())
-        .arg("--out")
-        .arg(&out_path)
-        .arg("--model-dir")
-        .arg(model_dir)
-        .arg("--device")
-        .arg("auto")
-        .arg("--lang")
-        .arg("zh");
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {

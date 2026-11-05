@@ -76,8 +76,8 @@ const ENGINE_SPECS: &[EngineSpec] = &[
         dir_names: &["index", "indextts", "index-tts", "index_tts"],
         license: "Bilibili Model License",
         recommend_vram_gb: 6,
-        // 本应用用 ONNX Runtime 跑 IndexTTS-2.5
-        requires_onnx_weights: true,
+        // 走官方 PyTorch 实现（IndexTTS-2.5），权重格式就是官方那套
+        requires_onnx_weights: false,
     },
     EngineSpec {
         id: "breeze",
@@ -109,13 +109,13 @@ pub fn models_root() -> PathBuf {
 }
 
 /// 各引擎的权重目录名。
-/// `index` 单独用 `index-onnx`：ONNX 推理包吃的是 ONNX 图（`*.onnx`），
-/// 与官方 PyTorch 权重（`.pt/.pth`）不通用，分开存放避免混用与误判。
+/// `index` 用 `index-2.5`：本应用走官方 PyTorch 实现（IndexTTS-2.5），
+/// 与历史落点里可能存在的旧版权重（IndexTTS-2）区分开，避免误判。
 pub fn weights_dir_name(engine_id: &str) -> &'static str {
     match engine_id {
         "offline" => "offline",
         "gsv" => "gsv",
-        "index" => "index-onnx",
+        "index" => "index-2.5",
         "breeze" => "breeze",
         _ => "unknown",
     }
