@@ -82,11 +82,11 @@ function weightsText(id: string): string {
 
 /** Index 运行时各项就绪情况（全部来自真实检测） */
 const runtimeRows = computed(() => [
-  { label: "uv 组件", ok: store.runtimeStatus.uv_ready },
-  { label: "自带 Python 3.10", ok: store.runtimeStatus.python_ready },
-  { label: "引擎环境", ok: store.runtimeStatus.venv_ready },
-  { label: "推理依赖", ok: store.runtimeStatus.deps_ready },
-  { label: "模型权重", ok: store.runtimeStatus.weights_ready },
+  { label: "uv 组件", ok: store.engineEnvStatus.uv_ready },
+  { label: "自带 Python 3.10", ok: store.engineEnvStatus.python_ready },
+  { label: "引擎环境", ok: store.engineEnvStatus.venv_ready },
+  { label: "推理依赖", ok: store.engineEnvStatus.deps_ready },
+  { label: "模型权重", ok: store.engineEnvStatus.weights_ready },
 ]);
 
 /** 硬件摘要行 */
@@ -196,16 +196,27 @@ async function changeKeepPartial(keep: boolean) {
   }
 }
 
-/** 安装 Index 运行时（真实下载 uv → Python → 依赖，需要数分钟） */
+/** 安装某引擎的运行环境（真实下载 uv → Python → 依赖，需要数分钟） */
 async function installRuntime() {
-  const err = await store.installRuntime();
+  const err = await store.installEnv();
   if (err) toast.error(err);
-  else toast.success("Index 运行时安装完成，可以开始合成试听");
+  else toast.success("运行环境安装完成，可以开始合成试听");
 }
 
 /** 取消正在进行的运行时安装 */
 async function cancelRuntime() {
-  await store.cancelRuntimeInstall();
+  await store.cancelEnvInstall();
+}
+
+/** 删除某个环境（释放空间；相同依赖的引擎共用同一环境） */
+async function removeEnv(env: { id: string; label: string; engines: string[] }) {
+  const err = await store.removeEnv(env.id);
+  if (err) {
+    toast.error(err);
+    return;
+  }
+  const shared = env.engines.length > 1 ? `（${env.engines.length} 个引擎共用该环境，均会回到未就绪）` : "";
+  toast.success(`已删除「${env.label}」${shared}`);
 }
 
 /** 切换下载镜像 */
@@ -404,14 +415,14 @@ function segClass(active: boolean) {
         </div>
       </Card>
 
-      <!-- Index 引擎环境（真实：uv → Python → 推理依赖 → 权重） -->
+      <!-- 引擎运行环境（真实：uv → Python → 隔离环境 → 依赖 → 权重） -->
       <Card class="enter-stagger p-4" style="--stagger-i: 2">
         <div class="mb-3 flex items-center justify-between gap-3 border-b border-border pb-2.5">
           <div class="flex items-center gap-2 text-sm font-semibold text-foreground">
-            <Box class="size-4 text-faint-foreground" /> Index 引擎环境
+            <Box class="size-4 text-faint-foreground" /> 引擎运行环境
           </div>
-          <Badge :variant="store.runtimeStatus.ready ? 'success' : 'secondary'">
-            {{ store.runtimeStatus.ready ? "已就绪" : "未就绪" }}
+          <Badge :variant="store.engineEnvStatus.ready ? 'success' : 'secondary'">
+            {{ store.engineEnvStatus.ready ? "已就绪" : "未就绪" }}
           </Badge>
         </div>
 
@@ -431,7 +442,7 @@ function segClass(active: boolean) {
             </div>
           </dl>
 
-          <p class="text-2xs text-muted-foreground">{{ store.runtimeStatus.note }}</p>
+          <p class="text-2xs text-muted-foreground">{{ store.engineEnvStatus.note }}</p>
 
           <!-- 安装进度：真实阶段说明 + uv 下载百分比 + 子进程日志尾部 -->
           <div v-if="store.runtimeInstalling" class="space-y-1.5">
@@ -444,6 +455,50 @@ function segClass(active: boolean) {
             >
           </div>
 
+          <!-- 环境清单：按依赖集合隔离；相同集合共用同一环境，不重复下载 -->
+          <div
+            v-if="store.engineEnvs.length"
+            class="space-y-1.5 border-t border-border-subtle pt-2.5"
+          >
+            <div class="text-xs text-muted-foreground">
+              运行环境（依赖集合相同则共用同一环境，共享 Python 与包缓存，不重复占空间）
+            </div>
+            <div
+              v-for="env in store.engineEnvs"
+              :key="env.id"
+              class="flex items-center justify-between gap-2 rounded-[var(--radius-control)] border border-border bg-card px-2.5 py-2"
+            >
+              <div class="min-w-0 flex-1 space-y-0.5">
+                <div class="flex items-center gap-2 text-xs text-foreground">
+                  <span class="font-medium">{{ env.label }}</span>
+                  <Badge :variant="env.ready ? 'success' : 'secondary'">
+                    {{ env.ready ? "已安装" : "未安装" }}
+                  </Badge>
+                  <span class="text-2xs text-faint-foreground">Python {{ env.python }}</span>
+                </div>
+                <div class="truncate text-2xs text-faint-foreground" :title="env.packages.join(' + ')">
+                  依赖：{{ env.packages.join(" + ") }}
+                </div>
+                <div class="text-2xs text-faint-foreground">
+                  使用者：{{ env.engines.join("、") }}
+                  <template v-if="env.engines.length > 1">（共用）</template>
+                  <template v-if="env.size_mb !== null">
+                    · 占 {{ formatBytes(env.size_mb * 1024 * 1024) }}
+                  </template>
+                </div>
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                :disabled="!env.ready || store.runtimeInstalling"
+                :title="`删除环境目录：${env.path}`"
+                @click="removeEnv(env)"
+              >
+                删除环境
+              </Button>
+            </div>
+          </div>
+
           <div class="flex items-center gap-2">
             <Button
               v-if="!store.runtimeInstalling"
@@ -452,7 +507,7 @@ function segClass(active: boolean) {
               @click="installRuntime"
             >
               <Download class="size-3.5" />
-              {{ store.runtimeStatus.uv_ready ? "补齐 / 重新安装" : "一键安装运行时" }}
+              {{ store.engineEnvStatus.uv_ready ? "补齐 / 重新安装" : "一键安装运行时" }}
             </Button>
             <Button v-else size="sm" variant="outline" @click="cancelRuntime">
               <X class="size-3.5" /> 取消安装

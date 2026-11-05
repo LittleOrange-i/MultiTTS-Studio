@@ -869,8 +869,9 @@ mod tests {
             assert!(!spec.engines.is_empty(), "环境必须声明使用它的引擎");
             assert!(!spec.cli.is_empty() && !spec.module.is_empty());
             for engine in spec.engines {
-                assert!(
-                    std::ptr::eq(spec_for_engine(engine).unwrap(), spec),
+                assert_eq!(
+                    spec_for_engine(engine).map(|s| s.id),
+                    Some(spec.id),
                     "同一引擎只能挂一个环境（{engine}）"
                 );
             }
