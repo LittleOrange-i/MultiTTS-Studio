@@ -26,8 +26,8 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, dev
 
 for (const p of pages) {
   await page.goto(BASE + p.path, { waitUntil: "networkidle" });
-  // 等待字体与过渡动画稳定
-  await page.waitForTimeout(600);
+  // 等待字体、页面过渡（200ms）与卡片 stagger 入场（最长 6×55ms + 380ms）完全结束
+  await page.waitForTimeout(1400);
   await page.screenshot({ path: join(outDir, `${p.name}.png`) });
   console.log(`OK ${p.name}`);
 }

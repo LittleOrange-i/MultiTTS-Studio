@@ -54,7 +54,13 @@ const engineSize: Record<string, string> = {
               {{ engineNames[p.id] }}
               <!-- 合规统一出口：非商用用 LicenseBadge（v2.0 §6.2），其余显示可商用/许可 -->
               <LicenseBadge
-                :type="p.licenseNote === 'non-commercial' ? 'non-commercial' : p.id === 'gsv' ? 'mit' : 'bilibili'"
+                :type="
+                  p.licenseNote === 'non-commercial'
+                    ? 'non-commercial'
+                    : p.id === 'gsv' || p.id === 'offline'
+                      ? 'mit'
+                      : 'bilibili'
+                "
               />
             </div>
             <div class="text-2xs text-muted-foreground">
