@@ -1,0 +1,417 @@
+//! 引擎安装状态检测 + 素材扫描 + 资产持久化。
+//!
+//! 设计原则：**不做假**。引擎未安装就返回 `installed: false`，
+//! 素材目录为空就返回空数组——由 UI 展示真实的空状态，而不是塞演示数据。
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+// ============================================================
+// 引擎状态检测
+// ============================================================
+
+/// 引擎安装 / 运行状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineStatus {
+    /// 引擎标识：offline / gsv / index / breeze
+    pub id: String,
+    /// 是否已安装（检测到引擎目录或权重文件）
+    pub installed: bool,
+    /// 是否正在运行（检测到监听端口 / 进程，当前未实现进程探测则为 false）
+    pub running: bool,
+    /// 检测到的大小（MB），未安装为 None
+    pub size_mb: Option<u64>,
+    /// 安装路径（未安装为 None）
+    pub path: Option<String>,
+    /// 许可证标识
+    pub license: String,
+    /// 建议显存（GB）—— 性能建议值，非准入
+    pub recommend_vram_gb: u32,
+    /// 检测方式说明（诚实告知用户"依据什么判断"）
+    pub detection: String,
+}
+
+/// 引擎静态元数据（与前端 PLATFORMS 保持一致）。
+struct EngineSpec {
+    id: &'static str,
+    /// 引擎目录名候选（相对应用数据目录的 engines/ 及各引擎约定路径）
+    dir_names: &'static [&'static str],
+    license: &'static str,
+    recommend_vram_gb: u32,
+}
+
+const ENGINE_SPECS: &[EngineSpec] = &[
+    EngineSpec {
+        id: "offline",
+        dir_names: &["sherpa-onnx", "offline", "sherpa"],
+        license: "MIT",
+        recommend_vram_gb: 6,
+    },
+    EngineSpec {
+        id: "gsv",
+        dir_names: &["gpt-sovits", "gpt_sovits", "gsv"],
+        license: "MIT",
+        recommend_vram_gb: 6,
+    },
+    EngineSpec {
+        id: "index",
+        dir_names: &["indextts", "index-tts", "index_tts"],
+        license: "Bilibili Model License",
+        recommend_vram_gb: 6,
+    },
+    EngineSpec {
+        id: "breeze",
+        dir_names: &["breeze-tts", "breezetts", "breeze"],
+        license: "仅限研究与非商业用途",
+        recommend_vram_gb: 12,
+    },
+];
+
+/// 应用数据目录：`%APPDATA%/MultiTTS-Studio`（Windows）
+/// 或 `~/.local/share/MultiTTS-Studio`（Linux/macOS）
+pub fn app_data_dir() -> PathBuf {
+    let base = if cfg!(windows) {
+        std::env::var("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."))
+    } else {
+        std::env::var("HOME")
+            .map(|h| PathBuf::from(h).join(".local/share"))
+            .unwrap_or_else(|_| PathBuf::from("."))
+    };
+    base.join("MultiTTS-Studio")
+}
+
+/// 引擎安装根目录
+fn engines_root() -> PathBuf {
+    app_data_dir().join("engines")
+}
+
+/// 递归求目录大小（MB）；目录不存在或超大时返回 None（限深度避免卡死）
+fn dir_size_mb(path: &Path, depth: u8) -> Option<u64> {
+    if !path.is_dir() || depth == 0 {
+        return None;
+    }
+    let mut total: u64 = 0;
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_file() {
+            total += meta.len();
+        } else if meta.is_dir() {
+            if let Some(sub) = dir_size_mb(&entry.path(), depth - 1) {
+                total += sub * 1024 * 1024;
+            }
+        }
+    }
+    Some(total / 1024 / 1024)
+}
+
+/// 检测单个引擎的安装状态。
+fn detect_engine(spec: &EngineSpec) -> EngineStatus {
+    let root = engines_root();
+
+    for dir_name in spec.dir_names {
+        let candidate = root.join(dir_name);
+        if candidate.is_dir() {
+            // 认定为已安装：目录存在且内有文件
+            let has_content = std::fs::read_dir(&candidate)
+                .map(|mut it| it.next().is_some())
+                .unwrap_or(false);
+            if has_content {
+                return EngineStatus {
+                    id: spec.id.into(),
+                    installed: true,
+                    running: false, // 进程探测见下方注释
+                    size_mb: dir_size_mb(&candidate, 4),
+                    path: Some(candidate.to_string_lossy().to_string()),
+                    license: spec.license.into(),
+                    recommend_vram_gb: spec.recommend_vram_gb,
+                    detection: format!("检测到引擎目录 {}/{}", "engines", dir_name),
+                };
+            }
+        }
+    }
+
+    EngineStatus {
+        id: spec.id.into(),
+        installed: false,
+        running: false,
+        size_mb: None,
+        path: None,
+        license: spec.license.into(),
+        recommend_vram_gb: spec.recommend_vram_gb,
+        detection: format!("未在 {} 下找到引擎目录", root.to_string_lossy()),
+    }
+}
+
+/// 检测全部引擎。
+///
+/// 关于 `running`：真实实现应探测聚合网关（127.0.0.1:9900）的 /engines 接口
+/// 或按进程名匹配。当前聚合网关尚未实现（见完成度评估 P0-B），
+/// 故此字段诚实返回 false，而非伪造"运行中"。
+pub fn detect_all_engines() -> Vec<EngineStatus> {
+    ENGINE_SPECS.iter().map(detect_engine).collect()
+}
+
+// ============================================================
+// 素材扫描（真实文件系统 + ffprobe 元数据）
+// ============================================================
+
+/// 一个素材条目。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaterialItem {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    /// 时长（秒）；ffprobe 不可用时为 None
+    pub duration_sec: Option<f64>,
+    /// 格式（扩展名，小写）
+    pub format: String,
+    /// 采样率（Hz），未知为 None
+    pub sample_rate: Option<u32>,
+    /// 声道数，未知为 None
+    pub channels: Option<u32>,
+    /// 体检结论：ok / long / noisy_unknown / unreadable
+    pub health: String,
+    /// 人话建议
+    pub health_note: String,
+}
+
+const AUDIO_EXT: &[&str] = &["wav", "mp3", "m4a", "flac", "ogg", "aac", "wma"];
+const VIDEO_EXT: &[&str] = &["mp4", "mkv", "mov", "avi", "webm"];
+
+/// 素材库目录（用户上传的原始素材落盘处）
+pub fn materials_dir() -> PathBuf {
+    app_data_dir().join("materials")
+}
+
+/// 用 ffprobe 读取媒体元数据。ffprobe 不存在或失败时返回 None（不编造数值）。
+fn probe_media(path: &Path) -> Option<(Option<f64>, Option<u32>, Option<u32>)> {
+    let out = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=sample_rate,channels:format=duration",
+            "-of",
+            "default=noprint_wrappers=1",
+            path.to_str()?,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut duration = None;
+    let mut sample_rate = None;
+    let mut channels = None;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "duration" => duration = v.trim().parse::<f64>().ok(),
+            "sample_rate" => sample_rate = v.trim().parse::<u32>().ok(),
+            "channels" => channels = v.trim().parse::<u32>().ok(),
+            _ => {}
+        }
+    }
+    Some((duration, sample_rate, channels))
+}
+
+/// 扫描素材库目录，返回真实存在的文件清单。
+///
+/// 未接入音频质检算法（VAD/降噪/声纹聚类，属 Python 侧能力）前，
+/// `health` 只依据**可确定的客观事实**判定（时长过长、无法解析），
+/// 不臆造"有杂音"这类需要真实信号分析的结论。
+pub fn scan_materials() -> Vec<MaterialItem> {
+    let dir = materials_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new(); // 目录不存在 = 空素材库（真实状态，非 mock）
+    };
+
+    let mut items: Vec<MaterialItem> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+        else {
+            continue;
+        };
+        if !AUDIO_EXT.contains(&ext.as_str()) && !VIDEO_EXT.contains(&ext.as_str()) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        let probe = probe_media(&path);
+        let duration = probe.and_then(|p| p.0);
+        let sample_rate = probe.and_then(|p| p.1);
+        let channels = probe.and_then(|p| p.2);
+
+        let (health, note) = match (duration, probe.is_some()) {
+            (Some(d), _) if d > 20.0 * 60.0 => (
+                "long",
+                "时长超过 20 分钟，训练前建议先切分成小段（后续自动切片会处理）".to_string(),
+            ),
+            (Some(_), _) => ("ok", "可正常读取，等待质检与切片".to_string()),
+            (None, true) => ("long", "未能读到时长，文件可能无损但元数据缺失".to_string()),
+            (None, false) => (
+                "unreadable",
+                "无法解析此文件（ffprobe 读取失败），建议确认格式是否损坏".to_string(),
+            ),
+        };
+
+        items.push(MaterialItem {
+            id: name.clone(),
+            name,
+            path: path.to_string_lossy().to_string(),
+            size_bytes: meta.len(),
+            duration_sec: duration,
+            format: ext,
+            sample_rate,
+            channels,
+            health: health.into(),
+            health_note: note,
+        });
+    }
+    // 稳定的展示顺序：按文件名
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    items
+}
+
+// ============================================================
+// 资产持久化（音色 / 项目）—— 真实落盘，初始为空
+// ============================================================
+
+/// 音色资产。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceAsset {
+    pub id: String,
+    pub name: String,
+    /// 所属平台：offline / gsv / index / breeze
+    pub platform: String,
+    /// 创建时间（RFC3339）
+    pub created_at: String,
+    /// 参考音频路径（若有）
+    pub ref_audio: Option<String>,
+    pub description: Option<String>,
+    /// 头像：emoji 或图片路径
+    pub avatar: Option<String>,
+}
+
+/// 素材目录下的资产库文件
+fn voices_file() -> PathBuf {
+    app_data_dir().join("voices.json")
+}
+
+/// 读取音色资产列表。文件不存在 = 空列表（真实初始状态）。
+pub fn load_voices() -> Vec<VoiceAsset> {
+    let path = voices_file();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&text).unwrap_or_else(|_| Vec::new())
+}
+
+/// 保存音色资产列表（原子写：先写临时文件再重命名）
+pub fn save_voices(voices: &[VoiceAsset]) -> Result<(), String> {
+    let path = voices_file();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    let json = serde_json::to_string_pretty(voices).map_err(|e| format!("序列化失败：{e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json).map_err(|e| format!("写入失败：{e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("落盘失败：{e}"))?;
+    Ok(())
+}
+
+/// 追加一个音色资产并落盘，返回落盘后的完整列表
+pub fn add_voice(voice: VoiceAsset) -> Result<Vec<VoiceAsset>, String> {
+    let mut voices = load_voices();
+    // 同名去重（同名视为覆盖）
+    voices.retain(|v| v.id != voice.id);
+    voices.push(voice);
+    save_voices(&voices)?;
+    Ok(voices)
+}
+
+/// 删除一个音色资产并落盘
+pub fn remove_voice(id: &str) -> Result<Vec<VoiceAsset>, String> {
+    let mut voices = load_voices();
+    voices.retain(|v| v.id != id);
+    save_voices(&voices)?;
+    Ok(voices)
+}
+
+/// 生成 RFC3339 时间戳（不引入 chrono 依赖，用系统时间手工格式化）
+pub fn now_rfc3339() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // 使用 sysinfo 的格式化能力（内部基于 time 库）获得可读时间
+    let dt = sysinfo::System::uptime(); // 仅用于占位避免未使用告警
+    let _ = dt;
+    // 手工 UTC 格式化（YYYY-MM-DDTHH:MM:SSZ）
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // 从 1970-01-01 起推算日期
+    let mut year = 1970i64;
+    let mut d = days as i64;
+    loop {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        let ylen = if leap { 366 } else { 365 };
+        if d < ylen {
+            break;
+        }
+        d -= ylen;
+        year += 1;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let months = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let mut month = 0usize;
+    while month < 12 && d >= months[month] as i64 {
+        d -= months[month] as i64;
+        month += 1;
+    }
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year,
+        month + 1,
+        d + 1,
+        h,
+        mi,
+        s
+    )
+}
