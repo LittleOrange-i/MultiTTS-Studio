@@ -75,13 +75,15 @@ fn settings_field_names_match_frontend() {
     let s = multitts_studio_lib::settings::Settings {
         data_dir: None,
         download_mirror: multitts_studio_lib::settings::DownloadMirror::Modelscope,
+        keep_partial_downloads: true,
     };
     let j = serde_json::to_value(&s).unwrap();
     let k = keys(&j);
-    for f in ["data_dir", "download_mirror"] {
+    for f in ["data_dir", "download_mirror", "keep_partial_downloads"] {
         assert!(k.contains(&f.to_string()), "Settings 缺少字段 {f}（实际：{k:?}）");
     }
     assert_eq!(j["download_mirror"], "modelscope", "镜像标识应为 kebab-case");
+    assert_eq!(j["keep_partial_downloads"], true);
     assert_eq!(
         serde_json::to_value(multitts_studio_lib::settings::DownloadMirror::HfMirror).unwrap(),
         "hf-mirror"

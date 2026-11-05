@@ -48,6 +48,12 @@ const changing = ref(false);
 const migratePercent = ref(0);
 const migrateText = ref("");
 
+// ── 取消下载确认（是否保留已下载分片）──
+const cancelOpen = ref(false);
+const cancelTargetId = ref<Platform | null>(null);
+const cancelTargetName = ref("");
+const cancelKeep = ref(true);
+
 const engineLoading = computed(() => store.enginesState === "loading");
 
 /** 某个平台的许可证徽标类型 */
@@ -150,9 +156,34 @@ async function downloadEngine(id: string, name: string) {
   else toast.success(`${name} 权重下载完成`);
 }
 
-/** 取消下载 */
-async function cancelEngine(id: string) {
-  await store.cancelDownload(id as Platform);
+/** 取消下载（弹窗让用户决定是否保留已下载分片） */
+function askCancel(id: Platform, name: string) {
+  cancelTargetId.value = id;
+  cancelTargetName.value = name;
+  // 默认选中设置里的策略（默认"保留"）
+  cancelKeep.value = store.settings.keep_partial_downloads;
+  cancelOpen.value = true;
+}
+
+/** 确认取消下载：keepPartial 决定保留还是删除已下载分片 */
+async function confirmCancel() {
+  const id = cancelTargetId.value;
+  if (!id) return;
+  await store.cancelDownload(id, cancelKeep.value);
+  cancelOpen.value = false;
+  toast.success(
+    cancelKeep.value ? "已取消下载，分片已保留，可随时续传" : "已取消下载，临时分片已删除",
+  );
+}
+
+/** 修改"取消下载时保留分片"的默认策略 */
+async function changeKeepPartial(keep: boolean) {
+  try {
+    await store.setKeepPartial(keep);
+    toast.success(keep ? "取消下载时将保留分片" : "取消下载时将删除分片");
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : String(err));
+  }
 }
 
 /** 切换下载镜像 */
@@ -330,7 +361,7 @@ function segClass(active: boolean) {
                 {{ store.engineOf(p.id)?.weights_installed ? "权重已下载" : "权重未下载" }}
               </Badge>
               <template v-if="dlOf(p.id).status === 'running'">
-                <Button size="sm" variant="outline" @click="cancelEngine(p.id)">
+                <Button size="sm" variant="outline" @click="askCancel(p.id, p.name)">
                   <X class="size-3.5" /> 取消
                 </Button>
               </template>
@@ -433,6 +464,32 @@ function segClass(active: boolean) {
               </Button>
             </div>
           </div>
+
+          <!-- 下载临时分片的保留策略（取消下载时的默认选项） -->
+          <div class="flex items-center justify-between gap-3 border-t border-border pt-2.5">
+            <div class="space-y-0.5">
+              <div class="text-xs text-foreground">取消下载时保留已下载分片</div>
+              <div class="text-2xs text-muted-foreground">
+                分片存放在 models/ 下；保留后可续传，不必从头重下（默认开启）
+              </div>
+            </div>
+            <button
+              role="switch"
+              :aria-checked="store.settings.keep_partial_downloads"
+              class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border border-border-strong transi-feedback focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
+              :class="store.settings.keep_partial_downloads ? 'bg-primary' : 'bg-muted'"
+              @click="changeKeepPartial(!store.settings.keep_partial_downloads)"
+            >
+              <span
+                class="inline-block size-3.5 rounded-full bg-card shadow-sm transition-transform duration-150"
+                :class="
+                  store.settings.keep_partial_downloads
+                    ? 'translate-x-[18px]'
+                    : 'translate-x-[2px]'
+                "
+              />
+            </button>
+          </div>
         </div>
       </Card>
 
@@ -502,6 +559,27 @@ function segClass(active: boolean) {
           <Progress :model-value="migratePercent" status="running" />
           <div class="text-2xs text-muted-foreground">{{ migrateText || "正在准备…" }}</div>
         </div>
+      </div>
+    </Dialog>
+
+    <!-- 取消下载确认（保留分片可续传 / 删除分片从头下） -->
+    <Dialog v-model="cancelOpen" title="取消下载" confirm-text="确认取消" @confirm="confirmCancel">
+      <div class="space-y-3">
+        <p class="text-xs text-muted-foreground">
+          正在下载 {{ cancelTargetName }} 的模型权重，确认要取消吗？
+        </p>
+        <div
+          class="flex gap-0.5 rounded-[var(--radius-control)] border border-border-strong bg-muted p-0.5"
+        >
+          <button :class="segClass(cancelKeep)" @click="cancelKeep = true">保留已下载分片</button>
+          <button :class="segClass(!cancelKeep)" @click="cancelKeep = false">删除已下载分片</button>
+        </div>
+        <p v-if="cancelKeep" class="text-2xs text-muted-foreground">
+          已下载的分片会保留，下次点「下载」可直接续传，不重复下载。
+        </p>
+        <p v-else class="text-2xs text-warning">
+          已下载的分片会被删除，下次下载需要从头开始。
+        </p>
       </div>
     </Dialog>
   </main>

@@ -12,6 +12,7 @@ import {
   fetchLegacyDataDir,
   fetchDownloadCatalog,
   updateDownloadMirror,
+  updateKeepPartialDownloads,
   setDataDir as apiSetDataDir,
   downloadEngineWeights,
   cancelEngineDownload,
@@ -301,6 +302,12 @@ export const useAppStore = defineStore("app", () => {
     await loadCatalog();
   }
 
+  /** 设置"取消下载时是否保留已下载分片"的默认策略 */
+  async function setKeepPartial(keep: boolean) {
+    const next = await updateKeepPartialDownloads(keep);
+    if (next) settings.value = next;
+  }
+
   /** 切换数据目录（可选迁移旧数据）；成功后刷新所有与路径相关的数据 */
   async function changeDataDir(
     dir: string,
@@ -357,11 +364,11 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
-  /** 取消某引擎正在进行的下载 */
-  async function cancelDownload(id: Platform) {
+  /** 取消某引擎正在进行的下载；keepPartial 决定是否保留已下载分片（可续传） */
+  async function cancelDownload(id: Platform, keepPartial?: boolean) {
     const taskId = downloadTaskIds.value[id];
     if (!taskId) return;
-    await cancelEngineDownload(taskId);
+    await cancelEngineDownload(taskId, keepPartial);
   }
 
   /** 首次启动总加载 */
@@ -444,6 +451,7 @@ export const useAppStore = defineStore("app", () => {
     loadSettings,
     loadCatalog,
     setMirror,
+    setKeepPartial,
     changeDataDir,
     startDownload,
     cancelDownload,

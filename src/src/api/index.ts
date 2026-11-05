@@ -140,11 +140,13 @@ export interface VoiceAsset {
 /** 权重下载镜像（与 Rust DownloadMirror 的 kebab-case 序列化对齐） */
 export type DownloadMirror = "modelscope" | "huggingface" | "hf-mirror";
 
-/** 应用设置（数据目录 + 下载镜像） */
+/** 应用设置（数据目录 + 下载镜像 + 分片保留策略） */
 export interface Settings {
   /** 自定义数据目录；null = 使用默认（桌面/MultiTTS-Studio） */
   data_dir: string | null;
   download_mirror: DownloadMirror;
+  /** 取消/中断下载时是否保留已下载分片（默认 true，便于续传） */
+  keep_partial_downloads: boolean;
 }
 
 /** 当前镜像下某引擎的可下载状态 */
@@ -208,6 +210,7 @@ export const EMPTY_HARDWARE: HardwareInfo = {
 export const EMPTY_SETTINGS: Settings = {
   data_dir: null,
   download_mirror: "modelscope",
+  keep_partial_downloads: true,
 };
 
 // ============================================================
@@ -274,6 +277,11 @@ export function updateDownloadMirror(mirror: DownloadMirror): Promise<Settings |
   return callStrict<Settings | null>("set_download_mirror", { mirror }, null);
 }
 
+/** 设置"取消下载时是否保留已下载分片"的默认策略 */
+export function updateKeepPartialDownloads(keep: boolean): Promise<Settings | null> {
+  return callStrict<Settings | null>("set_keep_partial_downloads", { keep }, null);
+}
+
 /** 当前镜像下的下载能力清单（只做本地判定，不联网） */
 export function fetchDownloadCatalog(): Promise<DownloadCatalogItem[]> {
   return call<DownloadCatalogItem[]>("get_download_catalog", undefined, []);
@@ -299,9 +307,12 @@ export async function downloadEngineWeights(
   await callStrict<null>("download_engine_weights", { engineId, taskId, onEvent: channel }, null);
 }
 
-/** 取消进行中的下载任务（失败可忽略：任务可能已结束） */
-export async function cancelEngineDownload(taskId: string): Promise<void> {
-  await call<null>("cancel_engine_download", { taskId }, null);
+/** 取消进行中的下载任务（keepPartial 决定是否保留已下载分片；失败可忽略：任务可能已结束） */
+export async function cancelEngineDownload(
+  taskId: string,
+  keepPartial?: boolean,
+): Promise<void> {
+  await call<null>("cancel_engine_download", { taskId, keepPartial: keepPartial ?? null }, null);
 }
 
 // ============================================================

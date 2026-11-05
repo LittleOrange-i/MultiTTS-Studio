@@ -16,7 +16,7 @@
 
 use crate::assets::WEIGHTS_COMPLETE_MARKER;
 use crate::settings::{self, DownloadMirror};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;
@@ -225,14 +225,6 @@ struct DlCtx {
     files_total: u32,
     bytes_total: u64,
     on_event: Channel<DownloadEvent>,
-}
-
-/// 分片能力探测结果
-struct RangeProbe {
-    /// 远端 ETag（去引号、未小写化）；取不到时为空串
-    etag: String,
-    /// 远端文件总大小（取自 Content-Range）
-    total: u64,
 }
 
 // ============================================================
@@ -534,8 +526,13 @@ fn sha256_of_file(path: &Path) -> Result<String, String> {
 // 分片下载
 // ============================================================
 
-/// 探测镜像是否支持分片（发 `Range: bytes=0-0`，能拿到 206 即可分片）
-async fn probe_range(ctx: &DlCtx, url: &str) -> Result<Option<RangeProbe>, String> {
+/// 探测镜像是否支持分片（发 `Range: bytes=0-0`，能拿到 206 即可分片），
+/// 返回远端文件总大小（0 表示响应未带 Content-Range）。
+///
+/// 注意：续传**不依赖** ETag——hf-mirror 的直链是带签名的临时地址，
+/// 每次解析出的 ETag/URL 都可能变化，依赖它会误判成"远端已变化"而白下；
+/// 远端内容是否变化由合并后的 SHA-256 校验兜底。
+async fn probe_range(ctx: &DlCtx, url: &str) -> Result<Option<u64>, String> {
     let _permit = ctx
         .permits
         .acquire()
@@ -553,13 +550,6 @@ async fn probe_range(ctx: &DlCtx, url: &str) -> Result<Option<RangeProbe>, Strin
     if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return Ok(None);
     }
-    let etag = resp
-        .headers()
-        .get(reqwest::header::ETAG)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .trim_matches('"')
-        .to_string();
     let total = resp
         .headers()
         .get(reqwest::header::CONTENT_RANGE)
@@ -568,7 +558,7 @@ async fn probe_range(ctx: &DlCtx, url: &str) -> Result<Option<RangeProbe>, Strin
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0);
 
-    Ok(Some(RangeProbe { etag, total }))
+    Ok(Some(total))
 }
 
 /// 下载单个分片：先写 `.tmp`，完整后改名为正式分片文件（保证"存在即完整"）
@@ -868,8 +858,8 @@ async fn download_file(ctx: &DlCtx, file: &RemoteFile, index: u32) -> Result<boo
     // 大文件先探测分片能力，能分片就并发拉取；否则退回单连接
     let mut done = false;
     if file.size > CHUNK_THRESHOLD {
-        if let Some(probe) = probe_range(ctx, &url).await? {
-            let size = if probe.total > 0 { probe.total } else { file.size };
+        if let Some(total) = probe_range(ctx, &url).await? {
+            let size = if total > 0 { total } else { file.size };
             if size > 0 {
                 download_chunked(ctx, &url, file, size).await?;
                 done = true;
@@ -883,6 +873,9 @@ async fn download_file(ctx: &DlCtx, file: &RemoteFile, index: u32) -> Result<boo
             .await
             .map_err(|e| format!("落盘失败 {}：{e}", dst.display()))?;
     }
+
+    // 清理该文件遗留的临时产物（含旧版本留下的 .part / .part.meta.json）
+    cleanup_file_partials(&dst);
 
     ctx.files_done.fetch_add(1, Ordering::Relaxed);
     let _ = ctx.on_event.send(DownloadEvent::FileDone {
