@@ -211,8 +211,31 @@ export const useAppStore = defineStore("app", () => {
   });
 
   // ── 引擎运行环境（uv / Python / 隔离环境 / 依赖 / 权重，全部真实检测）──
-  /** 当前关注引擎（index）的环境状态 */
+  /**
+   * 当前关注引擎（index）的环境状态。
+   *
+   * ## ⚠️ 它**只属于 IndexTTS**，不是"通用引擎状态"
+   *
+   * 这个 ref 的内容由 `fetchEngineEnvStatus(WIRED_ENGINE)` 而来，
+   * 而 `WIRED_ENGINE = "index"`。也就是说：
+   *
+   * - 它里面的 `weights_ready` / `weights_dir` 是 **IndexTTS 的权重**；
+   * - 离线包（`offline`）走 VITS 路线，有**自己的**权重目录与运行环境，
+   *   绝不能读这个 ref —— 否则会在"与 IndexTTS 互不依赖"的旁边
+   *   展示 IndexTTS 的体检单（曾发生：离线包面板显示了
+   *   `模型权重未就绪 · 权重目录 ...models\index-2.5`，用户当场指出自相矛盾）。
+   *
+   * 需要别的引擎状态请用 {@link envStatusOf}，不要复用本 ref。
+   */
   const engineEnvStatus = ref<EngineEnvStatus>({ ...EMPTY_ENV_STATUS });
+  /**
+   * **按引擎**缓存的环境状态（`engine_id → status`）。
+   *
+   * 存在的理由：`engineEnvStatus` 是单值、且只装 index，任何需要
+   * "该引擎自己的环境"的页面复用它都会串台。这里按引擎隔离存放，
+   * 谁用谁取（{@link envStatusOf} / {@link loadEngineEnvOf}）。
+   */
+  const envStatusByEngine = ref<Record<string, EngineEnvStatus>>({});
   /** 全部环境（展示隔离与共用情况） */
   const engineEnvs = ref<EngineEnvInfo[]>([]);
   /** 安装阶段说明（人话） */
@@ -417,6 +440,47 @@ export const useAppStore = defineStore("app", () => {
   /** 刷新某引擎的环境状态 */
   async function loadEngineEnv(engineId: Platform = WIRED_ENGINE) {
     engineEnvStatus.value = await fetchEngineEnvStatus(engineId);
+  }
+
+  /**
+   * 刷新**指定引擎**的环境状态并写入 {@link envStatusByEngine}（不影响
+   * `engineEnvStatus`，避免把 index 那份覆盖掉）。
+   *
+   * 用于"页面需要该引擎自己的环境"的场景，典型是离线包向导 Step 2：
+   * 它要的是 `offline` 的权重与运行环境，而非 IndexTTS 的。
+   */
+  async function loadEngineEnvOf(engineId: string): Promise<EngineEnvStatus> {
+    const st = await fetchEngineEnvStatus(engineId);
+    envStatusByEngine.value = { ...envStatusByEngine.value, [engineId]: st };
+    return st;
+  }
+
+  /**
+   * 取某引擎的环境状态。
+   *
+   * **未加载过返回 `null`**，而不是回落到 `engineEnvStatus`
+   * —— 回落会导致"离线包面板显示 IndexTTS 数据"这类串台，
+   * 是本函数刻意避免的。调用方据此显示"检测中"或按引擎自己判断。
+   *
+   * ## 为什么要把"未加载"识别出来（曾因此踩坑）
+   *
+   * `EMPTY_ENV_STATUS` 的各字段是**值**（如 `weights_ready: false`），
+   * 不是"未知"。若原样返回它，调用方写
+   * `env?.weights_ready ?? 别的来源` 时 `??` **永不触发**
+   * —— 因为 `false` 不是 `nullish`，于是"还没检测"被当成了"检测了、不合格"。
+   *
+   * 实测症状：面板显示"组包所需权重未下载"，而资产层明明检测到权重已就绪。
+   *
+   * 判据：真实检测（`runtime::status`）**总会**填 `weights_dir`
+   * （即便权重没下也会填规范路径），故 `weights_dir === ""` 可靠地表示
+   * "这份状态是占位默认值，尚未真正检测"。
+   */
+  function envStatusOf(engineId: string): EngineEnvStatus | null {
+    const st = envStatusByEngine.value[engineId];
+    if (!st) return null;
+    // 占位默认值（未真正检测过）→ 视为"未知"，交给调用方回落
+    if (!st.engine_id || !st.weights_dir) return null;
+    return st;
   }
 
   /** 刷新环境列表（隔离与共用情况） */
@@ -634,6 +698,8 @@ export const useAppStore = defineStore("app", () => {
       loadSettings(),
       loadCatalog(),
       loadEngineEnv(),
+      // 离线包向导需要**自己**的环境状态（不能复用 index 那份，见 envStatusOf 注释）
+      loadEngineEnvOf("offline").catch(() => null),
       loadEngineEnvs(),
       loadEffectiveProxy(),
     ]);
@@ -710,6 +776,13 @@ export const useAppStore = defineStore("app", () => {
     proxyResolution,
     // 引擎运行环境
     engineEnvStatus,
+    /**
+     * 按引擎隔离的环境状态表（`engine_id → status`）。
+     *
+     * 导出理由：与 `engines` / `materials` 同为 state，按项目惯例应可观测
+     * （也便于自动化验证注入与断言）。消费请优先用 `envStatusOf`。
+     */
+    envStatusByEngine,
     engineEnvs,
     runtimeStage,
     runtimePercent,
@@ -735,6 +808,8 @@ export const useAppStore = defineStore("app", () => {
     loadSettings,
     loadCatalog,
     loadEngineEnv,
+    loadEngineEnvOf,
+    envStatusOf,
     loadEngineEnvs,
     installEnv,
     cancelEnvInstall,

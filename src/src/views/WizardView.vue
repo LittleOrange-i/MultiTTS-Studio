@@ -329,6 +329,10 @@ async function removeMaterial(id: string) {
 let unlistenDrop: (() => void) | null = null;
 onMounted(async () => {
   unlistenDrop = await onFileDrop(onNativeDrag);
+  // 刷新**试听引擎**（IndexTTS）的环境状态：用户可能刚在设置页装完回来，
+  // 不刷新就会一直显示旧状态。同时也刷离线包自己的（组包权重）。
+  void store.loadEngineEnvOf(previewEngineId).catch(() => null);
+  void store.loadEngineEnvOf("offline").catch(() => null);
 });
 onUnmounted(() => {
   unlistenDrop?.();
@@ -357,34 +361,88 @@ const refOptions = computed(() =>
 );
 
 /**
- * **离线包线的试听前置条件**（v4.8 修正）。
+ * **离线包自己的环境状态**（v4.11 修正）。
  *
- * ## 为什么不能复用 `engineEnvStatus`
+ * ## 为什么不能读 `store.engineEnvStatus`
  *
- * `store.engineEnvStatus` 是 **IndexTTS 的运行环境**（`WIRED_ENGINE = "index"`）。
- * 此前离线包的 Step 2 直接拿它当门槛，等于**要求用户先装 IndexTTS 才能做离线包** ——
- * 架构上是错的：离线包走 VITS 路线（见《离线语音包制作指导》§3.2），
- * 与 GSV / IndexTTS / BreezeTTS 三引擎**毫无关系**。
- * 用户报告"必须用三个模型之一吗"，正是这个错误耦合的表现。
+ * 那个 ref 装的是 **IndexTTS** 的环境（`WIRED_ENGINE = "index"`）。
+ * 离线包走 VITS 路线、有**自己的**权重目录（`models\offline`）与运行环境，
+ * 两者是**完全独立的两套**。
  *
- * ## 离线包真实需要什么
+ * 此前陷阱：面板读 `engineEnvStatus` → 在"与 IndexTTS 互不依赖"的正上方
+ * 显示了 IndexTTS 的体检单（`模型权重未就绪 · 权重目录 ...models\index-2.5`），
+ * 用户当场指出"表里不一"。**同屏同时说了两件互相矛盾的事。**
  *
- * 试听是"用素材快速合成一句"，走的是**离线包自己的运行时**（VITS + sherpa-onnx）。
- * 它由 `runtime::ENV_SPECS` 中 `engines` 含 `offline` 的规格提供；
- * 当前尚无该规格（`ENV_SPECS` 只有 index 一条），故：
- * - 若运行时就绪 → 可真实合成试听；
- * - 若未就绪 → **如实说明"试听需要 VITS 运行环境，尚未接入"**，
- *   并允许用户**跳过试听直接继续**（试听只是预期管理，不是制作离线包的必要条件）。
- *
- * ## 关键：试听不通过也必须能继续
- *
- * 文档 §Step 2 明确试听是"预期管理"环节。硬拦会变成
- * "没装 IndexTTS 就做不了离线包"的假门槛 —— 那正是本次要修的缺陷。
+ * 现改为按引擎取（`store.envStatusOf("offline")`）：装的是谁就读谁。
  */
-const offlinePreviewReady = computed(() => {
-  // 离线包自己的环境（不是 index 的）
-  return store.engineEnvStatus.engine_id === "offline" && store.engineEnvStatus.ready;
+const offlineEnv = computed(() => store.envStatusOf("offline"));
+
+/**
+ * 离线包**权重**是否就绪。
+ *
+ * 判据优先级：
+ * 1. 有环境状态 → 用它（`weights_ready`，与设置页同口径）；
+ * 2. 没有（尚未加载/浏览器态）→ 回落到 `assets` 层的
+ *    `inference_weights_ready`（同一事实的另一处真实检测，不会串台）。
+ *
+ * 都不撒谎：两者都是**真实检测**的结果，只是数据来源不同。
+ */
+const offlineWeightsReady = computed(() => {
+  const e = store.engineOf("offline" as Platform);
+  return offlineEnv.value?.weights_ready ?? e?.inference_weights_ready ?? false;
 });
+
+/** 离线包**权重目录**（真实路径，来自离线包自己的检测） */
+const offlineWeightsDir = computed(() => {
+  const fromEnv = offlineEnv.value?.weights_dir;
+  if (fromEnv) return fromEnv;
+  // 回落：从 assets 层的 weights_path 取（同样只针对 offline）
+  return store.engineOf("offline" as Platform)?.weights_path ?? "";
+});
+
+/**
+ * **试听**用的是哪个引擎（v4.11 修正了此前一个错误的说法）。
+ *
+ * ## 事实（读代码与文档得出，不是推测）
+ *
+ * 文档《离线语音包制作指导》§Step 2 写明：
+ *
+ * > 预览 = **零样本参考音频拼接方案**（后台用素材最佳一句做参考，快速合成 3 句）
+ *
+ * 而"零样本"能力在四家里只有 IndexTTS 有
+ * （《三平台适配架构设计》§1.1：`IndexTTS：仅参考音频（零样本，无模型文件）`）。
+ * VITS 恰恰**不能**零样本 —— 它是"一个音色一个模型"，必须先训练出 `G_latest.pth`
+ * 才能合成；而训练（§3.2）尚未接入。
+ *
+ * ## 所以
+ *
+ * - **离线包组包**（Step 4）用 VITS/ONNX —— 与三引擎无关 ✅
+ * - **试听**（Step 2）用 IndexTTS 的零样本 —— **确实要它** ✅
+ *
+ * 这两件事用的是**两套完全不同的东西**，此前被混为一谈：
+ * 我上一轮甚至写下"试听与三引擎毫无关系"——那是**错的**，
+ * 正确说法是"**组包**与三引擎无关，**试听**要靠 IndexTTS"。
+ *
+ * ## 为什么不能像组包那样绕开
+ *
+ * 组包能绕开，是因为它只做"打包文件"；试听要**真的合成出声音**，
+ * 就必须有个能零样本发声的模型。当前已实现的只有 IndexTTS，
+ * 故试听的前置条件 = IndexTTS 环境就绪。
+ */
+const previewEngineId = "index" as const;
+
+/** 试听引擎（IndexTTS）的环境状态 —— 与离线包自己的环境分开管理 */
+const previewEnv = computed(() => store.envStatusOf(previewEngineId));
+
+/**
+ * **试听**是否可用。
+ *
+ * 判据：试听引擎（IndexTTS）的运行环境就绪。
+ * 未加载时回落到 `engineEnvStatus`（它装的正是 index 的环境，**这里用是对口的**）。
+ */
+const offlinePreviewReady = computed(
+  () => (previewEnv.value ?? store.engineEnvStatus).ready,
+);
 
 const canSynth = computed(
   () =>
@@ -394,14 +452,23 @@ const canSynth = computed(
     !synthesizing.value,
 );
 
-/** 执行合成：真实子进程 → 读取产物字节 → Blob 播放（不做假进度） */
+/**
+ * 执行试听合成：真实子进程 → 读取产物字节 → Blob 播放（不做假进度）。
+ *
+ * ⚠️ 引擎用 `previewEngineId`（IndexTTS）而**不是** `platform.value`（"offline"）。
+ *
+ * 原因：离线包线自己**没有**合成规格（`ENV_SPECS` 无 `offline` 条目），
+ * 试听靠的是 IndexTTS 的零样本能力（见 `offlinePreviewReady` 注释）。
+ * 此前传 `platform.value` ⇒ 必报「offline 暂未配置运行环境，无法合成」，
+ * 一个永远走不通的调用。
+ */
 async function runSynth() {
   synthesizing.value = true;
   synthError.value = "";
   synthLogs.value = [];
   synthOutPath.value = "";
   try {
-    const res = await synthesizeTts(platform.value, refAudio.value, synthText.value, (e) => {
+    const res = await synthesizeTts(previewEngineId, refAudio.value, synthText.value, (e) => {
       if (e.kind === "log") {
         synthLogs.value.push(e.line);
         if (synthLogs.value.length > 200) synthLogs.value.shift();
@@ -920,8 +987,8 @@ void loadEngineCode();
                 <div class="flex items-center justify-between gap-2">
                   <div class="text-sm font-semibold text-foreground">试听预览</div>
                   <!--
-                    徽标状态改判**离线包自己的环境**，不再误用 IndexTTS 的。
-                    离线包走 VITS 路线，与三引擎无关（见 offlinePreviewReady 注释）。
+                    徽标判"试听环境"（IndexTTS 零样本），不判离线包组包权重 ——
+                    两者是不同的前置条件，见 offlinePreviewReady 注释。
                   -->
                   <Badge :variant="offlinePreviewReady ? 'success' : 'secondary'">
                     {{ offlinePreviewReady ? "可试听" : "试听暂不可用" }}
@@ -929,79 +996,120 @@ void loadEngineCode();
                 </div>
 
                 <!--
-                  真实环境状态行（v4.10 新增）。
-                  为什么需要：此前只显示"试听暂不可用"，用户看到会困惑
-                  "我的权重明明装了，为什么这里说不行？" ——
-                  其实"权重就绪"与"试听可用"是**两件事**，
-                  必须把已就绪的部分明确列出来，否则用户无法判断自己的安装有没有被读到。
+                  ══════ 本机环境检测结果（v4.11 修正）══════
+
+                  这里有**两件不同的事**，此前被混在一起讲，造成"表里不一"。
+                  现在分行列出、各行读各自的数据源：
+
+                  ① 离线包权重（`offlineWeightsReady` / `offlineWeightsDir`）
+                     = VITS/ONNX 模型文件在不在，供 **Step 4 组包**用；
+                       数据源是**离线包自己**的环境（`models\offline`）。
+                     ⚠️ 曾错误复用 `store.engineEnvStatus`（装的是 IndexTTS 的），
+                        于是在"与 IndexTTS 互不依赖"旁边显示了
+                        `权重未就绪 · models\index-2.5` —— 用户当场指出矛盾。
+
+                  ② 试听运行环境（`offlinePreviewReady`）
+                     = 能否**零样本合成分句**，供 **Step 2 试听**用；
+                       它靠 IndexTTS（当前唯一实现零样本的引擎），
+                       数据源就是这个引擎的环境。
                 -->
-                <div class="space-y-1 rounded-[var(--radius-control)] border border-border bg-surface-secondary px-3 py-2">
+                <div
+                  class="space-y-1 rounded-[var(--radius-control)] border border-border bg-surface-secondary px-3 py-2"
+                >
                   <div class="text-2xs font-medium text-muted-foreground">本机环境检测结果</div>
                   <div class="flex flex-wrap gap-x-4 gap-y-1">
                     <span class="flex items-center gap-1 text-2xs">
                       <component
-                        :is="store.engineEnvStatus.weights_ready ? CheckCircle2 : XCircle"
+                        :is="offlineWeightsReady ? CheckCircle2 : XCircle"
                         :class="
                           cn(
                             'size-3 shrink-0',
-                            store.engineEnvStatus.weights_ready ? 'text-success' : 'text-faint-foreground',
+                            offlineWeightsReady ? 'text-success' : 'text-faint-foreground',
                           )
                         "
                       />
-                      <span :class="store.engineEnvStatus.weights_ready ? 'text-success' : 'text-muted-foreground'">
-                        模型权重{{ store.engineEnvStatus.weights_ready ? "已就绪" : "未就绪" }}
+                      <span :class="offlineWeightsReady ? 'text-success' : 'text-muted-foreground'">
+                        组包所需权重（VITS）{{ offlineWeightsReady ? "已就绪" : "未下载" }}
                       </span>
                     </span>
                     <span class="flex items-center gap-1 text-2xs">
                       <component
                         :is="offlinePreviewReady ? CheckCircle2 : XCircle"
-                        :class="cn('size-3 shrink-0', offlinePreviewReady ? 'text-success' : 'text-faint-foreground')"
+                        :class="
+                          cn(
+                            'size-3 shrink-0',
+                            offlinePreviewReady ? 'text-success' : 'text-faint-foreground',
+                          )
+                        "
                       />
                       <span :class="offlinePreviewReady ? 'text-success' : 'text-muted-foreground'">
-                        试听运行环境{{ offlinePreviewReady ? "已就绪" : "未接入" }}
+                        试听环境{{ offlinePreviewReady ? "已就绪" : "未就绪" }}
                       </span>
                     </span>
                   </div>
-                  <!-- 权重目录（让用户能对上自己在设置页看到的那份） -->
+                  <!-- 权重目录：离线包自己的（models\offline），不是 index-2.5 -->
                   <div
-                    v-if="store.engineEnvStatus.weights_dir"
+                    v-if="offlineWeightsDir"
                     class="break-all font-mono text-2xs text-faint-foreground"
-                    :title="store.engineEnvStatus.weights_dir"
+                    :title="offlineWeightsDir"
                   >
-                    权重目录：{{ store.engineEnvStatus.weights_dir }}
+                    权重目录：{{ offlineWeightsDir }}
                   </div>
                 </div>
 
                 <!--
-                  离线包与三引擎无关：明确告知，消除"必须用三个模型之一吗"的困惑。
-                  这是用户报告的疑问点，属**产品信息缺失**而非用户误解。
+                  说清"两件事各靠什么"（回答用户"到底需要不需要"的追问）。
+
+                  ⚠️ 演进记录：这里先写过"与三引擎互不依赖，无需安装任何一个"
+                  （对组包成立、对试听不成立），又写过"试听与那三个无关"
+                  （同样不成立）—— 两次都因为**把两件事混成一件**而说错。
+                  用户一眼看出矛盾。现改为逐件分述，各说各的依赖。
                 -->
                 <div
                   class="flex items-start gap-2 rounded-[var(--radius-control)] border border-border bg-surface-secondary px-3 py-2"
                 >
                   <Info class="mt-0.5 size-3.5 shrink-0 text-faint-foreground" />
-                  <p class="text-2xs text-muted-foreground">
-                    离线包用 <span class="font-medium text-foreground">VITS 音色模型</span>，
-                    与 GSV / IndexTTS / BreezeTTS 三个在线引擎
-                    <strong class="text-foreground">互不依赖</strong> ——
-                    制作离线包无需安装其中任何一个。
-                  </p>
+                  <div class="space-y-1 text-2xs text-muted-foreground">
+                    <p>
+                      <strong class="text-foreground">生成离线包</strong>（第 4 步）用
+                      <span class="font-medium text-foreground">VITS 音色模型</span>，
+                      与 GSV / IndexTTS / BreezeTTS
+                      <strong class="text-foreground">无关</strong> ——
+                      不需要安装其中任何一个。
+                    </p>
+                    <p>
+                      <strong class="text-foreground">试听</strong>（本步）是另一件事：
+                      它要"用你上传的素材当场合成一句"，属于
+                      <span class="font-medium text-foreground">零样本</span>能力。
+                      VITS 做不到零样本（必须先训练出模型），
+                      所以试听需要另找一个零样本引擎 ——
+                      当前项目里<strong class="text-foreground">只有 IndexTTS 接好了运行环境</strong>，
+                      因此要试听就得先装它。
+                    </p>
+                    <p>
+                      离线包线<strong class="text-foreground">自己的</strong>试听方案
+                      （用训练产物 + sherpa-onnx 本地合成，见文档 §3.4）也在计划内，
+                      但依赖尚未接入的训练环节，所以暂时用不了。
+                      不想装 IndexTTS 完全没问题 ——
+                      <strong class="text-foreground">跳过试听即可，不影响出包</strong>。
+                    </p>
+                  </div>
                 </div>
 
-                <!-- 试听环境未接入：如实说明，并且**不阻断**后续步骤 -->
+                <!-- 试听环境未就绪：如实说明，并且**不阻断**后续步骤 -->
                 <div
                   v-if="!offlinePreviewReady"
                   class="space-y-2 rounded-[var(--radius-control)] border border-warning-line bg-warning-soft px-3 py-2"
                 >
                   <p class="text-2xs text-warning">
-                    试听需要离线包自己的运行环境（VITS 推理），
-                    <span class="font-medium">当前版本尚未接入</span>。
+                    试听环境（IndexTTS 零样本合成）{{ previewEnv ? "未就绪" : "状态未知" }}，
+                    <span class="font-medium">本机暂时无法试听</span>。
                     <strong>这不影响生成离线包</strong> —— 可以跳过试听直接继续，
-                    或在「设置」里查看环境状态。
+                    或到「设置 → 引擎中心」安装 IndexTTS 运行环境后再回来。
                   </p>
                   <div class="flex items-center gap-2">
                     <Button size="sm" variant="outline" @click="router.push('/settings')">
-                      <Download class="size-3.5" /> 查看环境状态
+                      <Download class="size-3.5" /> 去安装试听环境
                     </Button>
                     <Button size="sm" variant="text" @click="step = 2">
                       跳过试听，直接继续 <ArrowRight class="size-3.5" />
