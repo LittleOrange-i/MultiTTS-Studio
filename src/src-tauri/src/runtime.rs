@@ -1001,12 +1001,20 @@ pub async fn install(
     // 早期版本把环境建在 runtimes/<engine_id>，先迁移避免重复下载
     migrate_legacy_env(engine_id, spec);
 
-    // 让"开了代理"真的生效：uv / Python 下载 / pip / 子进程统一继承
+    // 让"开了代理"真的生效：uv / Python 下载 / pip / 子进程统一继承。
+    // 代理总开关关闭时 apply_proxy_to_process 会清除环境变量并返回 None，
+    // 因此这里如实说明是"未启用"而非"未检测到" —— 前者是用户的主动选择。
     let proxy = crate::settings::apply_proxy_to_process();
     let _ = on_event.send(RuntimeEvent::Log {
         line: match &proxy {
             Some(p) => format!("已启用代理：{p}"),
-            None => "未检测到代理，直连（优先国内镜像）".to_string(),
+            None => {
+                if crate::settings::settings_snapshot().proxy_enabled {
+                    "代理已开启但未找到可用配置，当前直连（优先国内镜像）".to_string()
+                } else {
+                    "未启用代理，直连（优先国内镜像）".to_string()
+                }
+            }
         },
     });
 

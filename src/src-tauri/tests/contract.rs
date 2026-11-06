@@ -60,12 +60,15 @@ fn engine_status_field_names_match_frontend() {
         recommend_vram_gb: 6, detection: "x".into(),
         weights_installed: false, weights_path: None, weights_size_mb: None,
         inference_weights_ready: false, weights_note: "权重未下载".into(),
+        cpu_capable: true, cpu_note: "支持 CPU 推理".into(),
     };
     let k = keys(&serde_json::to_value(&e).unwrap());
     for f in [
         "id", "installed", "running", "size_mb", "path", "license", "recommend_vram_gb",
         "weights_installed", "weights_path", "weights_size_mb",
         "inference_weights_ready", "weights_note", "detection",
+        // v4.2 新增：CPU 可用性标识（前端「引擎中心」据此显示「支持 CPU」徽标）
+        "cpu_capable", "cpu_note",
     ] {
         assert!(k.contains(&f.to_string()), "EngineStatus 缺少字段 {f}");
     }
@@ -78,8 +81,12 @@ fn settings_field_names_match_frontend() {
         data_dir: None,
         download_mirror: multitts_studio_lib::settings::DownloadMirror::Modelscope,
         keep_partial_downloads: true,
+        // v4.2 新增：代理总开关（默认关闭）+ 端口自动探测开关 + 旧数据迁移标记
+        proxy_enabled: false,
+        auto_detect_proxy: false,
         use_system_proxy: true,
         proxy_url: None,
+        legacy_migrated_to: None,
     };
     let j = serde_json::to_value(&s).unwrap();
     let k = keys(&j);
@@ -89,15 +96,78 @@ fn settings_field_names_match_frontend() {
         "keep_partial_downloads",
         "use_system_proxy",
         "proxy_url",
+        "proxy_enabled",
+        "auto_detect_proxy",
+        "legacy_migrated_to",
     ] {
         assert!(k.contains(&f.to_string()), "Settings 缺少字段 {f}（实际：{k:?}）");
     }
     assert_eq!(j["download_mirror"], "modelscope", "镜像标识应为 kebab-case");
     assert_eq!(j["keep_partial_downloads"], true);
+    // 默认必须**关闭**代理总开关 —— 这是"未开代理却被自动代理"缺陷的回归防护
+    assert!(
+        !multitts_studio_lib::settings::Settings::default().proxy_enabled,
+        "代理总开关默认必须为关闭，否则会复现『未开系统代理却被自动启用』的问题"
+    );
+    assert!(
+        !multitts_studio_lib::settings::Settings::default().auto_detect_proxy,
+        "端口自动探测默认必须关闭"
+    );
     assert_eq!(
         serde_json::to_value(multitts_studio_lib::settings::DownloadMirror::HfMirror).unwrap(),
         "hf-mirror"
     );
+}
+
+#[test]
+fn proxy_test_result_field_names_match_frontend() {
+    // 「代理」页的"测试连接"结果结构
+    let r = multitts_studio_lib::settings::ProxyTestResult {
+        ok: true,
+        target: "https://example.com".into(),
+        proxy: Some("http://127.0.0.1:7890".into()),
+        status: Some(200),
+        elapsed_ms: 123,
+        message: "成功".into(),
+    };
+    let k = keys(&serde_json::to_value(&r).unwrap());
+    for f in ["ok", "target", "proxy", "status", "elapsed_ms", "message"] {
+        assert!(k.contains(&f.to_string()), "ProxyTestResult 缺少字段 {f}");
+    }
+}
+
+#[test]
+fn proxy_resolution_field_names_match_frontend() {
+    // 「代理」页用于解释"为什么是这个地址"的结构
+    let r = multitts_studio_lib::settings::ProxyResolution {
+        enabled: false,
+        effective: None,
+        source: "disabled".into(),
+        note: "未启用".into(),
+    };
+    let k = keys(&serde_json::to_value(&r).unwrap());
+    for f in ["enabled", "effective", "source", "note"] {
+        assert!(k.contains(&f.to_string()), "ProxyResolution 缺少字段 {f}");
+    }
+}
+
+#[test]
+fn migrate_report_field_names_match_frontend() {
+    // 数据目录迁移的**真实统计**（供 UI 展示"到底迁了多少"）
+    let r = multitts_studio_lib::settings::MigrateReport {
+        source: Some("D:/old".into()),
+        target: "D:/new".into(),
+        files_copied: 12,
+        bytes_copied: 3456,
+        skipped: false,
+        message: "已复制 12 个文件".into(),
+    };
+    let k = keys(&serde_json::to_value(&r).unwrap());
+    for f in [
+        "source", "target", "files_copied", "bytes_copied", "skipped", "message",
+    ] {
+        assert!(k.contains(&f.to_string()), "MigrateReport 缺少字段 {f}");
+    }
 }
 
 #[test]
@@ -179,7 +249,7 @@ fn rfc3339_timestamp_is_well_formed() {
     assert_eq!(&s[4..5], "-");
     assert_eq!(&s[10..11], "T");
     let year: i32 = s[0..4].parse().expect("年份应为数字");
-    assert!(year >= 2024 && year <= 2100, "年份异常：{year}");
+    assert!((2024..=2100).contains(&year), "年份异常：{year}");
     let month: u32 = s[5..7].parse().expect("月份应为数字");
     assert!((1..=12).contains(&month), "月份越界：{month}");
     let day: u32 = s[8..10].parse().expect("日期应为数字");

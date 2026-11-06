@@ -4,6 +4,7 @@ import { useRouter } from "vue-router";
 import { useAppStore, PLATFORMS } from "@/stores/app";
 import VoiceAssetCard from "@/components/business/VoiceAssetCard.vue";
 import Badge from "@/components/ui/Badge.vue";
+import Button from "@/components/ui/Button.vue";
 import Skeleton from "@/components/ui/Skeleton.vue";
 import { Plus, Mic } from "lucide-vue-next";
 
@@ -33,12 +34,9 @@ const byPlatform = computed(() =>
       </div>
       <div class="flex items-center gap-2">
         <Badge v-if="!loading" variant="secondary">共 {{ store.voices.length }} 个</Badge>
-        <button
-          class="inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-control)] border border-border-strong bg-card px-4 text-sm text-foreground transi-feedback hover:border-primary hover:text-primary"
-          @click="router.push('/wizard/offline')"
-        >
+        <Button variant="outline" @click="router.push('/wizard/offline')">
           <Plus class="size-3.5" /> 新建
-        </button>
+        </Button>
       </div>
     </header>
 
@@ -88,12 +86,9 @@ const byPlatform = computed(() =>
       <p class="max-w-sm text-center text-2xs text-faint-foreground">
         走一次离线语音包向导，或在音色设计平台用一段参考音频/文字描述创建音色。
       </p>
-      <button
-        class="inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-control)] bg-primary px-4 text-sm text-primary-foreground transi-feedback hover:bg-primary-hover"
-        @click="router.push('/wizard/offline')"
-      >
+      <Button size="sm" @click="router.push('/wizard/offline')">
         <Plus class="size-3.5" /> 开始创建音色
-      </button>
+      </Button>
     </div>
   </div>
 </template>

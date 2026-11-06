@@ -9,9 +9,17 @@
 @theme {
   /* ── 表面层级（v4.0 TDesign 对齐）──
      TDesign：页面底 #eee、容器白、次级容器 #f3f3f3；
-     层级完全依赖「底色 + 描边 + 留白」，不使用阴影/纹理。 */
+     层级完全依赖「底色 + 描边 + 留白」，不使用阴影/纹理。
+
+     v4.4 修正：`--color-sidebar` 此前与 `--color-background` **同为 #f3f3f3**，
+     于是侧栏与主内容区之间只剩一条 1px 描边可辨 —— 这正是"层级平、缺结构"的观感来源
+     （实测截图里侧栏与页面糊成一片）。改按 TDesign 令牌语义取值：
+     导航是**容器**（container 白），页面是**底**（page 灰），二者形成一层真实的明度差。
+     「次级容器」原语义（同一容器内的分区，如弹窗底栏）单列 `--color-surface-secondary`，
+     不再与导航面共用一个令牌 —— 两者一旦共址，改导航配色就会误伤弹窗。 */
   --color-window: #f3f3f3; /* 标题栏 / 状态栏 */
-  --color-sidebar: #f3f3f3; /* 侧栏 / 检查器 */
+  --color-sidebar: #ffffff; /* 侧栏 / 检查器：**导航容器面**（TDesign container） */
+  --color-surface-secondary: #f3f3f3; /* 次级容器面：弹窗底栏等同一容器内的分区 */
   --color-background: #f3f3f3; /* 主内容区页面底（TDesign page #f3f3f3） */
   --color-card: #ffffff; /* 卡片 / 表格 / 面板（TDesign container） */
   --color-card-foreground: #1b1b1b;
@@ -155,7 +163,8 @@
    ============================================================ */
 .dark {
   --color-window: #141414;
-  --color-sidebar: #181818;
+  --color-sidebar: #232323; /* 导航容器面：暗色下同样**抬起**（此前 #181818 比页面底更暗，方向与浅色相反） */
+  --color-surface-secondary: #1c1c1c;
   --color-background: #1c1c1c;
   --color-card: #232323;
   --color-card-foreground: #f2f2f2;
@@ -227,6 +236,8 @@
   --dur-fast: 100ms;
   --dur-base: 140ms;
   --dur-layer: 160ms;
+  /* TDesign Slow（280ms）：用于容器尺寸变化（如展开/收起）这类"大幅"动效 */
+  --dur-slow: 280ms;
   /* Fluent 标准缓动：无回弹、无过冲 */
   --ease-fluent: cubic-bezier(0.2, 0, 0, 1);
   /* 入场缓动：轻微减速，比标准缓动更"顺滑" */
@@ -245,7 +256,7 @@
   --td-brand-color-light: var(--color-primary-soft);
   --td-bg-color-page: var(--color-background);
   --td-bg-color-container: var(--color-card);
-  --td-bg-color-secondarycontainer: var(--color-sidebar);
+  --td-bg-color-secondarycontainer: var(--color-surface-secondary);
   --td-text-color-primary: var(--color-foreground);
   --td-text-color-secondary: var(--color-muted-foreground);
   --td-text-color-placeholder: var(--color-faint-foreground);
@@ -261,21 +272,6 @@
   --td-shadow-3: var(--shadow-pop);
 }
 
-/* 平台色环境阴影（v2.0 §3.2）：为带平台上下文的卡片/徽标提供同色相投影。
-   用法：元素加 .shadow-plat-gsv 等，再引用 var(--ambient) 到 box-shadow。 */
-.shadow-plat-offline {
-  --ambient: var(--color-plat-offline);
-}
-.shadow-plat-gsv {
-  --ambient: var(--color-plat-gsv);
-}
-.shadow-plat-index {
-  --ambient: var(--color-plat-index);
-}
-.shadow-plat-breeze {
-  --ambient: var(--color-plat-breeze);
-}
-
 /* ============================================================
    背景（v4.0 TDesign 对齐）：纯平面
    层级完全依赖「背景色 + 1px 描边 + 留白」，不使用网格/噪点/光斑等装饰。
@@ -286,10 +282,6 @@
   z-index: var(--z-base, 0);
   pointer-events: none;
   background: var(--bg-base);
-}
-/* 纯色工作台覆盖（保留该类名以兼容既有引用） */
-.surface-solid {
-  background: var(--color-background) !important;
 }
 
 html,
@@ -317,16 +309,18 @@ body {
   letter-spacing: var(--tracking-normal);
 }
 
-/* 滚动条：12px Windows 原生（§6.1），替代 6px 网页细线 */
+/* 滚动条：12px Windows 原生（§6.1），替代 6px 网页细线。
+   轨道**透明**（此前填 `--color-sidebar`）—— 侧栏底色从 #f3f3f3 改为容器白后，
+   轨道若继续跟随侧栏色，会在白侧栏里拉出一条灰带；透明则由承载面透出，天然一致。 */
 ::-webkit-scrollbar {
   width: 12px;
   height: 12px;
 }
 ::-webkit-scrollbar-track {
-  background: var(--color-sidebar);
+  background: transparent;
 }
 ::-webkit-scrollbar-corner {
-  background: var(--color-sidebar);
+  background: transparent;
 }
 ::-webkit-scrollbar-thumb {
   background: var(--color-border-strong);
@@ -474,35 +468,20 @@ body {
 
 /* ============================================================
    兼容别名（v4.0 · TDesign 对齐）
-   旧类名统一降级为「淡入」或「无效果」，
-   避免残留的装饰性动效破坏 TDesign 的克制原则。
+   v4.1 清理：已删除全部无消费方的死代码定义 ——
+   `.aurora-blob` / `.blob-drift` / `.blob-drift-slow` / `.float-soft`
+   （背景光斑与图标浮动，v4.0 改纯平面后彻底停用）、
+   `.text-gradient`（文字渐变 → 此前已把唯一使用点 HomeView 改为常规文字色）、
+   `.progress-shimmer` / `.progress-indeterminate`（流光进度 → v4.0 取消）、
+   `.surface-solid` / `.shadow-plat-*`（v2.0 材质体系残留）。
+   保留 `.enter-stagger` / `.enter-fade` 是因为**仍有 6 个页面的 24 处在用**。
    ============================================================ */
-/* 逐项入场 → 单一淡入（TDesign 不建议为列表/卡片编排逐项动画） */
+/* 逐项入场 → 单一淡入（TDesign 不建议为列表/卡片编排逐项动画）。
+   注意：模板里传入的 `--stagger-i` 与 `animation-delay` 已无效果，
+   保留属性仅为避免大面积改模板；新增代码不应再传。 */
 .enter-stagger,
 .enter-fade {
   animation: fade-in var(--dur-base) var(--ease-enter) both;
-}
-/* 进度流光 / 不确定轨道 → 取消 */
-.progress-shimmer::after {
-  content: none;
-}
-.progress-indeterminate {
-  background: var(--color-muted);
-  animation: none;
-}
-/* 背景光斑 / 图标浮动 → 停用（v4.0 背景为纯平面） */
-.aurora-blob,
-.blob-drift,
-.blob-drift-slow,
-.float-soft {
-  display: none;
-}
-/* 文字渐变 → 常规文字色 */
-.text-gradient {
-  background: none;
-  -webkit-background-clip: initial;
-  background-clip: initial;
-  color: inherit;
 }
 
 /* 尊重系统"减少动态效果"设置（无障碍硬要求） */

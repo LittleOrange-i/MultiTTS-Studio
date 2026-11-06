@@ -1,0 +1,117 @@
+name: CI
+
+# 项目质量门禁（v4.1 建立）
+#
+# 为什么必须有这份配置：
+# 本次审查发现的问题中，**多数本可被自动化拦住**——
+#   · `@tauri-apps/plugin-dialog` 未安装导致 npm run build 完全失败（锁文件已声明，实体缺失）
+#   · `collect_resource_usage()` CPU 恒 100%（违反"诚实原则"的假数据）
+#   · 30 个 `vue-tsc` 误 emit 的 `.js` 产物被提交并遮蔽 `.ts` 源文件
+#   · clippy 从"0 警告"回归到 3 警告却无人发现
+# 以下 job 逐条对应上述回归点。
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # clippy 警告一律视为错误（对应"0 警告"基线）
+  RUSTFLAGS: -D warnings
+
+jobs:
+  # ────────────────────────────────────────────────
+  # 前端：依赖完整性 + 类型检查 + 构建 + 无编译产物污染
+  # ────────────────────────────────────────────────
+  frontend:
+    name: 前端（类型 / 构建 / 产物洁净）
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/package-lock.json
+
+      # `npm ci` 严格按锁文件安装：任何"锁文件有、实体缺失"的依赖会在此暴露
+      - name: 安装依赖（严格按锁文件）
+        run: npm ci
+
+      # 显式校验关键依赖确实落地 —— 直接对应 plugin-dialog 缺失导致的构建失败
+      - name: 校验 Tauri 前端依赖完整性
+        run: |
+          for pkg in @tauri-apps/api @tauri-apps/plugin-dialog; do
+            if [ ! -d "node_modules/$pkg" ]; then
+              echo "::error::依赖 $pkg 未安装（package.json 已声明）"
+              exit 1
+            fi
+          done
+
+      - name: 类型检查
+        run: npx vue-tsc -b --force
+
+      - name: 生产构建
+        run: npx vite build
+
+      # 防"编译产物污染源码树"回归：src/ 为纯 TS 源目录，不得出现 .js/.jsx
+      - name: 校验源码树无编译产物
+        run: |
+          found=$(find src -type f \( -name '*.js' -o -name '*.jsx' \) -not -name '*.config.js' || true)
+          if [ -n "$found" ]; then
+            echo "::error::检测到编译产物落入源码目录（会遮蔽同名 .ts 源文件）："
+            echo "$found"
+            exit 1
+          fi
+
+      - name: 校验工作区干净（无意外改动）
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::构建过程改动了工作区，疑似误 emit："
+            git status --porcelain
+            exit 1
+          fi
+
+  # ────────────────────────────────────────────────
+  # Rust：测试 + clippy + 无 clippy 警告
+  # ────────────────────────────────────────────────
+  rust:
+    name: Rust（测试 / clippy）
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/src-tauri
+    steps:
+      - uses: actions/checkout@v4
+
+      # Tauri 在 Linux 需要系统 WebKit 依赖
+      - name: 安装 Tauri 系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libgtk-3-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/src-tauri
+
+      - name: 测试（单元 + 契约）
+        run: cargo test --all-targets
+
+      - name: clippy（警告即失败）
+        run: cargo clippy --all-targets -- -D warnings

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { Package, Target, Zap, Palette, ArrowRight, Info } from "lucide-vue-next";
+import { Package, Target, Zap, Palette, ArrowRight, Info, Cpu } from "lucide-vue-next";
 import { useAppStore, type PlatformMeta } from "@/stores/app";
 import { meetsRecommendedVram } from "@/api";
 import Badge from "@/components/ui/Badge.vue";
@@ -121,6 +121,12 @@ const chips = computed(() => {
       <div class="flex flex-wrap gap-1">
         <Badge v-for="c in chips" :key="c" variant="secondary">{{ c }}</Badge>
         <Badge v-if="meta.licenseNote === 'non-commercial'" variant="warning">非商用</Badge>
+        <!-- CPU 可用性：无独显用户在**选择平台时**就需要知道，不能等下载完才发现 -->
+        <Tooltip :content="meta.cpuNote">
+          <Badge :variant="meta.cpuCapable ? 'success' : 'outline'" class="gap-1">
+            <Cpu class="size-2.5" />{{ meta.cpuCapable ? "支持 CPU" : "需 GPU" }}
+          </Badge>
+        </Tooltip>
       </div>
 
       <!-- 显存建议（真实数据；最低信息层级，不表达"门槛"） -->

@@ -15,6 +15,7 @@ import {
 } from "lucide-vue-next";
 import { PLATFORMS, useAppStore, type Platform } from "@/stores/app";
 import { synthesizeTts, fetchDataFileBytes, isTauri } from "@/api";
+import { AUDIO_EXTENSIONS, pickFile } from "@/api/dialog";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Card from "@/components/ui/Card.vue";
@@ -168,12 +169,8 @@ async function pickRefFile() {
     return;
   }
   try {
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const picked = await open({
-      multiple: false,
-      filters: [{ name: "音频", extensions: ["wav", "mp3", "m4a", "flac", "ogg", "aac"] }],
-    });
-    if (typeof picked !== "string") return;
+    const picked = await pickFile(AUDIO_EXTENSIONS, "音频");
+    if (!picked) return; // 用户取消
     const err = await store.importMaterialToLibrary(picked);
     if (err) {
       toast.error(err);
@@ -215,7 +212,7 @@ const notImplementedWhy = computed(() => {
         <div class="flex items-center gap-2">
           <span :class="cn('size-2 rounded-full bg-plat-' + platform)" />
           <h1 class="font-display text-lg font-semibold text-foreground">
-            {{ meta?.name }} · {{ wiz.steps[0] }}
+            {{ meta?.name }} · {{ wiz.steps[step] }}
           </h1>
         </div>
         <div class="flex-1" />
@@ -303,9 +300,10 @@ const notImplementedWhy = computed(() => {
               @dragleave="dragging = false"
               @drop.prevent="onDrop"
             >
-              <!-- 中心图标：44px 方形 / 8px 圆角 / 1px 描边；缓浮动效暗示"可投放" -->
+              <!-- 中心图标：44px 方形 / 6px 圆角 / 1px 描边
+                   （v4.0 纯平面：已移除 v1.0 的 float-soft 浮动动效） -->
               <div
-                class="float-soft flex size-11 items-center justify-center rounded-[var(--radius-menu)] border border-border bg-background"
+                class="flex size-11 items-center justify-center rounded-[var(--radius-menu)] border border-border bg-background"
               >
                 <Upload class="size-5 text-faint-foreground" />
               </div>
@@ -313,6 +311,10 @@ const notImplementedWhy = computed(() => {
               <p class="text-2xs text-faint-foreground">
                 支持 wav / mp3 / m4a / mp4 / mkv（自动提音轨）
               </p>
+              <!-- 文件选择触发器：此处**刻意**用 <span> 而非 <Button> ——
+                   它需要嵌在 <label> 内借用 label 的原生"点击唤起文件对话框"行为，
+                   而 <button> 嵌在 <label> 中会产生事件冲突（且触发两次）。
+                   故这是"标签样式化"而非"按钮仿制品"，勿按假按钮处理。 -->
               <label :class="cn('mt-1', modelReady ? 'cursor-pointer' : 'cursor-not-allowed')">
                 <span
                   :class="

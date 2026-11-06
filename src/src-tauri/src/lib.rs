@@ -40,21 +40,38 @@ fn get_resource_usage() -> (f32, u64, u64) {
 }
 
 /// 检测全部 TTS 引擎的安装状态（真实扫描引擎目录与权重目录）。
+///
+/// **v4.1：改为异步 + 阻塞线程池执行**。
+/// 该命令会递归统计每个引擎目录与权重目录的体积（`dir_size_mb`，深度 4），
+/// 引擎目录动辄上万文件；此前的同步命令会**占用 Tauri 的 IPC 处理线程**，
+/// 期间界面上的其他调用（如资源轮询）会出现可感知的卡顿。
+/// 放入 `spawn_blocking` 后主线程不再被文件 IO 阻塞。返回类型不变，前端无感。
 #[tauri::command]
-fn get_engine_status() -> Vec<EngineStatus> {
-    assets::detect_all_engines()
+async fn get_engine_status() -> Result<Vec<EngineStatus>, String> {
+    tauri::async_runtime::spawn_blocking(assets::detect_all_engines)
+        .await
+        .map_err(|e| format!("引擎状态检测失败：{e}"))
 }
 
 /// 扫描素材库目录，返回真实文件清单（含 ffprobe 元数据）。
+///
+/// **v4.1：改为异步 + 阻塞线程池执行**。
+/// 每个素材都要起一个 `ffprobe` 子进程读时长/采样率/声道，是典型的**逐文件外部进程调用**；
+/// 素材较多时同步执行会长时间占用 IPC 线程。返回类型不变，前端无感。
 #[tauri::command]
-fn scan_materials() -> Vec<MaterialItem> {
-    assets::scan_materials()
+async fn scan_materials() -> Result<Vec<MaterialItem>, String> {
+    tauri::async_runtime::spawn_blocking(assets::scan_materials)
+        .await
+        .map_err(|e| format!("素材扫描失败：{e}"))
 }
 
 /// 把本地音频/视频文件导入素材库（真实复制落盘），返回最新清单。
+/// 复制 + 重新扫描同样含文件 IO 与 ffprobe 子进程，放阻塞线程池。
 #[tauri::command]
-fn import_material(src_path: String) -> Result<Vec<MaterialItem>, String> {
-    assets::import_material(&src_path)
+async fn import_material(src_path: String) -> Result<Vec<MaterialItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || assets::import_material(&src_path))
+        .await
+        .map_err(|e| format!("导入任务执行失败：{e}"))?
 }
 
 /// 读取已保存的音色资产（文件不存在则返回空列表，非 mock）。
@@ -99,10 +116,41 @@ fn set_proxy(proxy_url: Option<String>, use_system_proxy: bool) -> Result<Settin
     })
 }
 
-/// 当前实际生效的代理地址（供 UI 确认"到底有没有被代理到"）
+/// 代理**总开关**：关闭时完全不使用任何代理（不读环境变量/系统代理/不探测端口）
+#[tauri::command]
+fn set_proxy_enabled(enabled: bool) -> Result<Settings, String> {
+    settings::update_settings(|s| s.proxy_enabled = enabled)
+}
+
+/// 是否自动探测本机常见代理端口（关闭可避免"意外指向某个监听端口"）
+#[tauri::command]
+fn set_auto_detect_proxy(enabled: bool) -> Result<Settings, String> {
+    settings::update_settings(|s| s.auto_detect_proxy = enabled)
+}
+
+/// 当前生效的代理地址（供 UI 确认"到底有没有被代理到"）
 #[tauri::command]
 fn get_effective_proxy() -> Option<String> {
     settings::resolve_proxy()
+}
+
+/// 代理解析详情（含**来源**，用于解释"为什么是这个地址"）
+#[tauri::command]
+fn get_proxy_resolution() -> settings::ProxyResolution {
+    settings::resolve_proxy_detailed()
+}
+
+/// 当前镜像的测试目标 URL（「代理」页的"测试连接"默认指向这里 —— 即用户真正要访问的目标源）
+#[tauri::command]
+fn get_proxy_test_url() -> String {
+    download::current_probe_url()
+}
+
+/// **真实**测试代理连通性：对指定目标源发起经代理的 HTTP 请求。
+/// 返回状态码/耗时/人话结论；连不上时也返回 `Ok`（`ok: false`），便于 UI 展示原因。
+#[tauri::command]
+async fn test_proxy(test_url: String) -> Result<settings::ProxyTestResult, String> {
+    settings::test_proxy(&test_url).await
 }
 
 /// 读取应用设置（数据目录、下载镜像、代理）。
@@ -131,20 +179,39 @@ fn get_legacy_data_dir() -> Option<String> {
 }
 
 /// 切换数据目录（可选迁移旧数据），迁移过程通过 Channel 推送进度。
+/// 返回新设置 + **真实迁移统计**（复制了多少文件/字节，供用户核对）。
 #[tauri::command]
 async fn set_data_dir(
     new_dir: String,
     migrate: bool,
     on_event: Channel<MigrateEvent>,
-) -> Result<Settings, String> {
+) -> Result<DataDirResult, String> {
     // 复制 GB 级数据是阻塞操作，放到阻塞线程池，避免占用异步运行时
-    tauri::async_runtime::spawn_blocking(move || {
+    let (settings, report) = tauri::async_runtime::spawn_blocking(move || {
         settings::set_data_dir(&new_dir, migrate, |ev| {
             let _ = on_event.send(ev);
         })
     })
     .await
-    .map_err(|e| format!("迁移任务执行失败：{e}"))?
+    .map_err(|e| format!("迁移任务执行失败：{e}"))??;
+
+    // 迁移后再查一次"是否仍需提示旧数据"，把真实结论回给前端
+    let legacy_pending = settings::legacy_data_dir().is_some();
+
+    Ok(DataDirResult {
+        settings,
+        report,
+        legacy_pending,
+    })
+}
+
+/// 数据目录切换的返回：设置快照 + 迁移报告（字段名即前端 TS 字段名）
+#[derive(serde::Serialize)]
+struct DataDirResult {
+    settings: Settings,
+    report: settings::MigrateReport,
+    /// 迁移后是否仍需提示旧数据（正常迁移成功后应为 false）
+    legacy_pending: bool,
 }
 
 /// 当前镜像下各引擎的可下载状态（只做本地映射表判定，不联网）。
@@ -307,7 +374,12 @@ pub fn run() {
             get_app_data_dir,
             get_settings,
             set_proxy,
+            set_proxy_enabled,
+            set_auto_detect_proxy,
             get_effective_proxy,
+            get_proxy_resolution,
+            get_proxy_test_url,
+            test_proxy,
             set_download_mirror,
             get_default_data_dir,
             get_legacy_data_dir,

@@ -8,6 +8,13 @@ import { cn } from "@/lib/utils";
  * TDesign Tag：默认**浅色底 + 同色文字**，无描边（描边仅用于 outline 变体）；
  * 高度 22px、圆角 3px、内边距 8px、12px 字号。
  * 语义色仅承担对应语义（不拿成功绿/警告橙做装饰）。
+ *
+ * ## 关于 `interactive` / `disabled`
+ *
+ * 这两个属性来自 UI 设计方案 v2.0 §5.1「Badge 补 hover/disabled」，
+ * 属**规格交付物**，当前业务侧尚无调用方（21 处 `<Badge>` 全部为静态徽标）。
+ * 保留原因：v2.0 §5 的四态矩阵是已确认的设计基线，删除后回加属无效往返。
+ * 若后续确认不再需要可交互徽标，应连同 `--variant` 的交互态一并移除。
  */
 const badgeVariants = cva(
   "inline-flex h-[22px] items-center gap-1 rounded-[var(--radius-control)] px-2 text-xs font-normal whitespace-nowrap",

@@ -349,6 +349,35 @@ fn hf_host(mirror: DownloadMirror) -> &'static str {
     }
 }
 
+/// 当前镜像下、**适合做代理连通性测试**的目标 URL。
+///
+/// 为什么用这个而不是通用探针地址：用户配代理的**目的就是下载权重**，
+/// 因此"能不能连上目标源"才是真正要验证的问题。
+/// 通用探针（如 google.com）在某些网络下本身不可达，
+/// 会造成"代理明明是好的却测出失败"的误判。
+///
+/// 这里取一个**体积极小、无需鉴权**的元数据端点：
+/// - 魔搭：模型仓库文件清单 API
+/// - HuggingFace / hf-mirror：模型信息 API（`/api/models/<repo>`）
+pub fn probe_url_for_mirror(mirror: DownloadMirror) -> String {
+    // 优先用体积小、必然存在的代表仓库
+    let repo = "IndexTeam/IndexTTS-2.5";
+    match mirror {
+        DownloadMirror::Modelscope => {
+            let (ns, name) = repo.split_once('/').unwrap_or(("IndexTeam", "IndexTTS-2.5"));
+            format!("https://modelscope.cn/api/v1/models/{ns}/{name}")
+        }
+        DownloadMirror::Huggingface | DownloadMirror::HfMirror => {
+            format!("{}/api/models/{repo}", hf_host(mirror))
+        }
+    }
+}
+
+/// 当前镜像的测试 URL（供「代理」页"测试连接"用）
+pub fn current_probe_url() -> String {
+    probe_url_for_mirror(crate::settings::settings_snapshot().download_mirror)
+}
+
 /// 单文件下载地址
 fn file_url(mirror: DownloadMirror, repo: &str, path: &str) -> Result<String, String> {
     match mirror {
@@ -899,7 +928,7 @@ async fn download_all(ctx: &DlCtx, files: &[RemoteFile]) -> Result<(), String> {
     let (mut big, small): (Vec<&RemoteFile>, Vec<&RemoteFile>) =
         files.iter().partition(|f| f.size > CHUNK_THRESHOLD);
     // 大文件按体积降序：先啃最大的，避免最后卡在超大文件
-    big.sort_by(|a, b| b.size.cmp(&a.size));
+    big.sort_by_key(|f| std::cmp::Reverse(f.size));
 
     let mut index: u32 = 0;
     for file in big {

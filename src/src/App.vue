@@ -1,11 +1,9 @@
 <script setup lang="ts">
-import { onMounted, onBeforeUnmount, computed } from "vue";
-import { useRoute } from "vue-router";
+import { onMounted, onBeforeUnmount } from "vue";
 import { useAppStore } from "@/stores/app";
 import AppTitleBar from "@/components/layout/AppTitleBar.vue";
 import AppSidebar from "@/components/layout/AppSidebar.vue";
 import AppMobileNav from "@/components/layout/AppMobileNav.vue";
-import AppInspector from "@/components/layout/AppInspector.vue";
 import AppStatusBar from "@/components/layout/AppStatusBar.vue";
 import CommandPalette from "@/components/business/CommandPalette.vue";
 import Toaster from "@/components/ui/Toaster.vue";
@@ -13,20 +11,18 @@ import { useGlobalShortcuts } from "@/composables/useGlobalShortcuts";
 
 /** App Shell（§2 三栏布局）
  * ① 标题栏 40px（Windows caption 标准高度；窗口按钮在**右上角**，见 AppTitleBar）
- * ② 侧栏 232↔64  ③ 主内容  ④ 检查器 300  ⑤ 状态栏 32
+ * ② 侧栏 232↔64  ③ 主内容  ④ 页面自带右栏（见 router.ts 的 InspectorMode）  ⑤ 状态栏 32
  * v2.0：三层背景材质由全局 .app-canvas 承载；启动时拉取真实硬件/引擎/素材/音色
- * v3.1：窗口装饰按操作系统差异化（Windows/Linux 控件在右，macOS 交通灯在左） */
+ * v3.1：窗口装饰按操作系统差异化（Windows/Linux 控件在右，macOS 交通灯在左）
+ * v4.1：主题切换统一收口到 useTheme（此前此处重复 toggle，属冗余逻辑）
+ *       右栏不再由骨架层代渲染空槽位，改由页面自持（详见 router.ts 注释） */
 const store = useAppStore();
-useGlobalShortcuts();
-
-/** 骨架层右栏：仅当路由显式声明 meta.inspector 时挂载 */
-const route = useRoute();
-const showShellInspector = computed(() => route.meta.inspector === true);
+/** 全局快捷键：持有注销函数，组件卸载时摘除监听（此前只挂不摘） */
+const disposeShortcuts = useGlobalShortcuts();
 
 let usageTimer: number | undefined;
 
 onMounted(() => {
-  document.documentElement.classList.toggle("light", store.theme === "light");
   // 首次启动加载真实数据（硬件/引擎/素材/音色）
   void store.bootstrap();
   // 资源占用低频轮询（5s；仅 CPU/内存，不重跑 GPU 探测）
@@ -35,6 +31,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (usageTimer) window.clearInterval(usageTimer);
+  disposeShortcuts();
 });
 </script>
 
@@ -50,7 +47,7 @@ onBeforeUnmount(() => {
       <!-- 桌面/平板侧栏（≥768px）；移动端隐藏，改用 AppMobileNav 抽屉 -->
       <AppSidebar />
 
-      <!-- 主内容区（路由出口，页面自身管理滚动） -->
+      <!-- 主内容区（路由出口，页面自身管理滚动；需要右栏的页面自行挂载 AppInspector） -->
       <main class="min-w-0 flex-1 overflow-y-auto">
         <router-view v-slot="{ Component }">
           <Transition name="page" mode="out-in">
@@ -58,9 +55,6 @@ onBeforeUnmount(() => {
           </Transition>
         </router-view>
       </main>
-
-      <!-- 检查器：仅在宽屏（≥1024px）且路由声明时挂载，窄屏自动收起 -->
-      <AppInspector v-if="showShellInspector" />
     </div>
 
     <AppStatusBar />

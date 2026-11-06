@@ -15,7 +15,10 @@ import {
   updateDownloadMirror,
   updateKeepPartialDownloads,
   updateProxy,
+  updateProxyEnabled,
+  updateAutoDetectProxy,
   fetchEffectiveProxy,
+  fetchProxyResolution,
   setDataDir as apiSetDataDir,
   downloadEngineWeights,
   cancelEngineDownload,
@@ -37,6 +40,8 @@ import {
   type DownloadMirror,
   type DownloadCatalogItem,
   type MigrateEvent,
+  type MigrateReport,
+  type ProxyResolution,
   type EngineEnvStatus,
   type EngineEnvInfo,
 } from "@/api";
@@ -52,6 +57,16 @@ export interface PlatformMeta {
   /** 建议显存（GB）：性能建议值，**非准入门槛**——低于该值仍可运行，只是较慢 */
   recommendVram: number;
   licenseNote?: "non-commercial";
+  /**
+   * **是否支持纯 CPU 推理**（无独显用户的关键信息）。
+   *
+   * 这是引擎的**固有技术属性**，与"是否已安装"无关，因此放在静态元数据里 ——
+   * 这样即使引擎尚未安装，UI 也能如实告知"这个能不能用 CPU 跑"。
+   * 必须与 Rust 侧 `assets.rs` 的 `EngineSpec::cpu_capable` 保持一致。
+   */
+  cpuCapable: boolean;
+  /** CPU 可用性的人话说明（与 Rust `EngineSpec::cpu_note` 一致） */
+  cpuNote: string;
 }
 
 /** 平台静态元数据（文案与许可证，非"数据"，不属 mock） */
@@ -62,13 +77,24 @@ export const PLATFORMS: PlatformMeta[] = [
     tagline: "做一个手机离线语音包 · 断网可用 · 导入即用",
     recommend: true,
     recommendVram: 6,
+    cpuCapable: true,
+    cpuNote: "ONNX Runtime 支持 CPU 推理；VITS 模型体积小，CPU 可跑但速度较慢",
   },
-  { id: "gsv", name: "GPT-SoVITS", tagline: "追求最像的中文音色 · 需训练等待", recommendVram: 6 },
+  {
+    id: "gsv",
+    name: "GPT-SoVITS",
+    tagline: "追求最像的中文音色 · 需训练等待",
+    recommendVram: 6,
+    cpuCapable: true,
+    cpuNote: "官方支持 CPU 推理，但训练与合成速度显著慢于 GPU",
+  },
   {
     id: "index",
     name: "IndexTTS-2.5",
     tagline: "五语种即听即用 · 情感与语速可控",
     recommendVram: 6,
+    cpuCapable: true,
+    cpuNote: "有官方 ONNX Runtime 发行版（torch-free），CPU 可推理，速度较慢",
   },
   {
     id: "breeze",
@@ -76,6 +102,9 @@ export const PLATFORMS: PlatformMeta[] = [
     tagline: "用文字造声音 · 零录音",
     recommendVram: 12,
     licenseNote: "non-commercial",
+    // 官方未提供 CPU 路径，Windows 下需 WSL2 —— 诚实标为不支持
+    cpuCapable: false,
+    cpuNote: "官方未提供 CPU 推理路径，需要 GPU（Windows 下走 WSL2）",
   },
 ];
 
@@ -157,6 +186,13 @@ export const useAppStore = defineStore("app", () => {
   const catalog = ref<DownloadCatalogItem[]>([]);
   /** 当前实际生效的代理（用于确认"有没有被代理到"） */
   const effectiveProxy = ref<string | null>(null);
+  /** 代理解析详情（含来源，用于解释"为什么是这个地址"） */
+  const proxyResolution = ref<ProxyResolution>({
+    enabled: false,
+    effective: null,
+    source: "disabled",
+    note: "",
+  });
 
   // ── 引擎权重下载状态（进度条驱动）──
   const downloads = ref<Record<Platform, DownloadState>>({
@@ -186,6 +222,8 @@ export const useAppStore = defineStore("app", () => {
   const runtimeLogs = ref<string[]>([]);
   /** 是否正在安装 */
   const runtimeInstalling = ref(false);
+  /** 上次安装是否成功结束（驱动 InstallTaskList 的摘要配色与措辞） */
+  const runtimeSucceeded = ref(true);
 
   // ── 训练状态（由后续 aggregator_svc 推送；无训练时不活跃）──
   const training = ref({
@@ -197,6 +235,24 @@ export const useAppStore = defineStore("app", () => {
 
   // ── ⌘K 命令面板 ──
   const cmdkOpen = ref(false);
+
+  /**
+   * "待聚焦搜索框"标志（一次性、可消费）。
+   *
+   * `⌘F` 在全局快捷键层触发，但搜索框是素材库页面的局部状态，
+   * 为避免全局层直接持有页面 DOM 引用，改用**信号标志**解耦。
+   *
+   * ## 为什么是布尔标志而不是递增计数器
+   *
+   * ⌘F 有两种触发场景：① 用户已在素材库；② 用户在别的页面（需先跳转）。
+   * 场景②下，`router.push` 与标志置位在同一 tick 完成，而素材库组件是
+   * **导航之后**才挂载的 —— 若用"监听计数器变化"实现，watcher 注册时值早已变化，
+   * 永远等不到下一次触发（实测：⌘F 跳转成功但搜索框未聚焦）。
+   *
+   * 改为可消费标志后，组件**挂载时主动检查**该标志即可覆盖两种场景；
+   * 处理完立刻清零，保证只消费一次（不会每次进页面都抢焦点）。
+   */
+  const pendingSearchFocus = ref(false);
 
   // ============================================================
   // 派生数据
@@ -356,6 +412,7 @@ export const useAppStore = defineStore("app", () => {
     runtimeStage.value = "准备中…";
     runtimePercent.value = 0;
     runtimeLogs.value = [];
+    runtimeSucceeded.value = true;
 
     try {
       const next = await installEngineEnv(engineId, (e) => {
@@ -366,7 +423,9 @@ export const useAppStore = defineStore("app", () => {
           runtimeStage.value = `正在下载 uv 组件（${e.percent.toFixed(0)}%）`;
         } else if (e.kind === "log") {
           runtimeLogs.value.push(e.line);
-          if (runtimeLogs.value.length > 200) runtimeLogs.value.shift();
+          // 上限放宽到 2000 行：结构化列表会用它们重建完整任务状态，
+          // 截断过短会导致早期下载项在列表中"消失"
+          if (runtimeLogs.value.length > 2000) runtimeLogs.value.shift();
         } else if (e.kind === "done") {
           runtimeStage.value = e.message;
         }
@@ -379,10 +438,12 @@ export const useAppStore = defineStore("app", () => {
       // 用户主动取消不算失败
       if (message.includes("已取消")) {
         runtimeStage.value = "已取消安装";
+        runtimeSucceeded.value = false;
         await loadEngineEnv(engineId);
         return null;
       }
       runtimeStage.value = message;
+      runtimeSucceeded.value = false;
       return message;
     } finally {
       runtimeInstalling.value = false;
@@ -418,9 +479,14 @@ export const useAppStore = defineStore("app", () => {
     if (next) settings.value = next;
   }
 
-  /** 刷新当前生效的代理 */
+  /** 刷新当前生效的代理 + 解析详情（两者一起更新，避免 UI 出现不一致） */
   async function loadEffectiveProxy() {
-    effectiveProxy.value = await fetchEffectiveProxy();
+    const [effective, detail] = await Promise.all([
+      fetchEffectiveProxy(),
+      fetchProxyResolution(),
+    ]);
+    effectiveProxy.value = effective;
+    proxyResolution.value = detail;
   }
 
   /** 设置网络代理；返回 null 成功，否则错误文案 */
@@ -435,16 +501,47 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
-  /** 切换数据目录（可选迁移旧数据）；成功后刷新所有与路径相关的数据 */
+  /** 代理总开关；返回 null 成功，否则错误文案 */
+  async function setProxyEnabled(enabled: boolean): Promise<string | null> {
+    try {
+      const next = await updateProxyEnabled(enabled);
+      if (next) settings.value = next;
+      await loadEffectiveProxy();
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  /** 端口自动探测开关；返回 null 成功，否则错误文案 */
+  async function setAutoDetectProxy(enabled: boolean): Promise<string | null> {
+    try {
+      const next = await updateAutoDetectProxy(enabled);
+      if (next) settings.value = next;
+      await loadEffectiveProxy();
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  /**
+   * 切换数据目录（可选迁移旧数据）；成功后刷新所有与路径相关的数据。
+   * 返回**真实迁移报告**，供页面告知用户实际复制了多少（而非笼统的"完成"）。
+   */
   async function changeDataDir(
     dir: string,
     migrate: boolean,
     onEvent?: (e: MigrateEvent) => void,
-  ) {
-    settings.value = await apiSetDataDir(dir, migrate, onEvent);
+  ): Promise<MigrateReport> {
+    const result = await apiSetDataDir(dir, migrate, onEvent);
+    settings.value = result.settings;
+    // 迁移成功后旧目录不再提示（后端已记录标记，这里同步刷新前端状态）
+    legacyDataDir.value = result.legacy_pending ? legacyDataDir.value : null;
     // 路径全变：引擎、素材、音色、数据目录展示都要重取
     await Promise.all([loadAppDataDir(), loadEngines(), loadMaterials(), loadVoices()]);
     await loadSettings();
+    return result.report;
   }
 
   /** 下载某引擎权重；返回 null 表示成功（含用户取消），否则为错误文案 */
@@ -530,6 +627,21 @@ export const useAppStore = defineStore("app", () => {
     currentPlatform.value = p;
   }
 
+  /** 请求聚焦素材库搜索框（由 ⌘F 触发） */
+  function requestSearchFocus() {
+    pendingSearchFocus.value = true;
+  }
+
+  /**
+   * 消费"待聚焦搜索框"标志：返回是否需要聚焦，并把标志清零。
+   * 供素材库页面在**挂载时与标志变化时**调用，覆盖"同页"与"跨页跳转"两种场景。
+   */
+  function consumeSearchFocus(): boolean {
+    if (!pendingSearchFocus.value) return false;
+    pendingSearchFocus.value = false;
+    return true;
+  }
+
   return {
     // 主题与骨架
     theme,
@@ -568,6 +680,7 @@ export const useAppStore = defineStore("app", () => {
     downloads,
     catalogOf,
     effectiveProxy,
+    proxyResolution,
     // 引擎运行环境
     engineEnvStatus,
     engineEnvs,
@@ -575,9 +688,11 @@ export const useAppStore = defineStore("app", () => {
     runtimePercent,
     runtimeLogs,
     runtimeInstalling,
+    runtimeSucceeded,
     // 训练 / 命令面板
     training,
     cmdkOpen,
+    pendingSearchFocus,
     // 派生
     platformMeta,
     // 动作
@@ -598,6 +713,8 @@ export const useAppStore = defineStore("app", () => {
     setMirror,
     setKeepPartial,
     setProxy,
+    setProxyEnabled,
+    setAutoDetectProxy,
     loadEffectiveProxy,
     changeDataDir,
     startDownload,
@@ -606,5 +723,7 @@ export const useAppStore = defineStore("app", () => {
     addVoice,
     removeVoice,
     selectPlatform,
+    requestSearchFocus,
+    consumeSearchFocus,
   };
 });

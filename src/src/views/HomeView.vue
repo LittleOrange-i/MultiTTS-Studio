@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { useRouter } from "vue-router";
-import { useAppStore, PLATFORMS } from "@/stores/app";
+import { useAppStore, PLATFORMS, type Platform } from "@/stores/app";
 import { formatBytes, formatDuration } from "@/api";
 import PlatformCard from "@/components/business/PlatformCard.vue";
 import VoiceAssetCard from "@/components/business/VoiceAssetCard.vue";
 import Badge from "@/components/ui/Badge.vue";
+import Button from "@/components/ui/Button.vue";
 import Skeleton from "@/components/ui/Skeleton.vue";
 import { FolderOpen, Clock3, ChevronRight, Upload, Mic } from "lucide-vue-next";
 
@@ -16,7 +17,7 @@ const store = useAppStore();
 const router = useRouter();
 
 function onSelect(platform: string) {
-  store.selectPlatform(platform as any);
+  store.selectPlatform(platform as Platform);
   router.push(`/wizard/${platform}`);
 }
 
@@ -32,7 +33,7 @@ const voicesLoading = computed(() => store.voicesState === "loading");
     <!-- Hero -->
     <header class="enter-stagger space-y-1" style="--stagger-i: 0">
       <h1 class="font-display text-display font-semibold text-foreground max-sm:text-[17px]">
-        欢迎回来。<span class="text-gradient">今天想做什么？</span>
+        欢迎回来。今天想做什么？
       </h1>
       <p class="text-xs text-muted-foreground">
         选择一个平台开始 —— 之后随时可以换，素材不会丢。
@@ -110,12 +111,9 @@ const voicesLoading = computed(() => store.voicesState === "loading");
       >
         <FolderOpen class="size-5 text-faint-foreground" />
         <p class="text-sm text-muted-foreground">素材库还是空的</p>
-        <button
-          class="inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-control)] bg-primary px-4 text-sm text-primary-foreground transi-feedback hover:bg-primary-hover"
-          @click="router.push('/materials')"
-        >
+        <Button size="sm" @click="router.push('/materials')">
           <Upload class="size-3.5" /> 去添加素材
-        </button>
+        </Button>
       </div>
     </section>
 
@@ -150,12 +148,9 @@ const voicesLoading = computed(() => store.voicesState === "loading");
       >
         <Mic class="size-5 text-faint-foreground" />
         <p class="text-sm text-muted-foreground">还没有音色 —— 走一次向导就能创建</p>
-        <button
-          class="inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-control)] border border-border-strong bg-card px-4 text-sm text-foreground transi-feedback hover:border-primary hover:text-primary"
-          @click="router.push('/wizard/offline')"
-        >
+        <Button variant="outline" size="sm" @click="router.push('/wizard/offline')">
           开始创建
-        </button>
+        </Button>
       </div>
     </section>
   </div>

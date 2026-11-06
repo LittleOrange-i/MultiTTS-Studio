@@ -125,8 +125,8 @@ onBeforeUnmount(() => {
             <slot />
           </div>
 
-          <!-- 底部操作栏：主按钮唯一 -->
-          <div class="flex items-center justify-end gap-2 border-t border-border bg-sidebar px-4 py-3">
+          <!-- 底部操作栏：主按钮唯一；底色用**次级容器**（同容器内分区），不再借导航面令牌 -->
+          <div class="flex items-center justify-end gap-2 border-t border-border bg-surface-secondary px-4 py-3">
             <Button variant="outline" :disabled="loading" @click="close">{{ cancelText }}</Button>
             <Button
               :variant="variant === 'danger' ? 'destructive' : 'default'"

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, ref } from "vue";
+import { useRouter } from "vue-router";
 import { toast } from "vue-sonner";
 import { useAppStore, PLATFORMS, type Platform } from "@/stores/app";
 import {
@@ -17,17 +18,19 @@ import {
   X,
   Box,
   Globe,
+  Settings2,
   AlertTriangle,
 } from "lucide-vue-next";
 import Card from "@/components/ui/Card.vue";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
-import Input from "@/components/ui/Input.vue";
 import Skeleton from "@/components/ui/Skeleton.vue";
 import Progress from "@/components/ui/Progress.vue";
 import Dialog from "@/components/ui/Dialog.vue";
 import LicenseBadge from "@/components/business/LicenseBadge.vue";
-import { formatBytes, isTauri, type DownloadMirror } from "@/api";
+import InstallTaskList from "@/components/business/InstallTaskList.vue";
+import { formatBytes, isTauri, type DownloadMirror, type MigrateReport } from "@/api";
+import { pickDirectory } from "@/api/dialog";
 import { cn } from "@/lib/utils";
 
 /** 设置页（v3.0）
@@ -57,6 +60,9 @@ const cancelTargetId = ref<Platform | null>(null);
 const cancelTargetName = ref("");
 const cancelKeep = ref(true);
 
+// ── 旧数据迁移结果（真实统计，供用户核对"到底迁了什么"）──
+const migrateResult = ref<MigrateReport | null>(null);
+
 const engineLoading = computed(() => store.enginesState === "loading");
 
 /** 某个平台的许可证徽标类型 */
@@ -80,6 +86,12 @@ function weightsText(id: string): string {
     e.weights_size_mb !== null ? ` · ${formatBytes(e.weights_size_mb * 1024 * 1024)}` : "";
   return `${e.weights_note}${size}`;
 }
+
+/** 当前已接入运行环境的引擎展示名（InstallTaskList 摘要用） */
+const wiredEngineLabel = computed(() => {
+  const id = store.engineEnvStatus.engine_id;
+  return PLATFORMS.find((p) => p.id === id)?.name ?? "运行环境";
+});
 
 /** Index 运行时各项就绪情况（全部来自真实检测） */
 const runtimeRows = computed(() => [
@@ -220,12 +232,15 @@ async function removeEnv(env: { id: string; label: string; engines: string[] }) 
   toast.success(`已删除「${env.label}」${shared}`);
 }
 
-// ── 网络代理 ──
-const proxyDraft = ref("");
-const proxySaving = ref(false);
-/** 当前生效代理的展示文案与状态（在脚本里取，避免模板直接解包 store 的 ref） */
-const effectiveProxyText = computed(() => store.effectiveProxy || "未启用代理（直连）");
-const hasProxy = computed(() => Boolean(store.effectiveProxy));
+// ── 网络代理：配置已移入独立「代理」页，这里只做状态摘要 ──
+const router = useRouter();
+/** 代理状态摘要（人话，一眼看懂当前是否走代理） */
+const proxySummary = computed(() => {
+  if (!store.settings.proxy_enabled) return "代理总开关已关闭，所有网络请求直连";
+  const addr = store.proxyResolution.effective;
+  return addr ? `当前生效：${addr}` : "代理已开启，但未找到可用配置（当前直连）";
+});
+
 /** 主题读写（经 computed 收口，避免模板里直接给 store 的 state 赋值） */
 const currentTheme = computed({
   get: () => store.theme,
@@ -233,33 +248,6 @@ const currentTheme = computed({
     store.theme = value;
   },
 });
-
-/** 设置加载/变更后同步手动代理输入框 */
-watch(
-  () => store.settings.proxy_url,
-  (value) => {
-    proxyDraft.value = value ?? "";
-  },
-  { immediate: true },
-);
-
-/** 保存手动代理（留空 = 不使用手动代理） */
-async function saveProxy() {
-  proxySaving.value = true;
-  const err = await store.setProxy(
-    proxyDraft.value.trim() || null,
-    store.settings.use_system_proxy,
-  );
-  proxySaving.value = false;
-  if (err) toast.error(err);
-  else toast.success("代理设置已保存");
-}
-
-/** 切换"自动使用系统代理" */
-async function toggleSystemProxy() {
-  const err = await store.setProxy(store.settings.proxy_url, !store.settings.use_system_proxy);
-  if (err) toast.error(err);
-}
 
 /** 切换下载镜像 */
 async function chooseMirror(mirror: DownloadMirror) {
@@ -272,16 +260,15 @@ async function chooseMirror(mirror: DownloadMirror) {
   }
 }
 
-/** 打开系统文件夹选择器（仅桌面端可用） */
+/** 打开系统文件夹选择器（浏览器态经 api 层返回 null） */
 async function pickDir() {
-  if (!isTauri()) {
-    toast.error("仅在桌面应用中可更改数据目录");
-    return;
-  }
   try {
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const picked = await open({ directory: true, title: "选择数据目录" });
-    if (typeof picked !== "string") return; // 用户取消
+    const picked = await pickDirectory("选择数据目录");
+    if (!picked) {
+      // null = 用户取消，或当前不在桌面应用中
+      if (!isTauri()) toast.error("仅在桌面应用中可更改数据目录");
+      return;
+    }
     pickedDir.value = picked;
     migrateOld.value = true;
     migratePercent.value = 0;
@@ -315,15 +302,29 @@ async function confirmChangeDir() {
   }
 }
 
-/** 把旧版本数据目录里的数据迁移到当前目录 */
+/** 把旧版本数据目录里的数据迁移到当前目录（展示**真实**迁移统计） */
 async function migrateLegacy() {
   changing.value = true;
   migratePercent.value = 0;
+  migrateText.value = "";
   try {
-    await store.changeDataDir(store.appDataDir, true, (e) => {
-      if (e.kind === "progress") migratePercent.value = e.percent;
+    const report = await store.changeDataDir(store.appDataDir, true, (e) => {
+      if (e.kind === "scanning") {
+        migrateText.value = e.files_total ? `正在迁移 ${e.files_total} 个文件…` : "正在迁移…";
+      } else if (e.kind === "progress") {
+        migratePercent.value = e.percent;
+        migrateText.value = `已复制 ${e.files_done}/${e.files_total} 个文件`;
+      }
     });
-    toast.success("旧数据已迁移到当前数据目录");
+    // 展示真实结果（复制了多少），而不是笼统的"完成"
+    migrateResult.value = report;
+    if (report.skipped) {
+      toast.warning(report.message);
+    } else {
+      toast.success(
+        `迁移完成：复制 ${report.files_copied} 个文件（${formatBytes(report.bytes_copied)}）`,
+      );
+    }
   } catch (err) {
     toast.error(err instanceof Error ? err.message : String(err));
   } finally {
@@ -395,6 +396,21 @@ function segClass(active: boolean) {
               <div class="flex items-center gap-2 text-sm font-medium text-foreground">
                 <span class="truncate">{{ p.name }}</span>
                 <LicenseBadge :type="licenseTypeOf(p.id, p.licenseNote === 'non-commercial')" />
+                <!-- CPU 可用性标识：引擎的固有技术属性，**与是否安装无关** ——
+                     未安装时也要如实告知"这个能不能用 CPU 跑"，
+                     否则无独显用户要等下载完才发现跑不动 -->
+                <span
+                  class="inline-flex h-[18px] shrink-0 items-center gap-1 rounded-[var(--radius-chip)] border px-1.5 text-2xs font-medium"
+                  :class="
+                    p.cpuCapable
+                      ? 'border-success-line bg-success-soft text-success'
+                      : 'border-border bg-muted text-faint-foreground'
+                  "
+                  :title="p.cpuNote"
+                >
+                  <Cpu class="size-2.5" />
+                  {{ p.cpuCapable ? "支持 CPU" : "需 GPU" }}
+                </span>
               </div>
               <div class="text-2xs text-muted-foreground">
                 建议 {{ p.recommendVram }}GB 显存 · {{ engineSizeText(p.id) }} ·
@@ -480,9 +496,18 @@ function segClass(active: boolean) {
           <div class="flex items-center gap-2 text-sm font-semibold text-foreground">
             <Box class="size-4 text-faint-foreground" /> 引擎运行环境
           </div>
-          <Badge :variant="store.engineEnvStatus.ready ? 'success' : 'secondary'">
-            {{ store.engineEnvStatus.ready ? "已就绪" : "未就绪" }}
-          </Badge>
+          <div class="flex items-center gap-1.5">
+            <!-- 运行策略标识：无独显用户最关心的信息 -->
+            <span
+              class="inline-flex h-[18px] items-center gap-1 rounded-[var(--radius-chip)] border border-success-line bg-success-soft px-1.5 text-2xs font-medium text-success"
+              title="本环境可直接在纯 CPU 上运行推理（速度较慢），无需独立显卡"
+            >
+              <Cpu class="size-2.5" /> 支持 CPU 运行
+            </span>
+            <Badge :variant="store.engineEnvStatus.ready ? 'success' : 'secondary'">
+              {{ store.engineEnvStatus.ready ? "已就绪" : "未就绪" }}
+            </Badge>
+          </div>
         </div>
 
         <div class="space-y-2.5">
@@ -503,16 +528,25 @@ function segClass(active: boolean) {
 
           <p class="text-2xs text-muted-foreground">{{ store.engineEnvStatus.note }}</p>
 
-          <!-- 安装进度：真实阶段说明 + uv 下载百分比 + 子进程日志尾部 -->
+          <!--
+            安装进度（v4.3 重构）：
+            - uv 组件下载：有精确百分比，用确定进度条
+            - 依赖安装：改用 InstallTaskList 呈现**单项进度**（每项一条），
+              自动展开、完成后自动收起为摘要（替代原先固定高度带滚动条的 <pre>）
+          -->
           <div v-if="store.runtimeInstalling" class="space-y-1.5">
             <Progress :model-value="store.runtimePercent" status="running" />
             <div class="text-2xs text-muted-foreground">{{ store.runtimeStage }}</div>
-            <pre
-              v-if="store.runtimeLogs.length"
-              class="max-h-32 overflow-auto rounded-[var(--radius-control)] border border-border bg-muted p-2 text-2xs text-faint-foreground"
-              >{{ store.runtimeLogs.slice(-12).join("\n") }}</pre
-            >
           </div>
+
+          <!-- 结构化安装任务列表（安装中展开；结束后保留摘要可回看） -->
+          <InstallTaskList
+            v-if="store.runtimeLogs.length || store.runtimeInstalling"
+            :logs="store.runtimeLogs"
+            :active="store.runtimeInstalling"
+            :succeeded="store.runtimeSucceeded"
+            :engine-label="wiredEngineLabel"
+          />
 
           <!-- 环境清单：按依赖集合隔离；相同集合共用同一环境，不重复下载 -->
           <div
@@ -650,22 +684,56 @@ function segClass(active: boolean) {
             默认位置：{{ store.defaultDataDir }}
           </p>
 
-          <!-- 旧版本数据目录提示（避免升级后数据"静默失联"） -->
+          <!-- 旧版本数据目录提示（避免升级后数据"静默失联"）。
+               迁移成功后会显示真实统计，且提示自动消失（后端记录迁移标记） -->
           <div
             v-if="store.legacyDataDir"
-            class="flex items-start gap-2 rounded-[var(--radius-control)] border border-warning-line bg-warning-soft px-2.5 py-2 text-2xs text-warning"
+            class="space-y-1.5 rounded-[var(--radius-control)] border border-warning-line bg-warning-soft px-2.5 py-2 text-2xs text-warning"
           >
-            <AlertTriangle class="mt-0.5 size-3.5 shrink-0" />
-            <div class="min-w-0 flex-1 space-y-1.5">
-              <div class="truncate" :title="store.legacyDataDir">
-                检测到旧数据目录：{{ store.legacyDataDir }}
+            <div class="flex items-start gap-2">
+              <AlertTriangle class="mt-0.5 size-3.5 shrink-0" />
+              <div class="min-w-0 flex-1 space-y-1.5">
+                <div class="truncate" :title="store.legacyDataDir">
+                  检测到旧数据目录：{{ store.legacyDataDir }}
+                </div>
+                <div>其中已有的引擎、素材与音色不会自动出现在当前目录。</div>
               </div>
-              <div class="text-warning">
-                其中已有的引擎、素材与音色不会自动出现在当前目录。
-              </div>
-              <Button size="sm" variant="outline" :disabled="changing" @click="migrateLegacy">
-                迁移到当前目录
-              </Button>
+            </div>
+
+            <!-- 迁移进度（真实文件计数） -->
+            <div v-if="changing" class="space-y-1">
+              <Progress :model-value="migratePercent" status="running" />
+              <div class="text-warning">{{ migrateText || "正在准备…" }}</div>
+            </div>
+
+            <Button
+              v-else
+              size="sm"
+              variant="outline"
+              :disabled="changing"
+              @click="migrateLegacy"
+            >
+              迁移到当前目录
+            </Button>
+          </div>
+
+          <!-- 迁移结果（真实统计）：让用户看到"到底迁了多少"，而非笼统的"完成" -->
+          <div
+            v-if="migrateResult"
+            class="space-y-1 rounded-[var(--radius-control)] border px-2.5 py-2 text-2xs"
+            :class="
+              migrateResult.skipped
+                ? 'border-border bg-muted text-muted-foreground'
+                : 'border-success-line bg-success-soft text-success'
+            "
+          >
+            <div class="font-medium">
+              {{ migrateResult.skipped ? "未执行迁移" : "迁移完成" }}
+            </div>
+            <div class="break-all">{{ migrateResult.message }}</div>
+            <div v-if="!migrateResult.skipped" class="tnum">
+              文件 {{ migrateResult.files_copied }} 个 ·
+              {{ formatBytes(migrateResult.bytes_copied) }}
             </div>
           </div>
 
@@ -697,59 +765,34 @@ function segClass(active: boolean) {
         </div>
       </Card>
 
-      <!-- 网络（代理；国内镜像默认已启用） -->
+      <!-- 网络（代理）：配置已移入独立的「代理」页，此处仅保留入口与状态摘要 -->
       <Card class="enter-stagger p-4" style="--stagger-i: 5">
         <div
           class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
         >
-          <Globe class="size-4 text-faint-foreground" /> 网络
+          <Globe class="size-4 text-faint-foreground" /> 网络代理
         </div>
         <div class="space-y-2.5">
           <p class="text-xs text-muted-foreground">
-            环境安装与权重下载都会走这里的代理设置。国内镜像已默认启用：pip 走清华、PyTorch 走阿里云、
-            GitHub 走 gh-proxy、HuggingFace 走 hf-mirror。
+            环境安装与权重下载都会走代理设置。国内镜像已默认启用（pip 走清华、PyTorch 走阿里云、
+            GitHub 走 gh-proxy、HuggingFace 走 hf-mirror），多数情况下无需代理。
           </p>
 
           <div class="flex items-center justify-between gap-3">
-            <div class="space-y-0.5">
-              <div class="text-xs text-foreground">自动使用系统代理</div>
-              <div class="text-2xs text-muted-foreground">
-                读取环境变量与 Windows 代理设置（代理软件通常写在这里）
+            <div class="min-w-0 space-y-0.5">
+              <div class="flex items-center gap-2">
+                <span class="text-xs text-foreground">代理状态</span>
+                <Badge :variant="store.settings.proxy_enabled ? 'success' : 'secondary'">
+                  {{ store.settings.proxy_enabled ? "已开启" : "已关闭（直连）" }}
+                </Badge>
+              </div>
+              <div class="truncate text-2xs text-muted-foreground" :title="proxySummary">
+                {{ proxySummary }}
               </div>
             </div>
-            <button
-              role="switch"
-              :aria-checked="store.settings.use_system_proxy"
-              class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border border-border-strong transi-feedback focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
-              :class="store.settings.use_system_proxy ? 'bg-primary' : 'bg-muted'"
-              @click="toggleSystemProxy"
-            >
-              <span
-                class="inline-block size-3.5 rounded-full bg-card shadow-sm transition-transform duration-150"
-                :class="store.settings.use_system_proxy ? 'translate-x-[18px]' : 'translate-x-[2px]'"
-              />
-            </button>
-          </div>
-
-          <div class="space-y-1.5">
-            <div class="text-xs text-foreground">手动代理地址（优先级最高）</div>
-            <div class="flex items-center gap-2">
-              <Input
-                v-model="proxyDraft"
-                placeholder="http://127.0.0.1:7890（留空则不使用）"
-                class="flex-1"
-              />
-              <Button size="sm" variant="outline" :loading="proxySaving" @click="saveProxy">
-                保存
-              </Button>
-            </div>
-          </div>
-
-          <div class="rounded-[var(--radius-control)] border border-border bg-muted px-2.5 py-2 text-2xs">
-            <span class="text-muted-foreground">当前生效：</span>
-            <span :class="hasProxy ? 'text-foreground' : 'text-faint-foreground'">
-              {{ effectiveProxyText }}
-            </span>
+            <Button size="sm" variant="outline" @click="router.push('/proxy')">
+              <Settings2 class="size-3.5" /> 配置代理
+            </Button>
           </div>
         </div>
       </Card>

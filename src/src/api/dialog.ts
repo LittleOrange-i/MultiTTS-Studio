@@ -1,0 +1,69 @@
+/**
+ * 原生对话框接口层 —— Tauri `@tauri-apps/plugin-dialog` 的**唯一调用点**。
+ *
+ * ## 为什么单独抽一层
+ *
+ * 项目铁律：「`src/api/` 是唯一允许调用 Tauri IPC 的地方」。
+ * 此前 `SettingsView.vue` 与 `WizardView.vue` 各自直接
+ * `await import("@tauri-apps/plugin-dialog")`，并各自复制一份 `isTauri()` 守卫
+ * 与 try/catch 模板——属重复代码 + 架构越界。
+ *
+ * 收口后：调用方只需 `const dir = await pickDirectory()`，
+ * 浏览器态自动返回 `null`（表示"该环境不支持"），无需再写运行时判断。
+ */
+import { isTauri } from "./index";
+
+/** 音频文件扩展名（导入参考音频用） */
+export const AUDIO_EXTENSIONS = ["wav", "mp3", "m4a", "flac", "ogg", "aac"] as const;
+
+/** 媒体文件扩展名（素材导入用：音频 + 视频） */
+export const MEDIA_EXTENSIONS = [
+  "wav",
+  "mp3",
+  "m4a",
+  "flac",
+  "ogg",
+  "aac",
+  "wma",
+  "mp4",
+  "mkv",
+  "mov",
+  "avi",
+  "webm",
+] as const;
+
+/**
+ * 打开原生"选择文件夹"对话框。
+ * @returns 选中的绝对路径；用户取消或非桌面环境返回 `null`
+ */
+export async function pickDirectory(title?: string): Promise<string | null> {
+  if (!isTauri()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({
+    directory: true,
+    multiple: false,
+    ...(title ? { title } : {}),
+  });
+  // open() 在 directory 模式下返回 string | null（类型上是 string | string[] | null）
+  return typeof picked === "string" ? picked : null;
+}
+
+/**
+ * 打开原生"选择文件"对话框。
+ * @param extensions 允许的扩展名（不含点）；省略则不过滤
+ * @param label      过滤器展示名（如"音频"）
+ * @returns 选中的绝对路径；用户取消或非桌面环境返回 `null`
+ */
+export async function pickFile(
+  extensions?: readonly string[],
+  label = "文件",
+): Promise<string | null> {
+  if (!isTauri()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({
+    multiple: false,
+    directory: false,
+    ...(extensions?.length ? { filters: [{ name: label, extensions: [...extensions] }] } : {}),
+  });
+  return typeof picked === "string" ? picked : null;
+}

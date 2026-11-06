@@ -14,6 +14,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use sysinfo::{Disks, System};
 
 /// 单个 GPU 的检测结果。
@@ -451,25 +452,121 @@ fn detect_gpus_dxgi() -> Vec<GpuInfo> {
     Vec::new()
 }
 
-/// 采集完整硬件快照。
+/// 进程内共享的 CPU/内存采样器。
 ///
-/// 注意：`System::new_all()` 首次采样 CPU 使用率需间隔一秒，故显式 refresh 两次
-/// 以获得有效读数（否则恒为 0，等同假数据）。
+/// **为什么必须共享**：sysinfo 的 CPU 使用率是**差分计算**得到的——它用上一次采样到本次
+/// 采样之间的 CPU 时间差推导占用率。官方文档明确要求"至少调用两次 `refresh_cpu_usage()`，
+/// 且两次之间要间隔 `MINIMUM_CPU_UPDATE_INTERVAL`（200ms），否则首次结果几乎必然不准"。
+///
+/// 此前 `collect_resource_usage()` 每次调用都 `System::new()` 新建实例，于是**永远处于
+/// "首次调用"状态** —— 状态栏与训练页每 5 秒刷新的 CPU 数字恒为 `100.00%`（实测复现 5/5 次），
+/// 属于违反项目「诚实原则」硬约定的假数据。
+///
+/// 修法有两层：
+/// 1. **全局复用同一个 `System`**，差分才有历史基线；
+/// 2. **自建采样节流**：若距上次采样不足一个最小窗口，直接返回上一次的真实读数
+///    （而不是拿一个近乎零的间隔去算，那样会得到 0% 或 100% 这类垃圾值）。
+struct CpuSampler {
+    sys: System,
+    /// 上次成功采样的时刻
+    last_sample: std::time::Instant,
+    /// 上次采样的 CPU 占用（0–100），用于节流期间回填
+    last_cpu: f32,
+}
+
+impl CpuSampler {
+    /// **唯一的** CPU 采样入口：按最小采样窗口节流地刷新。
+    ///
+    /// 为什么必须收口到一处（v4.2）：此前 `collect_hardware_info()` 直接
+    /// `refresh_cpu_usage()` 而**不做节流判断**，于是当它与轮询调用并发时，
+    /// 会在相隔不到 1ms 的间隔上二次刷新 —— sysinfo 的差分公式在近乎为零的
+    /// 时间差上会算出 `100.0%` 这类垃圾值，并**覆盖掉刚刚取到的真实读数**。
+    /// （实测复现：`baseline=28.6` 紧接 `immediate=[100.0 ×5]`）
+    ///
+    /// 收口后两个调用方共用同一节流逻辑，间隔恒 ≥ `MINIMUM_CPU_UPDATE_INTERVAL`。
+    fn sample_cpu(&mut self) -> f32 {
+        if self.last_sample.elapsed() >= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL {
+            self.sys.refresh_cpu_usage();
+            self.last_cpu = self.sys.global_cpu_usage();
+            self.last_sample = std::time::Instant::now();
+        }
+        self.last_cpu
+    }
+}
+
+/// 全局采样器（`OnceLock` 惰性初始化，进程内唯一）
+static SAMPLER: OnceLock<Mutex<CpuSampler>> = OnceLock::new();
+
+/// 取共享采样器；首次调用时建立 CPU 差分基线
+fn shared_sampler() -> &'static Mutex<CpuSampler> {
+    SAMPLER.get_or_init(|| {
+        let mut sys = System::new_all();
+        // 建立首个基线：连续 refresh 两次并间隔一个最小采样窗口，此后差分才有意义
+        sys.refresh_cpu_usage();
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        Mutex::new(CpuSampler {
+            last_cpu: sys.global_cpu_usage(),
+            sys,
+            last_sample: std::time::Instant::now(),
+        })
+    })
+}
+
+/// 采样 CPU/内存占用，返回 `(cpu_usage_percent, mem_total_mb, mem_used_mb)`。
+///
+/// 全局复用实例 + 自建节流，保证返回值的真实性与稳定性（详见 [`CpuSampler`]）。
+pub fn collect_resource_usage() -> (f32, u64, u64) {
+    let mut guard = match shared_sampler().lock() {
+        Ok(g) => g,
+        // 锁中毒说明别的线程曾 panic；数据本身仍可用，继续取用
+        Err(poisoned) => poisoned.into_inner(),
+    };
+
+    // CPU：走唯一的节流采样入口（避免短间隔差分产生 0%/100% 假值）
+    let cpu = guard.sample_cpu();
+    guard.sys.refresh_memory();
+
+    (
+        cpu,
+        guard.sys.total_memory() / 1024 / 1024,
+        guard.sys.used_memory() / 1024 / 1024,
+    )
+}
+
+/// 采集完整硬件快照（CPU / 内存 / 磁盘 / GPU 三级降级）。
+///
+/// 复用进程内共享的采样器（见 [`shared_sampler`]）取 CPU 与内存，
+/// 再加一次 GPU 探测与磁盘枚举。前端启动时调用一次，之后按需刷新。
 pub fn collect_hardware_info() -> HardwareInfo {
-    let mut sys = System::new_all();
-    sys.refresh_all();
-    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-    sys.refresh_cpu_usage();
-    sys.refresh_memory();
+    // CPU/内存：走共享采样器，保证拿到的不是"首次采样"的不准值
+    let (cpu_name, cpu_cores, cpu_usage, mem_total_mb, mem_used_mb) = {
+        let mut guard = match shared_sampler().lock() {
+            Ok(g) => g,
+            // 锁中毒说明别的线程曾 panic；数据本身仍可用，继续取用
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // CPU 走唯一节流入口（勿直接 refresh_cpu_usage —— 见 CpuSampler::sample_cpu 说明）
+        let cpu_usage = guard.sample_cpu();
+        guard.sys.refresh_memory();
 
-    let cpu_name = sys
-        .cpus()
-        .first()
-        .map(|c| c.brand().trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "未知处理器".to_string());
+        let cpu_name = guard
+            .sys
+            .cpus()
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "未知处理器".to_string());
 
-    let cpu_usage = sys.global_cpu_usage();
+        (
+            cpu_name,
+            guard.sys.cpus().len(),
+            cpu_usage,
+            guard.sys.total_memory() / 1024 / 1024,
+            guard.sys.used_memory() / 1024 / 1024,
+        )
+    };
 
     let gpus = detect_gpus();
     // 主显卡：优先取加速卡，其次任一有显存数据的
@@ -503,10 +600,10 @@ pub fn collect_hardware_info() -> HardwareInfo {
 
     HardwareInfo {
         cpu_name,
-        cpu_cores: sys.cpus().len(),
+        cpu_cores,
         cpu_usage,
-        mem_total_mb: sys.total_memory() / 1024 / 1024,
-        mem_used_mb: sys.used_memory() / 1024 / 1024,
+        mem_total_mb,
+        mem_used_mb,
         gpus,
         primary_vram_total_mb: primary_vram,
         disk_available_gb,
@@ -516,14 +613,73 @@ pub fn collect_hardware_info() -> HardwareInfo {
     }
 }
 
-/// 轻量刷新：仅 CPU/内存占用（供状态栏轮询，不做 GPU 探测以免开销）
-pub fn collect_resource_usage() -> (f32, u64, u64) {
-    let mut sys = System::new();
-    sys.refresh_cpu_usage();
-    sys.refresh_memory();
-    (
-        sys.global_cpu_usage(),
-        sys.total_memory() / 1024 / 1024,
-        sys.used_memory() / 1024 / 1024,
-    )
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CPU 占用必须落在合法区间，且**不能恒为 100%**。
+    ///
+    /// 这是对「每次调用新建 `System` 导致 CPU 恒 100%」这一已修 bug 的回归防护：
+    /// 采样多次（每次间隔一个最小采样窗口），若修复有效则不会全部落在 100%。
+    /// 断言只要求"不全为 100%"，不比较具体数值 —— 真实机器的 CPU 本来就会波动。
+    #[test]
+    fn cpu_usage_is_realistic_and_not_stuck_at_100() {
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let (cpu, _, _) = collect_resource_usage();
+            assert!(
+                (0.0..=100.0).contains(&cpu),
+                "CPU 占用应落在 0–100 区间，实际 {cpu}"
+            );
+            samples.push(cpu);
+            std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        }
+        let all_max = samples.iter().all(|v| (*v - 100.0).abs() < f32::EPSILON);
+        assert!(
+            !all_max,
+            "CPU 占用恒为 100% —— 说明又退回了『每次新建 System 无差分基线』的写法：{samples:?}"
+        );
+    }
+
+    /// 内存数值必须为正且"已用 ≤ 总量"（诚实性检查）
+    #[test]
+    fn memory_usage_is_self_consistent() {
+        let (_, total, used) = collect_resource_usage();
+        assert!(total > 0, "内存总量应大于 0，实际 {total}");
+        assert!(used <= total, "已用内存({used}) 不应超过总量({total})");
+    }
+
+    /// 节流语义：距上次采样不足一个最小窗口时，必须**回填上次真实读数**，
+    /// 而不是拿一个近乎为零的间隔去差分（那会得到 0% 或 100% 这类垃圾值）。
+    ///
+    /// 实现说明：先 sleep 一个完整窗口确保有新鲜采样，随后**立即**连续调用若干次 ——
+    /// 这几次的间隔远小于 200ms，因此必须全部相等。
+    /// 断言只取"最后若干次的相互一致性"，不跨窗口比较，避免并行测试造成的墙钟漂移干扰。
+    #[test]
+    fn rapid_calls_reuse_last_sample_instead_of_producing_garbage() {
+        // 先等一个完整窗口，拿到一个新的真实基线（并进入节流期）
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        let baseline = collect_resource_usage().0;
+
+        // 紧接着的连续调用应全部复用该基线（间隔 << 200ms）
+        let immediate: Vec<f32> = (0..5).map(|_| collect_resource_usage().0).collect();
+
+        assert!(
+            immediate.iter().all(|v| (*v - baseline).abs() < f32::EPSILON),
+            "同一节流窗口内的连续调用应回填同一读数：baseline={baseline}, immediate={immediate:?}"
+        );
+        // 且该读数本身必须是合理值（不是 0/100 这类差分垃圾）
+        assert!(
+            (0.0..=100.0).contains(&baseline),
+            "CPU 占用应落在 0–100 区间，实际 {baseline}"
+        );
+    }
+
+    /// 完整硬件快照的关键字段应可用（CPU 名非空、核数 > 0）
+    #[test]
+    fn hardware_snapshot_has_essential_fields() {
+        let hw = collect_hardware_info();
+        assert!(!hw.cpu_name.is_empty(), "CPU 名不应为空");
+        assert!(hw.cpu_cores > 0, "CPU 核数应大于 0");
+    }
 }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { useRouter } from "vue-router";
-import { useAppStore, PLATFORMS } from "@/stores/app";
+import { useAppStore, PLATFORMS, type Platform } from "@/stores/app";
 import { Command } from "lucide-vue-next";
 import { cn } from "@/lib/utils";
 
@@ -18,6 +18,14 @@ interface Cmd {
   hint?: string;
   /** 禁用态（v2.0 §5）：置灰且不可执行 */
   disabled?: boolean;
+  /**
+   * 所属平台（仅"新建平台"类命令有值）。
+   *
+   * v4.1 修复：此前模板用**全局索引** `['offline','gsv','index','breeze'][i % 4]` 取色，
+   * 但 `i` 是全部命令的序号，前面已占 5 条"跳转"命令 —— 导致第一条平台命令（GSV）
+   * 取到 index 的天蓝色，四个色点整体错位。现改为在数据上直接标注平台，取色不再依赖位置。
+   */
+  platform?: Platform;
   run: () => void;
 }
 
@@ -33,6 +41,7 @@ const commands = computed<Cmd[]>(() => {
     group: "新建 · 选择平台",
     label: `开始 ${p.name} 项目`,
     hint: p.tagline.split(" · ")[0],
+    platform: p.id,
     run: () => router.push(`/wizard/${p.id}`),
   }));
   const misc: Cmd[] = [
@@ -145,8 +154,8 @@ function onKeydown(e: KeyboardEvent) {
               >
                 <span class="flex items-center gap-2">
                   <span
-                    v-if="cmd.group === '新建 · 选择平台'"
-                    :class="cn('size-1.5 rounded-full bg-plat-' + ['offline','gsv','index','breeze'][i % 4])"
+                    v-if="cmd.platform"
+                    :class="cn('size-1.5 shrink-0 rounded-full bg-plat-' + cmd.platform)"
                   />
                   {{ cmd.label }}
                 </span>

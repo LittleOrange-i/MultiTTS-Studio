@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch, onMounted, nextTick } from "vue";
 import { toast } from "vue-sonner";
 import { Search, FolderOpen, FileAudio2, RefreshCw } from "lucide-vue-next";
 import { useAppStore } from "@/stores/app";
@@ -18,6 +18,29 @@ const store = useAppStore();
 const q = ref("");
 /** 当前选中的行（右侧检查器展示其真实元数据） */
 const selected = ref<MaterialItem | null>(null);
+/** 搜索输入框（⌘F 聚焦用；Input 通过 defineExpose 暴露 focus/select） */
+const searchInput = ref<{ focus: () => void; select: () => void } | null>(null);
+
+/**
+ * 响应全局 ⌘F 的聚焦请求。
+ *
+ * 需要**两处**触发点，缺一不可：
+ * - `onMounted`：覆盖"从别的页面按 ⌘F 跳转过来"——此时组件刚挂载，
+ *   标志早已被置位（若只监听变化则永远等不到）；
+ * - `watch`：覆盖"已在素材库页面再次按 ⌘F"——此时组件已挂载，标志需重新置位才响应。
+ *
+ * 标志是**可消费**的（`consumeSearchFocus` 读取后立即清零），
+ * 因此不会出现"每次进素材库都抢焦点"的副作用。
+ */
+async function applySearchFocus() {
+  if (!store.consumeSearchFocus()) return;
+  await nextTick();
+  searchInput.value?.focus();
+  searchInput.value?.select();
+}
+
+onMounted(applySearchFocus);
+watch(() => store.pendingSearchFocus, applySearchFocus);
 
 const loading = computed(() => store.materialsState === "loading");
 
@@ -66,7 +89,12 @@ async function rescan() {
         <div class="enter-stagger flex items-center gap-2" style="--stagger-i: 1">
           <div class="relative flex-1">
             <Search class="absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-faint-foreground" />
-            <Input v-model="q" placeholder="搜索素材… （⌘F）" class="pl-8" />
+            <Input
+              ref="searchInput"
+              v-model="q"
+              placeholder="搜索素材… （⌘F）"
+              class="pl-8"
+            />
           </div>
           <Badge variant="secondary">全部 {{ store.materials.length }}</Badge>
           <Badge variant="success">
@@ -154,7 +182,7 @@ async function rescan() {
         </div>
         <div
           v-if="selected"
-          class="space-y-2 rounded-[var(--radius-card)] border border-border bg-card p-3 text-xs"
+          class="space-y-2 rounded-[var(--radius-card)] border border-border bg-surface-secondary p-3 text-xs"
         >
           <div class="break-all font-medium text-foreground">{{ selected.name }}</div>
           <dl class="space-y-1 text-2xs text-muted-foreground">
@@ -187,7 +215,7 @@ async function rescan() {
         </div>
         <div
           v-else
-          class="rounded-[var(--radius-card)] border border-border bg-card p-3 text-xs text-muted-foreground"
+          class="rounded-[var(--radius-card)] border border-border bg-surface-secondary p-3 text-xs text-muted-foreground"
         >
           点击一行素材查看真实元数据（格式/时长/采样率/声道）。
         </div>

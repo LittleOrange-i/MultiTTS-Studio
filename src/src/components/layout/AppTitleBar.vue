@@ -3,7 +3,14 @@ import { computed, ref, onMounted, onBeforeUnmount } from "vue";
 import { useRoute } from "vue-router";
 import { Minus, X, Command, Menu, Search } from "lucide-vue-next";
 import { useAppStore } from "@/stores/app";
-import { detectOS, type DesktopOS } from "@/composables/usePlatform";
+import { detectOS, controlsOnRight, type DesktopOS } from "@/composables/usePlatform";
+import {
+  closeWindow,
+  isWindowMaximized,
+  minimizeWindow,
+  onWindowResized,
+  toggleMaximizeWindow,
+} from "@/api/window";
 import AppLogo from "@/components/icons/AppLogo.vue";
 
 /**
@@ -25,8 +32,9 @@ onMounted(() => {
   os.value = detectOS();
 });
 
-/** 窗口控件在右侧（Windows/Linux）；macOS 在左侧 */
-const controlsRight = computed(() => os.value !== "macos");
+/** 窗口控件在右侧（Windows/Linux）；macOS 在左侧。
+ * 取色/定位规则统一由 `usePlatform.controlsOnRight` 提供，避免在此重复实现。 */
+const controlsRight = computed(() => controlsOnRight(os.value));
 const isMac = computed(() => os.value === "macos");
 
 const crumbs = computed(() => {
@@ -36,50 +44,38 @@ const crumbs = computed(() => {
     training: ["训练监控"],
     materials: ["素材库"],
     voices: ["音色库"],
+    proxy: ["代理"],
     settings: ["设置"],
   };
   return names[route.name as string] ?? [];
 });
 
-/** 仅 Tauri 运行时具备真实窗口；浏览器态降级为装饰 */
-const isTauriRuntime = "__TAURI_INTERNALS__" in window;
-
 /** 最大化状态（决定图标为"最大化"还是"还原"） */
 const isMaximized = ref(false);
 
+/** 取消订阅窗口尺寸变化（onWindowResized 已保证浏览器态返回空函数） */
 let unlistenResize: (() => void) | undefined;
 
 onMounted(async () => {
-  if (!isTauriRuntime) return;
-  try {
-    const { getCurrentWindow } = await import("@tauri-apps/api/window");
-    const win = getCurrentWindow();
-    isMaximized.value = await win.isMaximized();
-    // 窗口尺寸/状态变化时同步图标（拖拽边缘最大化、系统快捷键等都会触发）
-    unlistenResize = await win.onResized(async () => {
-      isMaximized.value = await win.isMaximized();
-    });
-  } catch {
-    /* 权限缺失时保持默认图标，不阻断界面 */
-  }
+  isMaximized.value = await isWindowMaximized();
+  // 窗口尺寸/状态变化时同步图标（拖拽边缘最大化、系统快捷键等都会触发）
+  unlistenResize = await onWindowResized(async () => {
+    isMaximized.value = await isWindowMaximized();
+  });
 });
 
 onBeforeUnmount(() => {
   unlistenResize?.();
 });
 
+/** 窗口控制（浏览器态经 api 层自动降级为无操作） */
 async function winAction(action: "minimize" | "toggleMaximize" | "close") {
-  if (!isTauriRuntime) return;
-  try {
-    const { getCurrentWindow } = await import("@tauri-apps/api/window");
-    const win = getCurrentWindow();
-    if (action === "minimize") await win.minimize();
-    else if (action === "toggleMaximize") {
-      await win.toggleMaximize();
-      isMaximized.value = await win.isMaximized();
-    } else await win.close();
-  } catch {
-    /* 权限缺失时不阻断界面交互 */
+  if (action === "minimize") {
+    await minimizeWindow();
+  } else if (action === "toggleMaximize") {
+    isMaximized.value = await toggleMaximizeWindow();
+  } else {
+    await closeWindow();
   }
 }
 

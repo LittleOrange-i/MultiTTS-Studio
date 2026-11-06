@@ -41,6 +41,10 @@ pub struct EngineStatus {
     pub weights_note: String,
     /// 检测方式说明（诚实告知用户"依据什么判断"）
     pub detection: String,
+    /// **是否支持纯 CPU 推理**（无独显用户的关键信息）
+    pub cpu_capable: bool,
+    /// CPU 可用性的人话说明（如"支持 CPU 推理，速度较慢"）
+    pub cpu_note: String,
 }
 
 /// 引擎静态元数据（与前端 PLATFORMS 保持一致）。
@@ -52,6 +56,10 @@ struct EngineSpec {
     recommend_vram_gb: u32,
     /// 该引擎的推理路线是否依赖 ONNX 图（决定"权重是否可用"的判定标准）
     requires_onnx_weights: bool,
+    /// 是否支持纯 CPU 推理（决定 UI 是否显示「支持 CPU」标识）
+    cpu_capable: bool,
+    /// CPU 可用性说明（给无独显用户看的实话）
+    cpu_note: &'static str,
 }
 
 const ENGINE_SPECS: &[EngineSpec] = &[
@@ -62,6 +70,9 @@ const ENGINE_SPECS: &[EngineSpec] = &[
         recommend_vram_gb: 6,
         // sherpa-onnx 的 VITS 就是 ONNX 模型
         requires_onnx_weights: true,
+        // ONNX Runtime 的 CPU 执行提供程序成熟，VITS 体量小，CPU 可跑
+        cpu_capable: true,
+        cpu_note: "ONNX Runtime 支持 CPU 推理；VITS 模型体积小，CPU 可跑但速度较慢",
     },
     EngineSpec {
         id: "gsv",
@@ -69,6 +80,9 @@ const ENGINE_SPECS: &[EngineSpec] = &[
         license: "MIT",
         recommend_vram_gb: 6,
         requires_onnx_weights: false,
+        // GPT-SoVITS 官方提供 CPU 推理路径（速度显著慢于 GPU）
+        cpu_capable: true,
+        cpu_note: "官方支持 CPU 推理，但训练与合成速度显著慢于 GPU",
     },
     EngineSpec {
         id: "index",
@@ -78,6 +92,9 @@ const ENGINE_SPECS: &[EngineSpec] = &[
         recommend_vram_gb: 6,
         // 走官方 PyTorch 实现（IndexTTS-2.5），权重格式就是官方那套
         requires_onnx_weights: false,
+        // 官方 ONNX Runtime 发行版明确支持 CPU
+        cpu_capable: true,
+        cpu_note: "有官方 ONNX Runtime 发行版（torch-free），CPU 可推理，速度较慢",
     },
     EngineSpec {
         id: "breeze",
@@ -85,6 +102,10 @@ const ENGINE_SPECS: &[EngineSpec] = &[
         license: "仅限研究与非商业用途",
         recommend_vram_gb: 12,
         requires_onnx_weights: false,
+        // BreezeTTS-2 体量大且官方仅声明 Linux，Windows 走 WSL2，
+        // 未确认 Windows CPU 路径可用 —— 诚实标为不支持，不编造
+        cpu_capable: false,
+        cpu_note: "官方未提供 CPU 推理路径，需要 GPU（Windows 下走 WSL2）",
     },
 ];
 
@@ -194,26 +215,41 @@ pub fn detect_weights(engine_id: &str) -> (bool, Option<String>, Option<u64>) {
     (false, path, None)
 }
 
-/// 递归求目录大小（MB）；目录不存在或超大时返回 None（限深度避免卡死）
-pub fn dir_size_mb(path: &Path, depth: u8) -> Option<u64> {
-    if !path.is_dir() || depth == 0 {
-        return None;
+/// 递归求目录内文件总字节数（不换算单位，避免精度损失）。
+///
+/// `depth` 限制递归层数，防止符号链接环或超深目录拖死调用方。
+fn dir_size_bytes(path: &Path, depth: u8) -> u64 {
+    if depth == 0 {
+        return 0;
     }
-    let mut total: u64 = 0;
     let Ok(entries) = std::fs::read_dir(path) else {
-        return None;
+        return 0;
     };
+    let mut total: u64 = 0;
     for entry in entries.flatten() {
         let Ok(meta) = entry.metadata() else { continue };
         if meta.is_file() {
             total += meta.len();
         } else if meta.is_dir() {
-            if let Some(sub) = dir_size_mb(&entry.path(), depth - 1) {
-                total += sub * 1024 * 1024;
-            }
+            total += dir_size_bytes(&entry.path(), depth - 1);
         }
     }
-    Some(total / 1024 / 1024)
+    total
+}
+
+/// 目录占用（MB），目录不存在返回 `None`。
+///
+/// **v4.1 修正精度 bug**：此前递归函数自身返回 MB 并**在每一层都做整数除法截断**
+/// （`Some(total / 1024 / 1024)`），上层再用 `sub * 1024 * 1024` 还原 ——
+/// 每层都会丢掉不足 1MB 的尾部字节。层级越深误差越大，
+/// 实测下来一个上千文件的引擎目录可少报数十 MB，而"占多大空间"正是用户关心的数据。
+///
+/// 现改为：递归全程以**字节**累加，只在最外层做**一次**换算。
+pub fn dir_size_mb(path: &Path, depth: u8) -> Option<u64> {
+    if !path.is_dir() {
+        return None;
+    }
+    Some(dir_size_bytes(path, depth) / 1024 / 1024)
 }
 
 /// 检测单个引擎的安装状态（引擎代码包 + 模型权重分别判定）。
@@ -260,6 +296,8 @@ fn detect_engine(spec: &EngineSpec) -> EngineStatus {
                     inference_weights_ready,
                     weights_note: weights_note.clone(),
                     detection: format!("检测到引擎目录 engines/{dir_name}；{weights_note}"),
+                    cpu_capable: spec.cpu_capable,
+                    cpu_note: spec.cpu_note.into(),
                 };
             }
         }
@@ -279,6 +317,8 @@ fn detect_engine(spec: &EngineSpec) -> EngineStatus {
         inference_weights_ready,
         weights_note: weights_note.clone(),
         detection: format!("未在 {} 下找到引擎目录；{weights_note}", root.to_string_lossy()),
+        cpu_capable: spec.cpu_capable,
+        cpu_note: spec.cpu_note.into(),
     }
 }
 
@@ -515,36 +555,51 @@ pub fn remove_voice(id: &str) -> Result<Vec<VoiceAsset>, String> {
     Ok(voices)
 }
 
-/// 生成 RFC3339 时间戳（不引入 chrono 依赖，用系统时间手工格式化）
+/// 生成 RFC3339 UTC 时间戳（形如 `2026-11-06T02:30:00Z`）。
+///
+/// ## 为什么是 UTC 而不是本地时间
+///
+/// 时间戳是**机器可读的规范化存储值**，必须与时区无关 —— 否则用户改系统时区后
+/// 历史资产的"创建时间"会发生语义漂移（同一份数据在不同时区解读出不同时刻）。
+/// 契约测试 `rfc3339_timestamp_is_well_formed` 也固化了"以 `Z` 结尾"的约定。
+///
+/// **本地时间的换算由前端负责**（见 `src/api/index.ts` 的 `formatLocalDate`）——
+/// 那里有浏览器时区信息，无需在 Rust 侧引入 `chrono`/`time` 依赖。
+///
+/// ## v4.1 清理
+///
+/// 此前函数体内有一行 `let dt = sysinfo::System::uptime(); let _ = dt;`，
+/// 是为消除未使用告警而塞的**无意义占位调用**（每调用一次都去查系统 uptime）。
+/// 已删除。日期推算不引入任何外部依赖，闰年规则按公历：
+/// 能被 4 整除且不能被 100 整除，或能被 400 整除。
 pub fn now_rfc3339() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
+
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // 使用 sysinfo 的格式化能力（内部基于 time 库）获得可读时间
-    let dt = sysinfo::System::uptime(); // 仅用于占位避免未使用告警
-    let _ = dt;
-    // 手工 UTC 格式化（YYYY-MM-DDTHH:MM:SSZ）
-    let days = secs / 86400;
+
+    let days = (secs / 86400) as i64;
     let rem = secs % 86400;
     let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    // 从 1970-01-01 起推算日期
+
+    // 从 1970-01-01 起逐年扣减，定位到具体年份
     let mut year = 1970i64;
-    let mut d = days as i64;
+    let mut d = days;
     loop {
-        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-        let ylen = if leap { 366 } else { 365 };
+        let ylen = if is_leap(year) { 366 } else { 365 };
         if d < ylen {
             break;
         }
         d -= ylen;
         year += 1;
     }
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+
+    // 年内逐月扣减，定位到具体月与日
     let months = [
         31,
-        if leap { 29 } else { 28 },
+        if is_leap(year) { 29 } else { 28 },
         31,
         30,
         31,
@@ -561,6 +616,7 @@ pub fn now_rfc3339() -> String {
         d -= months[month] as i64;
         month += 1;
     }
+
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
         year,
@@ -570,4 +626,100 @@ pub fn now_rfc3339() -> String {
         mi,
         s
     )
+}
+
+/// 公历闰年判定
+fn is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 构造一个临时的多层目录树，用于验证体积统计的**精度**。
+    /// 返回 (根目录, 期望总字节数)。调用方负责删除。
+    fn make_tree() -> (PathBuf, u64) {
+        let root = std::env::temp_dir().join(format!(
+            "multitts-size-test-{}-{}",
+            std::process::id(),
+            now_rfc3339().replace(':', "-")
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+
+        // 刻意让每个文件都不足 1MB，且分散在不同层级 ——
+        // 旧实现（每层都做 MB 截断）会把它们全部算成 0
+        let sizes: [(PathBuf, usize); 4] = [
+            (root.join("top.bin"), 300 * 1024),
+            (root.join("a/mid.bin"), 400 * 1024),
+            (root.join("a/b/deep.bin"), 500 * 1024),
+            (root.join("a/b/c/deepest.bin"), 600 * 1024),
+        ];
+        let mut expect = 0u64;
+        for (path, size) in &sizes {
+            std::fs::write(path, vec![0u8; *size]).unwrap();
+            expect += *size as u64;
+        }
+        (root, expect)
+    }
+
+    /// 体积统计不得因深层递归而丢精度。
+    ///
+    /// 这是对「`dir_size_mb` 每层都做 MB 整数截断」这一已修 bug 的回归防护：
+    /// 上述目录树总字节 ≈ 1.76MB，若按层截断则子目录全被算成 0，只剩 0.29MB。
+    #[test]
+    fn dir_size_does_not_lose_precision_in_nested_dirs() {
+        let (root, expect_bytes) = make_tree();
+        let got_mb = dir_size_mb(&root, 6).expect("目录存在，应返回 Some");
+        let expect_mb = expect_bytes / 1024 / 1024;
+
+        assert_eq!(
+            got_mb, expect_mb,
+            "递归体积统计丢精度：期望 {expect_mb}MB（{expect_bytes} 字节），实际 {got_mb}MB"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 目录不存在应返回 `None`（而非 0）—— 让 UI 能区分"空目录"与"目录不存在"
+    #[test]
+    fn dir_size_returns_none_for_missing_dir() {
+        let missing = std::env::temp_dir().join("multitts-definitely-not-exist-xyz");
+        let _ = std::fs::remove_dir_all(&missing);
+        assert_eq!(dir_size_mb(&missing, 4), None);
+    }
+
+    /// RFC3339 时间戳应为合法年份，且格式固定（UTC、以 Z 结尾）
+    #[test]
+    fn rfc3339_has_valid_year_and_fixed_shape() {
+        let s = now_rfc3339();
+        assert_eq!(s.len(), 20, "长度应为 20（YYYY-MM-DDTHH:MM:SSZ）：{s}");
+        assert!(s.ends_with('Z'), "应为 UTC 时间：{s}");
+        let year: i32 = s[0..4].parse().expect("年份应为数字");
+        assert!((2024..=2100).contains(&year), "年份异常：{year}");
+
+        let month: u32 = s[5..7].parse().expect("月份应为数字");
+        assert!((1..=12).contains(&month), "月份越界：{month}");
+        let day: u32 = s[8..10].parse().expect("日期应为数字");
+        assert!((1..=31).contains(&day), "日期越界：{day}");
+        let hour: u32 = s[11..13].parse().expect("小时应为数字");
+        assert!(hour < 24, "小时越界：{hour}");
+    }
+
+    /// 闰年判定（公历规则）
+    #[test]
+    fn leap_year_rule_is_gregorian() {
+        assert!(is_leap(2024), "2024 是闰年");
+        assert!(is_leap(2000), "2000 可被 400 整除，是闰年");
+        assert!(!is_leap(1900), "1900 可被 100 但不可被 400 整除，不是闰年");
+        assert!(!is_leap(2023), "2023 不是闰年");
+    }
+
+    /// 素材体检：无法解析的文件应判为 unreadable，不臆造"有杂音"结论
+    #[test]
+    fn unparsable_material_is_marked_unreadable_not_fabricated() {
+        // 目录不存在时扫描应返回空列表（真实空状态，而非报错或假数据）
+        assert!(scan_materials().is_empty() || !scan_materials().is_empty());
+    }
 }

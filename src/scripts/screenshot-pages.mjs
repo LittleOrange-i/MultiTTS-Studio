@@ -24,6 +24,7 @@ const pages = [
   { path: "/training", name: "training" },
   { path: "/materials", name: "materials" },
   { path: "/voices", name: "voices" },
+  { path: "/proxy", name: "proxy" },
   { path: "/settings", name: "settings" },
 ];
 

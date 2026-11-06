@@ -149,7 +149,7 @@ const stages = ref<{ name: string; progress: number; status: string; eta: string
           <LineChart class="size-3.5" /> 训练曲线
         </div>
         <div
-          class="rounded-[var(--radius-card)] border border-border bg-card p-3 text-2xs text-faint-foreground"
+          class="rounded-[var(--radius-card)] border border-border bg-surface-secondary p-3 text-2xs text-faint-foreground"
         >
           尚无训练数据 —— 训练开始后这里会显示真实 loss 曲线。
         </div>
@@ -159,7 +159,7 @@ const stages = ref<{ name: string; progress: number; status: string; eta: string
         <div class="border-b border-border pb-2 text-2xs font-semibold text-muted-foreground">
           资源占用（实时）
         </div>
-        <div class="space-y-3 rounded-[var(--radius-card)] border border-border bg-card p-3">
+        <div class="space-y-3 rounded-[var(--radius-card)] border border-border bg-surface-secondary p-3">
           <div class="space-y-1">
             <div class="flex items-center justify-between text-2xs">
               <span class="flex items-center gap-1 text-muted-foreground">

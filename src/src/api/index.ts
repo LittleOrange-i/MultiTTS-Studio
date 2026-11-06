@@ -116,6 +116,10 @@ export interface EngineStatus {
   weights_note: string;
   /** 检测依据说明（人话，展示给用户"凭什么叫未安装"） */
   detection: string;
+  /** **是否支持纯 CPU 推理**（无独显用户据此判断可用性） */
+  cpu_capable: boolean;
+  /** CPU 可用性的人话说明 */
+  cpu_note: string;
 }
 
 export interface MaterialItem {
@@ -144,17 +148,77 @@ export interface VoiceAsset {
 /** 权重下载镜像（与 Rust DownloadMirror 的 kebab-case 序列化对齐） */
 export type DownloadMirror = "modelscope" | "huggingface" | "hf-mirror";
 
-/** 应用设置（数据目录 + 下载镜像 + 分片保留策略） */
+/** 应用设置（数据目录 + 下载镜像 + 代理 + 分片策略） */
 export interface Settings {
   /** 自定义数据目录；null = 使用默认（桌面/MultiTTS-Studio） */
   data_dir: string | null;
   download_mirror: DownloadMirror;
   /** 取消/中断下载时是否保留已下载分片（默认 true，便于续传） */
   keep_partial_downloads: boolean;
-  /** 是否自动使用系统代理（环境变量 → Windows Internet 设置） */
+  /**
+   * 代理**总开关**（默认 false）。
+   * 关闭时不使用任何代理：不读环境变量、不读系统代理、不探测本机端口。
+   */
+  proxy_enabled: boolean;
+  /** 是否自动使用系统代理（环境变量 → Windows Internet 设置）；仅总开关开启时生效 */
   use_system_proxy: boolean;
+  /** 是否自动探测本机常见代理端口；仅总开关开启时生效，默认关闭 */
+  auto_detect_proxy: boolean;
   /** 手动代理地址（如 http://127.0.0.1:7890）；填写后优先于系统代理 */
   proxy_url: string | null;
+  /** 旧数据迁移已完成的目标目录（非空即不再提示迁移） */
+  legacy_migrated_to: string | null;
+}
+
+/** 代理解析详情：说明"为什么最终是（或不是）这个地址" */
+export interface ProxyResolution {
+  /** 总开关是否开启 */
+  enabled: boolean;
+  /** 最终生效的代理地址（null = 直连） */
+  effective: string | null;
+  /** 命中来源：manual / env / system / auto-detect / disabled / none */
+  source: string;
+  /** 人话说明 */
+  note: string;
+}
+
+/** 代理连通性测试结果（真实请求所得） */
+export interface ProxyTestResult {
+  /** 是否连通成功 */
+  ok: boolean;
+  /** 被测试的目标 URL */
+  target: string;
+  /** 实际使用的代理（null = 直连） */
+  proxy: string | null;
+  /** HTTP 状态码（连上但非 2xx 也会记录） */
+  status: number | null;
+  /** 耗时（毫秒） */
+  elapsed_ms: number;
+  /** 人话结论 */
+  message: string;
+}
+
+/** 数据目录迁移报告（真实统计，供用户核对"到底迁了什么"） */
+export interface MigrateReport {
+  /** 迁移源目录；null = 没有可迁移的源 */
+  source: string | null;
+  target: string;
+  /** 实际复制的文件数 */
+  files_copied: number;
+  /** 实际复制的字节数 */
+  bytes_copied: number;
+  /** 是否跳过迁移（选了"仅切换不迁移"，或没有源） */
+  skipped: boolean;
+  /** 人话结论 */
+  message: string;
+}
+
+/** 数据目录切换的返回：设置 + 迁移报告 + 是否仍需提示旧数据 */
+export interface DataDirResult {
+  settings: Settings;
+  report: MigrateReport;
+  /** 迁移后是否仍需提示旧数据（迁移成功应为 false） */
+  legacy_pending: boolean;
 }
 
 /** 当前镜像下某引擎的可下载状态 */
@@ -271,8 +335,12 @@ export const EMPTY_SETTINGS: Settings = {
   data_dir: null,
   download_mirror: "modelscope",
   keep_partial_downloads: true,
+  // 代理总开关默认关闭 —— 不替用户决定"要不要走代理"
+  proxy_enabled: false,
   use_system_proxy: true,
+  auto_detect_proxy: false,
   proxy_url: null,
+  legacy_migrated_to: null,
 };
 
 /** 未检测到运行时时的占位：全部「未就绪」，不伪造任何"已安装" */
@@ -374,9 +442,52 @@ export function updateProxy(
   return callStrict<Settings | null>("set_proxy", { proxyUrl, useSystemProxy }, null);
 }
 
+/**
+ * 代理**总开关**。关闭时完全不使用任何代理
+ * （不读环境变量、不读系统代理、不探测本机端口）。
+ */
+export function updateProxyEnabled(enabled: boolean): Promise<Settings | null> {
+  return callStrict<Settings | null>("set_proxy_enabled", { enabled }, null);
+}
+
+/** 是否自动探测本机常见代理端口（关闭可避免"意外指向某个监听端口"） */
+export function updateAutoDetectProxy(enabled: boolean): Promise<Settings | null> {
+  return callStrict<Settings | null>("set_auto_detect_proxy", { enabled }, null);
+}
+
 /** 当前实际生效的代理地址（用于确认"有没有被代理到"） */
 export function fetchEffectiveProxy(): Promise<string | null> {
   return call<string | null>("get_effective_proxy", undefined, null);
+}
+
+/** 代理解析详情（含来源，用于解释"为什么是这个地址"） */
+export function fetchProxyResolution(): Promise<ProxyResolution> {
+  return call<ProxyResolution>("get_proxy_resolution", undefined, {
+    enabled: false,
+    effective: null,
+    source: "disabled",
+    note: "未检测到设置（浏览器预览态）",
+  });
+}
+
+/** 「测试连接」默认指向的目标 URL —— 即当前镜像的真实端点（用户真正要访问的源） */
+export function fetchProxyTestUrl(): Promise<string> {
+  return call<string>("get_proxy_test_url", undefined, "");
+}
+
+/**
+ * **真实**测试代理连通性：对目标源发起经代理的 HTTP 请求。
+ * 失败（连不上）时返回 `ok: false` 而非抛错，便于 UI 展示失败原因。
+ */
+export function testProxy(testUrl: string): Promise<ProxyTestResult> {
+  return callStrict<ProxyTestResult>("test_proxy", { testUrl }, {
+    ok: false,
+    target: testUrl,
+    proxy: null,
+    status: null,
+    elapsed_ms: 0,
+    message: "浏览器预览态无法执行真实网络测试，请通过桌面应用操作",
+  });
 }
 
 /** 当前镜像下的下载能力清单（只做本地判定，不联网） */
@@ -384,14 +495,29 @@ export function fetchDownloadCatalog(): Promise<DownloadCatalogItem[]> {
   return call<DownloadCatalogItem[]>("get_download_catalog", undefined, []);
 }
 
-/** 切换数据目录（可选迁移旧数据）；迁移进度通过回调推送，失败抛出真实原因 */
+/**
+ * 切换数据目录（可选迁移旧数据）；迁移进度通过回调推送，失败抛出真实原因。
+ * 返回**真实迁移统计**（复制了多少文件/字节），供 UI 告知用户实际结果。
+ */
 export async function setDataDir(
   newDir: string,
   migrate: boolean,
   onEvent?: (e: MigrateEvent) => void,
-): Promise<Settings> {
+): Promise<DataDirResult> {
   const channel = await makeChannel<MigrateEvent>((e) => onEvent?.(e));
-  return callStrict<Settings>("set_data_dir", { newDir, migrate, onEvent: channel }, EMPTY_SETTINGS);
+  const fallback: DataDirResult = {
+    settings: EMPTY_SETTINGS,
+    report: {
+      source: null,
+      target: newDir,
+      files_copied: 0,
+      bytes_copied: 0,
+      skipped: true,
+      message: "浏览器预览态不执行迁移",
+    },
+    legacy_pending: false,
+  };
+  return callStrict<DataDirResult>("set_data_dir", { newDir, migrate, onEvent: channel }, fallback);
 }
 
 /** 下载某引擎权重；进度通过回调推送，失败抛出真实原因（如"该镜像未收录"） */
@@ -489,6 +615,27 @@ export function formatDuration(sec: number | null): string {
   const m = Math.floor(t / 60);
   const s = t % 60;
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+/**
+ * RFC3339 UTC 时间戳 → **本地时区**的 `YYYY-MM-DD`（失败时原样截断返回）。
+ *
+ * 后端为保持时区无关性，统一存储 UTC（见 Rust `now_rfc3339` 的说明）；
+ * 面向用户展示时必须在**前端**换算成本地时间，否则用户会看到"创建时间差 8 小时"。
+ * 此前 `VoiceAssetCard` 直接 `created_at.slice(0, 10)` 取字符串，
+ * 等于把 UTC 日期当本地日期显示 —— 这是本函数要解决的问题。
+ */
+export function formatLocalDate(rfc3339: string | null | undefined): string {
+  if (!rfc3339) return "";
+  const d = new Date(rfc3339);
+  if (Number.isNaN(d.getTime())) {
+    // 兜底：无法解析时退回字符串前 10 位，至少不显示空白
+    return rfc3339.slice(0, 10);
+  }
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
 }
 
 /**

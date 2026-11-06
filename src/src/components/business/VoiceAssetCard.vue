@@ -3,6 +3,7 @@ import { computed, ref, onBeforeUnmount } from "vue";
 import { Play, Pause } from "lucide-vue-next";
 import type { Platform } from "@/stores/app";
 import type { VoiceAsset } from "@/api";
+import { formatLocalDate } from "@/api";
 import { convertFileSrc, isPlayable } from "@/api/audio";
 import { cn } from "@/lib/utils";
 
@@ -98,8 +99,8 @@ const playTitle = computed(() => {
   return playing.value ? "暂停" : "试听参考音频";
 });
 
-/** 创建日期（真实落盘字段） */
-const createdText = computed(() => (props.voice.created_at ? props.voice.created_at.slice(0, 10) : ""));
+/** 创建日期（后端存 UTC，此处换算为本地时区展示） */
+const createdText = computed(() => formatLocalDate(props.voice.created_at));
 
 onBeforeUnmount(() => {
   audio.value?.pause();
