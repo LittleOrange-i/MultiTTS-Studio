@@ -81,6 +81,21 @@ const router = createRouter({
       // 单列设置流，无需上下文面板
       meta: { inspector: "hidden" },
     },
+    {
+      /**
+       * 拖放诊断探针（**开发工具**，不在导航中暴露，仅手动输入地址访问）。
+       *
+       * 存在的理由：Windows 上"拖拽显示 🚫"有多个互不相干的原因
+       * （Tauri 劫持 HTML5 拖放 / UIPI 权限拦截 / 订阅未生效），
+       * 只看现象无法定位。此页同时记录 DOM 层与原生层事件并自动给结论。
+       *
+       * 定位完成后可整体删除，不影响任何产品功能。
+       */
+      path: "/drag-probe",
+      name: "drag-probe",
+      component: () => import("@/views/DragProbeView.vue"),
+      meta: { inspector: "hidden" },
+    },
   ],
 });
 

@@ -39,6 +39,7 @@ import {
   IMAGE_EXTENSIONS,
   PACKAGE_EXTENSIONS,
   onFileDrop,
+  type FileDropEvent,
   pickDirectory,
   pickFile,
   pickFiles,
@@ -168,16 +169,44 @@ async function importPaths(paths: string[]) {
   if (errors.length) toast.error(errors.join("；"));
 }
 
-/** 原生拖拽：由 Tauri 的 onDragDropEvent 提供**真实路径**（见 onFileDrop 注释） */
-async function onNativeDrop(paths: string[]) {
-  dragging.value = false;
-  if (!modelReady.value) return;
-  await importPaths(paths);
+/**
+ * 原生拖拽事件分发（**唯一**的拖拽入口）。
+ *
+ * ## 为什么 DOM 上不再绑 `@dragover`/`@drop`
+ *
+ * Windows 上 Tauri 会撤销 WebView2 的 drop target（见 `onFileDrop` 注释），
+ * 于是 `dragover` / `drop` **完全不触发** —— 之前留在模板上的那几个 DOM 处理器
+ * 是**死代码**，高亮依赖它们就永远不亮（用户报告的"拖拽是禁用符号"）。
+ * 现全部由原生事件驱动，与落盘同源，悬停高亮与放下行为必然一致。
+ *
+ * 注意 `enter`/`leave` 成对使用：拖拽过程中 `over` 会高频到达，
+ * 只处理 `enter` 置亮、`leave` 熄灭即可，无需在 `over` 里重复置位。
+ */
+async function onNativeDrag(e: FileDropEvent) {
+  switch (e.type) {
+    case "enter":
+    case "over":
+      // 模型未就绪时不亮（与"暂不能上传"的提示一致，不误导用户）
+      if (modelReady.value) dragging.value = true;
+      break;
+    case "leave":
+      dragging.value = false;
+      break;
+    case "drop":
+      dragging.value = false;
+      await onNativeDrop(e.paths);
+      break;
+  }
 }
 
-/** 原生拖拽的悬停/离开（只影响高亮，不涉及数据） */
-function onEnter() {
-  if (modelReady.value) dragging.value = true;
+/** 原生拖拽的放下：落盘导入（本函数是"拖拽上传"的终点） */
+async function onNativeDrop(paths: string[]) {
+  if (!modelReady.value) {
+    // 明确告知为何被拒，而不是静默吞掉
+    toast.error(blockedReason.value || "当前不可上传素材");
+    return;
+  }
+  await importPaths(paths);
 }
 
 /** 点击选择：用原生对话框（同样拿得到真实路径，且支持多选） */
@@ -200,7 +229,7 @@ async function removeMaterial(id: string) {
 // 订阅原生拖拽（组件卸载时取消）
 let unlistenDrop: (() => void) | null = null;
 onMounted(async () => {
-  unlistenDrop = await onFileDrop(onNativeDrop);
+  unlistenDrop = await onFileDrop(onNativeDrag);
 });
 onUnmounted(() => {
   unlistenDrop?.();
@@ -651,10 +680,6 @@ void loadEngineCode();
                     : 'border-border-strong bg-card hover:border-border-hover'
               "
               :aria-disabled="!modelReady"
-              @dragenter.prevent="onEnter"
-              @dragover.prevent="onEnter"
-              @dragleave="dragging = false"
-              @drop.prevent="dragging = false"
             >
               <div
                 class="flex size-11 items-center justify-center rounded-[var(--radius-menu)] border border-border bg-background"

@@ -94,28 +94,62 @@ export async function pickFiles(
 }
 
 /**
+ * 原生窗口拖拽事件的回调载荷。
+ *
+ * - `enter` / `drop`：带 `paths`（拖入/放下的文件**真实绝对路径**）
+ * - `over`：仅坐标变化（用于高亮）
+ * - `leave`：拖出窗口或取消（撤销高亮）
+ */
+export type FileDropEvent =
+  | { type: "enter"; paths: string[] }
+  | { type: "over" }
+  | { type: "leave" }
+  | { type: "drop"; paths: string[] };
+
+/**
  * 订阅**原生窗口拖拽**事件，回调收到拖入文件的**真实绝对路径**。
  *
  * ## 为什么必须用原生事件而不是 HTML5 拖拽
  *
- * HTML5 的 `DragEvent.dataTransfer.files` 给的 `File` 对象
- * **拿不到本地绝对路径**（浏览器安全限制）—— 只有 `name` 与 `size`。
- * 而"上传素材"的本质是把它**复制进素材库**（`assets::import_material` 需要路径），
- * 所以必须走 Tauri 的原生 `onDragDropEvent`，它的 payload 直接带 `paths`。
+ * **在 Windows 上这不是"更优选择"，而是唯一可行路径。**
+ * Tauri 的 `dragDropEnabled` 默认为 `true`，此时它会调用 `RevokeDragDrop()`
+ * **撤销 WebView2 自己的拖放目标**并注册一个原生 OLE 目标，
+ * 而该目标**只认 `CF_HDROP`**（操作系统级文件拖放）。
+ * 于是页面内的 `dragover` / `drop` **完全不触发**，鼠标显示 🚫（`DROPEFFECT_NONE`）。
  *
- * 实测踩到：此前用 HTML5 拖拽，`File.path` 恒为 `undefined`，
- * 于是素材只留在组件内存里、切步即丢（用户报告的"上传的音频没了"）。
+ * 这是平台已知行为（macOS/Linux 的 AppKit/GTK 允许共存，故仅在 Windows 上暴露）。
+ * Tauri 官方文档一句话点明："Disabling it is required to use HTML5 drag and drop
+ * on the frontend on Windows." —— 但我们**需要真实路径**（复制素材进库），
+ * 所以正确做法是**保留原生处理、用原生事件**，而不是关掉它。
+ *
+ * ## 顺带修掉的缺陷
+ *
+ * 此前只处理了 `drop`，而 DOM 上仍绑着 `@dragover`/`@dragleave` 驱动高亮 ——
+ * 那两条路是死代码（Windows 上不触发），导致**拖拽时高亮永远不亮**。
+ * 现由原生 `enter`/`over`/`leave` 驱动，与 `drop` 同源，行为一致。
  *
  * @returns 取消订阅函数；非桌面环境返回 `null`（调用方无需处理）
  */
 export async function onFileDrop(
-  handler: (paths: string[]) => void,
+  handler: (e: FileDropEvent) => void,
 ): Promise<(() => void) | null> {
   if (!isTauri()) return null;
   const { getCurrentWebview } = await import("@tauri-apps/api/webview");
   const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
-    if (event.payload.type === "drop") {
-      handler(event.payload.paths);
+    const p = event.payload;
+    switch (p.type) {
+      case "enter":
+        handler({ type: "enter", paths: p.paths });
+        break;
+      case "over":
+        handler({ type: "over" });
+        break;
+      case "leave":
+        handler({ type: "leave" });
+        break;
+      case "drop":
+        handler({ type: "drop", paths: p.paths });
+        break;
     }
   });
   return unlisten;

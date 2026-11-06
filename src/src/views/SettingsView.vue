@@ -20,6 +20,7 @@ import {
   Globe,
   Settings2,
   AlertTriangle,
+  Stethoscope,
 } from "lucide-vue-next";
 import Card from "@/components/ui/Card.vue";
 import Button from "@/components/ui/Button.vue";
@@ -848,6 +849,30 @@ function segClass(active: boolean) {
               {{ t === "dark" ? "暗色" : "亮色" }}
             </button>
           </div>
+        </div>
+      </Card>
+
+      <!--
+        诊断工具（v4.9 新增）。
+        加这一节是因为：应用**没有地址栏**，`/drag-probe` 这类开发页
+        若不从界面给入口，用户根本到不了 —— 而拖放问题又必须靠它定位。
+      -->
+      <Card class="enter-stagger p-4" style="--stagger-i: 7">
+        <div
+          class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
+        >
+          <Stethoscope class="size-4 text-faint-foreground" /> 诊断
+        </div>
+        <div class="flex items-center justify-between gap-3">
+          <div class="min-w-0 space-y-0.5">
+            <div class="text-sm text-foreground">拖放诊断</div>
+            <div class="text-2xs text-muted-foreground">
+              拖拽上传不工作时用它定位：记录 DOM 层与系统层的事件，并直接给出结论
+            </div>
+          </div>
+          <Button size="sm" variant="outline" @click="router.push('/drag-probe')">
+            <Stethoscope class="size-3.5" /> 打开
+          </Button>
         </div>
       </Card>
     </div>
