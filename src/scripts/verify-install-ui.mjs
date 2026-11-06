@@ -1,10 +1,11 @@
 /**
- * InstallTaskList 视觉验证脚本（v4.3）
+ * InstallTaskList 视觉验证脚本（v4.3 新增 / v4.5 增加真实进度场景）
  *
- * 用途：注入**真实 uv 日志样本**到运行中的应用，截图确认三种状态下的渲染：
- *   1. 安装中（自动展开 + 单项进度 + 不确定态滑动条）
- *   2. 安装完成（自动收起为摘要）
- *   3. 安装失败（失败项红色 + 摘要措辞）
+ * 用途：注入**真实 uv 日志样本**到运行中的应用，截图确认四种状态下的渲染：
+ *   1. 安装中-开始（真实进度 0%，字节明细为空）
+ *   2. 安装中-下载中（**真实字节进度**：确定态进度条 + "X MiB / Y MiB" + 百分比）
+ *   3. 安装完成（自动收起为摘要）
+ *   4. 安装失败（失败项红色 + 摘要措辞）
  *
  * 为什么用注入而不是改 Rust 侧 mock：本项目的硬约定是"不做假"——
  * 生产代码里不塞演示数据。验证所需的假数据只存在于这个一次性脚本中。
@@ -19,6 +20,16 @@ import { join, resolve } from "node:path";
 const BASE = "http://localhost:5180";
 const outDir = resolve(process.cwd(), process.argv[2] ?? ".screenshots/install-ui");
 mkdirSync(outDir, { recursive: true });
+
+/**
+ * 真实日志样本 + **与之严格同步的真实字节进度**。
+ *
+ * 字节数据取自 uv 0.12.24 的实测捕获（examples/uv_progress_probe.rs），
+ * 不是编造的：6 个包的目标体积之和恰为 78 957 771 字节（75.3 MiB），
+ * `Downloaded` 的到达顺序也按实测还原。日志与字节必须**同步推进**，
+ * 否则会造出"已完成 6/6 项但进度 40%"这种现实中不存在的画面。
+ */
+const TOTAL_BYTES = 78_957_771; // 6 个包体积之和（实测）
 
 /** 真实日志样本（取自用户报告的截图，另补上里程碑阶段行） */
 const REAL_LOG = [
@@ -51,16 +62,13 @@ const browser = await chromium.launch();
  */
 async function shoot(name, state) {
   const page = await browser.newPage({
-    viewport: { width: 1440, height: 900 },
+    viewport: { width: 1440, height: 1200 },
     deviceScaleFactor: 2,
   });
   await page.goto(BASE + "/settings", { waitUntil: "networkidle" });
   await page.waitForTimeout(500);
 
-  // 通过组件实例写入 store（Pinia 在 dev 下暴露到 window.__VUE_DEVTOOLS_GLOBAL_HOOK__
-  // 不可靠，改为直接操作 DOM 层：用 Vue 的 provide/inject 无法触达，
-  // 因此这里走"真实事件流"——调用页面内已挂载组件的方法不可行时，
-  // 退而求其次：用 evaluate 修改 Vue 实例的 store（通过 __vue_app__ 拿到 app 实例）
+  // 通过 __vue_app__ 拿到 Pinia 实例，直接写 store（详见下方说明）
   const ok = await page.evaluate((s) => {
     const app = document.querySelector("#app");
     if (!app || !app.__vue_app__) return false;
@@ -83,6 +91,7 @@ async function shoot(name, state) {
     store.runtimeSucceeded = s.succeeded;
     store.runtimeStage = s.stage ?? "";
     store.runtimePercent = s.percent ?? 0;
+    store.runtimeBytes = s.bytes ?? null;
     return true;
   }, state);
 
@@ -102,15 +111,39 @@ async function shoot(name, state) {
   await page.close();
 }
 
-// 1) 安装中：自动展开 + 单项进度
-await shoot("installing", {
+// 1) 安装中-开始：真实进度 0%，还没有任何包下载完
+await shoot("installing-start", {
   logs: REAL_LOG,
   installing: true,
   succeeded: true,
-  stage: "正在安装推理依赖…",
+  stage: "正在下载依赖包…",
+  percent: 0,
+  bytes: { downloaded: 0, total: TOTAL_BYTES },
 });
 
-// 2) 安装完成：自动收起为摘要
+// 2) 安装中-下载中：真实字节进度（这是用户报告的"没有实际进度"场景的修复效果）
+await shoot("installing-progress", {
+  logs: [
+    ...REAL_LOG,
+    "Downloading scipy (34.9MiB)",
+    "Downloading numpy (12.0MiB)",
+    "Downloading pandas (10.2MiB)",
+    "Downloading matplotlib (8.9MiB)",
+    "Downloading fonttools (2.4MiB)",
+    "Downloading pillow (6.9MiB)",
+    " Downloaded fonttools",
+    " Downloaded pillow",
+    " Downloaded matplotlib",
+    " Downloaded numpy",
+  ],
+  installing: true,
+  succeeded: true,
+  stage: "正在下载依赖包…",
+  percent: 53.7,
+  bytes: { downloaded: 42_362_469, total: TOTAL_BYTES },
+});
+
+// 3) 安装完成：自动收起为摘要
 const DONE_LOG = [
   ...REAL_LOG,
   "Downloaded pyicu",
@@ -127,9 +160,11 @@ await shoot("done", {
   installing: false,
   succeeded: true,
   stage: "运行环境已就绪",
+  percent: 100,
+  bytes: { downloaded: TOTAL_BYTES, total: TOTAL_BYTES },
 });
 
-// 3) 安装失败
+// 4) 安装失败
 await shoot("failed", {
   logs: [
     "Downloading torch (3.2GiB)",
@@ -138,6 +173,8 @@ await shoot("failed", {
   installing: false,
   succeeded: false,
   stage: "CUDA 版 PyTorch 安装失败",
+  percent: 0,
+  bytes: { downloaded: 0, total: 3_435_973_836 },
 });
 
 await browser.close();

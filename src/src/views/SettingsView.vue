@@ -534,9 +534,18 @@ function segClass(active: boolean) {
             - 依赖安装：改用 InstallTaskList 呈现**单项进度**（每项一条），
               自动展开、完成后自动收起为摘要（替代原先固定高度带滚动条的 <pre>）
           -->
-          <div v-if="store.runtimeInstalling" class="space-y-1.5">
-            <Progress :model-value="store.runtimePercent" status="running" />
-            <div class="text-2xs text-muted-foreground">{{ store.runtimeStage }}</div>
+          <!--
+            安装进度说明（v4.5 收敛）：
+            进度条与字节明细**统一由下面的 InstallTaskList 呈现**（含单项进度、
+            自动展开、完成自动收起）。此处只保留一行阶段文案 ——
+            它承担"还没进入依赖下载"的阶段说明（如 uv 组件、自带 Python、引擎源码），
+            那些阶段没有依赖项列表，需要这行文字告知"现在在做什么"。
+
+            此前这里另有一条 Progress + 阶段文案，与卡片内的进度条**完全重叠**，
+            同一屏出现两条进度条（实测截图里可见），属冗余，已移除。
+          -->
+          <div v-if="store.runtimeInstalling" class="text-2xs text-muted-foreground">
+            {{ store.runtimeStage }}
           </div>
 
           <!-- 结构化安装任务列表（安装中展开；结束后保留摘要可回看） -->
@@ -546,6 +555,8 @@ function segClass(active: boolean) {
             :active="store.runtimeInstalling"
             :succeeded="store.runtimeSucceeded"
             :engine-label="wiredEngineLabel"
+            :bytes="store.runtimeBytes"
+            :percent="store.runtimePercent"
           />
 
           <!-- 环境清单：按依赖集合隔离；相同集合共用同一环境，不重复下载 -->

@@ -213,11 +213,28 @@ pub struct EngineEnvInfo {
 pub enum RuntimeEvent {
     /// 进入某个阶段
     Stage { stage: String, message: String },
-    /// 下载字节进度（只有 uv 下载阶段有精确值）
+    /// 下载字节进度。
+    ///
+    /// 两个来源，用 `source` 区分（前端据此决定阶段文案）：
+    /// - `"uv"`   —— uv **自身组件**的下载（`content_length` 精确值，逐块推送）；
+    /// - `"deps"` —— **依赖包**下载（由 [`DownloadTally`] 从 uv 的
+    ///   `Downloading X (N)` / `Downloaded X` 行还原）。
+    ///
+    /// 为什么必须区分：两者时间上**相邻但语义不同**。若不区分，
+    /// 前端只能笼统写"正在下载…"，或在依赖下载时错误地显示"正在下载 uv 组件"
+    /// （此前 store 里的文案逻辑就是后者，属真实缺陷）。
+    ///
+    /// `total` 是"**已播报体积的项**之和" —— uv 并行下载且部分包（源码构建）
+    /// 不报体积，因此该值会随日志推进而变大；`downloaded` 已做**单调化**处理，
+    /// 保证 UI 进度条不回退。故**应直接使用 `percent`**，不要用
+    /// `downloaded / total` 重算（会在 total 突变时产生回退）。
+    /// 字段名即前端 TS 字段名，勿改。
     Progress {
         downloaded: u64,
         total: u64,
         percent: f32,
+        /// 进度来源：`"uv"`（组件）或 `"deps"`（依赖包）
+        source: &'static str,
     },
     /// 子进程输出的一行日志（pip/uv 原样回传）
     Log { line: String },
@@ -476,6 +493,7 @@ async fn fetch_to_file(
             downloaded: done,
             total,
             percent,
+            source: "uv",
         });
     }
     out.flush().await.map_err(|e| format!("刷盘失败：{e}"))?;
@@ -573,6 +591,7 @@ async fn download_uv(cancel: &AtomicBool, on_event: &Channel<RuntimeEvent>) -> R
                         downloaded,
                         total,
                         percent,
+                        source: "uv",
                     });
                 }
                 use tokio::io::AsyncWriteExt;
@@ -726,6 +745,151 @@ fn install_pytorch(
     ))
 }
 
+// ============================================================
+// 依赖下载进度（从 uv 日志还原真实字节）
+// ============================================================
+
+/// 从 `Downloading torch (3.2GiB)` / `Downloaded torch` 还原**真实下载进度**的累加器。
+///
+/// ## 背景：为什么必须自己算
+///
+/// uv 在**非 TTY**（我们的 `Stdio::piped()`）下**不渲染进度条** ——
+/// 实测（uv 0.12.24）管道模式的全部输出只有：
+/// ```text
+/// Downloading numpy (12.0MiB)
+/// Downloading scipy (34.9MiB)
+///  Downloaded fonttools
+///  Downloaded scipy
+/// ```
+/// 即：**每行的 `Downloading` 带该包的目标体积，`Downloaded` 带完成时点**，
+/// 但**没有任何中间百分比**。这就是此前进度条只能做"不确定态"的根本原因 ——
+/// 不是没接上，而是后端从未产出过这个数。
+///
+/// ## 为什么不用"扫 uv 缓存目录"
+///
+/// 也实测过：项目已把 `UV_CACHE_DIR` 指向自有目录，且 `du` 能看到目录增长，
+/// 但 **`std::fs::metadata().len()` 读到的是 0** ——
+/// uv 用稀疏写入/延迟分配，实际占用与逻辑大小不一致（Windows 上尤其明显）。
+/// 该口径不可靠，故不采用。
+///
+/// ## 口径与诚实性
+///
+/// - 总量 = **已播报 `Downloading` 的项**体积之和；完成量 = 收到 `Downloaded` 的项体积之和。
+/// - uv **并行下载**，`Downloading` 会在几毫秒内连发（实测 6 个包集中在 4ms 内），
+///   此时总量突然变大、完成量还是 0 → 百分比会**回退**。
+///   进度条不允许回退，故对外**只发布单调不减的峰值**（`downloaded_bytes`）。
+/// - 若某些包**从未播报体积**（如源码构建项），它们不会计入总量 ——
+///   于是百分比天然是"已知部分"的进度，UI 需说明口径，不能宣称是全局精确值。
+#[derive(Debug, Default)]
+struct DownloadTally {
+    /// 已播报体积的项：名称 → 字节数
+    known: std::collections::HashMap<String, u64>,
+    /// 已完成（收到 `Downloaded`）的项：名称 → 字节数
+    finished: std::collections::HashMap<String, u64>,
+    /// 对外发布的**单调峰值**（已下载字节）
+    peak_downloaded: u64,
+}
+
+impl DownloadTally {
+    /// 喂入一行子进程输出，返回若有意义的**新进度**（已下载, 总量）
+    fn feed(&mut self, line: &str) -> Option<(u64, u64)> {
+        let trimmed = line.trim();
+        let mut changed = false;
+
+        if let Some((name, bytes)) = parse_downloading_line(trimmed) {
+            self.known.insert(normalize_pkg(&name), bytes);
+            changed = true;
+        } else if let Some(name) = parse_downloaded_line(trimmed) {
+            let key = normalize_pkg(&name);
+            // 该包若从未播报体积（日志被截断 / 格式变化），按 0 记账而不是猜一个数
+            let bytes = self.known.get(&key).copied().unwrap_or(0);
+            self.finished.insert(key, bytes);
+            changed = true;
+        }
+
+        if !changed {
+            return None;
+        }
+
+        let total: u64 = self.known.values().sum();
+        let done: u64 = self.finished.values().sum();
+        // 单调化：总量回退（理论上不该发生）或完成量回退都不允许
+        self.peak_downloaded = self.peak_downloaded.max(done);
+        Some((self.peak_downloaded, total))
+    }
+}
+
+/// 包名规范化：uv 的 `Downloading` / `Downloaded` 写法可能不完全一致
+/// （前者可能是 `scipy`，后者可能是 `scipy-1.18.1-...whl`），
+/// 统一取小写并按非字母数字切出**首段**作为键，避免同一包被记成两个。
+fn normalize_pkg(name: &str) -> String {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_lowercase();
+    // 去掉版本与扩展名：`scipy-1.18.1-cp313-...whl` → `scipy`
+    let stem = base
+        .split(['-', '_', '.'])
+        .next()
+        .unwrap_or(&base);
+    // 纯字母数字的包名首段（`g2p-en` → `g2p`）
+    stem.chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+/// `Downloading torch (3.2GiB)` → ("torch", 3435973836)
+///
+/// 容忍前后空白：uv 的**完成行**形如 `" Downloaded torch"`（带前导空格，
+/// 用于与进度条前缀对齐），解析器需自行 trim 而不依赖调用方。
+fn parse_downloading_line(line: &str) -> Option<(String, u64)> {
+    let rest = line.trim().strip_prefix("Downloading ")?;
+    let open = rest.rfind('(')?;
+    let close = rest.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let name = rest[..open].trim();
+    let size = rest[open + 1..close].trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), parse_size_bytes(size)?))
+}
+
+/// `" Downloaded torch"` → "torch"（uv 的完成行带前导空格）
+fn parse_downloaded_line(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix("Downloaded ")?;
+    let name = rest.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// 体积文本 → 字节。`3.2GiB` / `12.0MiB` / `1.2 MB` / `512B`。
+fn parse_size_bytes(text: &str) -> Option<u64> {
+    let t = text.trim();
+    let split = t.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+    let (num, unit) = t.split_at(split);
+    let value: f64 = num.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let mult: f64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "b" => 1.0,
+        "k" | "kb" | "kib" => 1024.0,
+        "m" | "mb" | "mib" => 1024.0 * 1024.0,
+        "g" | "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((value * mult) as u64)
+}
+
 /// 跑一条 uv 命令，逐行回传日志；返回是否成功
 fn run_uv(
     args: &[&str],
@@ -749,21 +913,64 @@ fn run_uv(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    // 两个流各自起线程逐行推送，避免管道写满导致子进程阻塞
+    // 两个流各自起线程逐行推送，避免管道写满导致子进程阻塞。
+    //
+    // ⚠️ **进度行走 stderr，不是 stdout**（实测得出）：
+    // `uv pip install ... 1>/dev/null` 时，`Downloading` / `Downloaded`
+    // 等仍在 stderr 里。故累加器挂在 stderr 线程上 ——
+    // 挂在 stdout 会一个样本都收不到（初版实现即踩此坑）。
+    //
+    // 累加器用共享单例喂入**两个流**：`DownloadTally` 以包名为 HashMap 键，
+    // 同一行喂两次结果相同（幂等），因此不必赌"进度行到底在哪个流" ——
+    // 某个 uv 版本把进度行改到 stdout 也依然成立。
+    let tally = Arc::new(Mutex::new(DownloadTally::default()));
+
+    /// 把一行喂给累加器，若产生新进度则推送 Progress 事件
+    fn feed_progress(
+        tally: &Mutex<DownloadTally>,
+        line: &str,
+        on_event: &Channel<RuntimeEvent>,
+    ) {
+        let maybe = {
+            let mut guard = match tally.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.feed(line)
+        };
+        if let Some((downloaded, total)) = maybe {
+            if total > 0 {
+                let percent = ((downloaded as f64 / total as f64) * 100.0).min(100.0) as f32;
+                let _ = on_event.send(RuntimeEvent::Progress {
+                    downloaded,
+                    total,
+                    percent,
+                    source: "deps",
+                });
+            }
+        }
+    }
+
     let ev_out = on_event.clone();
+    let tally_out = Arc::clone(&tally);
     let h1 = stdout.map(|s| {
         std::thread::spawn(move || {
             use std::io::BufRead;
             for line in std::io::BufReader::new(s).lines().map_while(Result::ok) {
+                feed_progress(&tally_out, &line, &ev_out);
                 let _ = ev_out.send(RuntimeEvent::Log { line });
             }
         })
     });
+
     let ev_err = on_event.clone();
+    let tally_err = Arc::clone(&tally);
     let h2 = stderr.map(|s| {
         std::thread::spawn(move || {
             use std::io::BufRead;
             for line in std::io::BufReader::new(s).lines().map_while(Result::ok) {
+                // uv 的进度行实际走 stderr（见上方说明）
+                feed_progress(&tally_err, &line, &ev_err);
                 let _ = ev_err.send(RuntimeEvent::Log { line });
             }
         })
@@ -1235,6 +1442,164 @@ pub fn read_data_file(path: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ══════════════ 下载进度累加器（v4.5）══════════════
+
+    /// 体积文本解析：uv 会混用 IEC 与 SI 单位，且体积可能是小数
+    #[test]
+    fn size_text_parses_into_bytes() {
+        assert_eq!(parse_size_bytes("512B"), Some(512));
+        assert_eq!(parse_size_bytes("1KiB"), Some(1024));
+        assert_eq!(parse_size_bytes("12.0MiB"), Some(12 * 1024 * 1024));
+        assert_eq!(parse_size_bytes("5.3MiB"), Some((5.3 * 1048576.0) as u64));
+        assert_eq!(parse_size_bytes("3.2GiB"), Some((3.2 * 1073741824.0) as u64));
+        assert_eq!(parse_size_bytes("1.2 MB"), Some((1.2 * 1048576.0) as u64));
+        // 非法输入一律 None —— 不猜
+        assert_eq!(parse_size_bytes("unknown"), None);
+        assert_eq!(parse_size_bytes("12 XiB"), None);
+    }
+
+    /// 包名规范化：`Downloading` 与 `Downloaded` 的写法可能不同，必须归一到同一个键，
+    /// 否则同一个包会被记成两项，总量虚高、完成量对不上
+    #[test]
+    fn package_names_normalize_across_lines() {
+        assert_eq!(normalize_pkg("torch"), normalize_pkg("torch-2.1.0-cp310-win_amd64.whl"));
+        assert_eq!(normalize_pkg("scipy"), normalize_pkg("scipy-1.18.1-cp313-cp313-win_amd64.whl"));
+        assert_eq!(normalize_pkg("G2P-EN"), normalize_pkg("g2p_en"));
+        assert_eq!(normalize_pkg("torchaudio"), normalize_pkg("torchaudio"));
+        // 不同包不能撞键
+        assert_ne!(normalize_pkg("torch"), normalize_pkg("torchaudio"));
+    }
+
+    /// 核心场景：**用实测捕获的真实 uv 输出**验证进度单调递增且最终对齐。
+    ///
+    /// 样本来自 uv 0.12.24 管道模式实测（见 examples/uv_progress_probe.rs 的说明）：
+    /// 6 个包在 4ms 内连发 Downloading（并行下载），随后按下完顺序逐个 Downloaded。
+    #[test]
+    fn tally_produces_monotonic_progress_from_real_uv_output() {
+        // ← 实测原样捕获，勿手改（改了就失去回归价值）
+        let lines = [
+            "Using Python 3.13.15 environment at: venv",
+            "Resolved 13 packages in 3.52s",
+            "Downloading numpy (12.0MiB)",
+            "Downloading scipy (34.9MiB)",
+            "Downloading pillow (6.9MiB)",
+            "Downloading matplotlib (8.9MiB)",
+            "Downloading fonttools (2.4MiB)",
+            "Downloading pandas (10.2MiB)",
+            " Downloaded fonttools",
+            " Downloaded pillow",
+            " Downloaded numpy",
+            " Downloaded matplotlib",
+            " Downloaded pandas",
+            " Downloaded scipy",
+            "Prepared 13 packages in 10.65s",
+            "Installed 13 packages in 8.23s",
+        ];
+
+        let mut tally = DownloadTally::default();
+        let mut samples: Vec<(u64, u64, f32)> = Vec::new();
+        for line in lines {
+            if let Some((done, total)) = tally.feed(line) {
+                if total > 0 {
+                    samples.push((done, total, (done as f64 / total as f64 * 100.0) as f32));
+                }
+            }
+        }
+
+        assert!(!samples.is_empty(), "应至少产生一次进度");
+
+        // 1) 单调不减（进度条的必要条件；uv 的并行 Downloading 会让总量突变）
+        for w in samples.windows(2) {
+            assert!(
+                w[1].0 >= w[0].0,
+                "已下载字节出现回退：{:?} → {:?}",
+                w[0],
+                w[1]
+            );
+            assert!(w[1].2 >= w[0].2, "百分比出现回退：{:?} → {:?}", w[0], w[1]);
+        }
+
+        // 2) 百分比恒在 0–100
+        for s in &samples {
+            assert!((0.0..=100.0).contains(&s.2), "百分比越界：{s:?}");
+        }
+
+        // 3) 最终应到达 100%，且总量等于 6 个包的目标体积之和
+        let last = *samples.last().unwrap();
+        assert_eq!(last.0, last.1, "全部完成后已下载字节应等于总量");
+        assert_eq!(last.2, 100.0, "完成后百分比应为 100");
+        let expect: u64 = [
+            "12.0MiB", "34.9MiB", "6.9MiB", "8.9MiB", "2.4MiB", "10.2MiB",
+        ]
+        .iter()
+        .map(|s| parse_size_bytes(s).unwrap())
+        .sum();
+        assert_eq!(last.1, expect, "总量应等于 6 个包体积之和");
+
+        // 4) 首条 Downloading 时完成量为 0（此时只有"目标"，还没下完任何一项）
+        assert_eq!(samples[0].0, 0, "首个样本的已下载量应为 0");
+    }
+
+    /// 从未播报体积的包（源码构建项）不应让进度失真：
+    /// 它按 0 记账，而不是塞一个猜测值
+    #[test]
+    fn unsized_package_is_counted_as_zero_not_guessed() {
+        let mut tally = DownloadTally::default();
+        tally.feed("Downloading torch (3.2GiB)");
+        // `jieba` 从未出现在 Downloading 行（源码构建，无下载体积）
+        let got = tally.feed(" Downloaded jieba").expect("应产出进度事件");
+        assert_eq!(
+            got.0, 0,
+            "未播报体积的项完成时，已下载量不应凭空增加"
+        );
+        let total = parse_size_bytes("3.2GiB").unwrap();
+        assert_eq!(got.1, total, "总量只统计已播报体积的项");
+    }
+
+    /// 同一包重复出现不应重复累计（uv 可能重试或重复播报）
+    #[test]
+    fn repeated_lines_do_not_double_count() {
+        let mut tally = DownloadTally::default();
+        tally.feed("Downloading torch (3.2GiB)");
+        tally.feed("Downloading torch (3.2GiB)");
+        let (done, total) = tally.feed(" Downloaded torch").unwrap();
+        assert_eq!(done, total, "重复行不应导致完成量超过总量");
+        assert_eq!(total, parse_size_bytes("3.2GiB").unwrap());
+    }
+
+    /// 无体积信息的行不应产生进度事件（避免发出 0/0 的垃圾事件）
+    #[test]
+    fn unrelated_lines_produce_no_progress() {
+        let mut tally = DownloadTally::default();
+        assert!(tally.feed("Resolved 13 packages in 3.52s").is_none());
+        assert!(tally.feed("Installed 13 packages in 8.23s").is_none());
+        assert!(tally.feed(" + numpy==2.5.4").is_none());
+        assert!(tally.feed("").is_none());
+    }
+
+    /// `Downloading` / `Downloaded` 行的解析边界
+    #[test]
+    fn downloading_and_downloaded_line_shapes() {
+        assert_eq!(
+            parse_downloading_line("Downloading torch (3.2GiB)"),
+            Some(("torch".to_string(), parse_size_bytes("3.2GiB").unwrap()))
+        );
+        // 无体积 → 不解析（该行信息不完整，宁可不算）
+        assert_eq!(parse_downloading_line("Downloading torch"), None);
+        assert_eq!(parse_downloading_line("Downloaded torch"), None);
+        assert_eq!(
+            parse_downloaded_line(" Downloaded torch"),
+            Some("torch".to_string())
+        );
+        // uv 的完成行**带前导空格**（用于对齐进度条前缀）——
+        // 解析器必须自行 trim，不能依赖调用方（实测踩到：不带 trim 会漏掉全部完成事件）
+        assert_eq!(parse_downloaded_line("Downloaded torch"), Some("torch".to_string()));
+        assert_eq!(parse_downloaded_line("   Downloaded torch  "), Some("torch".to_string()));
+        assert_eq!(parse_downloading_line("  Downloading numpy (12.0MiB)"), Some(("numpy".to_string(), parse_size_bytes("12.0MiB").unwrap())));
+        assert_eq!(parse_downloaded_line("Downloading torch (3.2GiB)"), None);
+        assert_eq!(parse_downloaded_line(" Downloaded "), None);
+    }
 
     #[test]
     fn runtime_paths_live_under_data_dir() {

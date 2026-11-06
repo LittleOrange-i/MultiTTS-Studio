@@ -53,14 +53,68 @@ const props = withDefaults(
     succeeded?: boolean;
     /** 被安装的引擎展示名（摘要文案用） */
     engineLabel?: string;
+    /**
+     * 后端推送的**真实下载字节**（来自 `RuntimeEvent::Progress`）。
+     *
+     * 这是本组件的**首选**进度来源 —— 由 Rust 侧解析 uv 的
+     * `Downloading X (N)` / `Downloaded X` 行还原，比按项数/按体积估算更精确，
+     * 且已做单调化（不会回退）。为空时回退到 `summary.bytesPercent` 的估算值。
+     */
+    bytes?: { downloaded: number; total: number } | null;
+    /** 后端给出的百分比（0–100）。**优先用它**而非重算，避免 total 突变导致回退 */
+    percent?: number | null;
   }>(),
-  { active: false, succeeded: true, engineLabel: "" },
+  { active: false, succeeded: true, engineLabel: "", bytes: null, percent: null },
 );
 
 /** 归约结果 */
 const summary = computed(() =>
   summarizeInstallLog(props.logs, { knownPackages: props.knownPackages }),
 );
+
+/**
+ * 进度条采用的百分比（0–100）与是否为确定态。
+ *
+ * 优先级：
+ * 1. **后端真实字节进度**（`percent` prop）—— 最准确；
+ * 2. 前端按体积/项数估算（`summary.bytesPercent`）—— 兜底；
+ * 3. 都没有 → 不确定态（呼吸条）。
+ */
+const progressView = computed<{ percent: number; determinate: boolean; label: string }>(() => {
+  const p = props.percent;
+  if (p !== null && p !== undefined && props.bytes && props.bytes.total > 0) {
+    return {
+      percent: Math.max(0, Math.min(100, p)),
+      determinate: true,
+      label: `${fmtBytes(props.bytes.downloaded)} / ${fmtBytes(props.bytes.total)}`,
+    };
+  }
+  const est = summary.value.bytesPercent;
+  if (est !== null) {
+    return {
+      percent: est,
+      determinate: true,
+      // 估算值：不附字节明细，避免让人以为是精确的新鲜数据
+      label: summary.value.percentByCount
+        ? `${summary.value.doneCount}/${summary.value.totalCount} 项`
+        : "",
+    };
+  }
+  return { percent: 0, determinate: false, label: "" };
+});
+
+/** 字节 → 人话（与前端其它处的口径一致：KiB/MiB/GiB） */
+function fmtBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let v = n;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
+}
 
 /** 用户手动折叠/展开（未手动操作时为 null，表示"跟随后端状态自动决定"） */
 const manualOpen = ref<boolean | null>(null);
@@ -173,6 +227,18 @@ const summaryTitle = computed(() => {
   const s = summary.value;
   if (props.active) {
     if (s.totalCount === 0) return "正在准备安装…";
+    /**
+     * 有**真实字节进度**时以字节为准。
+     *
+     * 为什么不混用两项指标：进度条按字节，标题若按项数，会出现
+     * "已完成 6/6" 配 40% 进度条这种自相矛盾的画面（实测遇到过 ——
+     * `Downloaded` 标记项数与字节进度是两条不同的时间线）。
+     * 同一行只讲一件事，才不会让人怀疑哪个是真的。
+     */
+    if (props.bytes && props.bytes.total > 0) {
+      // 字节明细已由进度条下方那行承担，标题只说"在做什么"，不重复数字
+      return "正在下载依赖包…";
+    }
     if (s.inProgressCount > 1) {
       return `正在并行下载 ${s.inProgressCount} 项 · 已完成 ${s.doneCount}/${s.totalCount}`;
     }
@@ -235,26 +301,17 @@ function toggle() {
       </span>
 
       <!--
-        总体进度徽标。
-        - 体积数据齐全 → 显示体积百分比，title 说明是"按下载体积"
-        - 回退为项数 → 前缀 "N/N" 形式，明确是"项数进度"而非体积进度
-        失败态不显示：此时用户关心的是"哪一步错了"，
-        "0%" 只会误导（看起来像什么都没做）。
+        徽标：显示**已完成项数**（不显示百分比 —— 百分比已在进度条下方那行给出，
+        同一屏出现两个 24% 是多余的）。
+        失败态不显示：此时用户关心的是"哪一步错了"，数字只会误导。
       -->
       <Badge
-        v-if="summary.bytesPercent !== null && (active || summary.allDone)"
+        v-if="active || summary.allDone"
         variant="secondary"
         class="tnum shrink-0"
-        :title="
-          summary.percentByCount
-            ? `按项数计算：已完成 ${summary.doneCount}/${summary.totalCount} 项`
-            : '按下载体积计算'
-        "
+        :title="`已完成 ${summary.doneCount}/${summary.totalCount} 项`"
       >
-        <template v-if="summary.percentByCount && !summary.allDone">
-          {{ summary.doneCount }}/{{ summary.totalCount }}
-        </template>
-        <template v-else> {{ summary.bytesPercent }}% </template>
+        {{ summary.doneCount }}/{{ summary.totalCount }} 项
       </Badge>
       <Badge :variant="summaryVariant" class="shrink-0">
         {{ active ? "进行中" : summary.allDone ? "已完成" : "已结束" }}
@@ -267,13 +324,23 @@ function toggle() {
       />
     </button>
 
-    <!-- ── 总体进度条（安装中且有体积数据时显示确定进度；否则不确定态） ── -->
-    <div v-if="active" class="px-3 pb-2">
+    <!-- ── 总体进度条 ──
+         优先用后端真实字节进度（确定态 + 字节明细）；
+         后端没给时回退前端估算；两者都无才用不确定态。
+         字节明细只在条下方显示一次（标题里不再重复，避免同一信息出现两遍） -->
+    <div v-if="active" class="space-y-1 px-3 pb-2">
       <Progress
-        :model-value="summary.bytesPercent ?? 0"
-        :indeterminate="summary.bytesPercent === null"
+        :model-value="progressView.percent"
+        :indeterminate="!progressView.determinate"
         status="running"
       />
+      <div
+        v-if="progressView.determinate && progressView.label"
+        class="flex items-center justify-between text-2xs text-faint-foreground"
+      >
+        <span class="tnum">{{ progressView.label }}</span>
+        <span class="tnum">{{ progressView.percent.toFixed(0) }}%</span>
+      </div>
     </div>
 
     <!-- ── 展开区：任务列表（自动展开，无内部滚动条） ── -->
@@ -325,24 +392,24 @@ function toggle() {
             </div>
 
             <!--
-              单项进度条（语义分层：靠**深浅 + 粗细**区分，而非靠颜色本身）：
-              - 进行中 → 不确定态呼吸条，h-1 + 满饱和品牌色（"在动、要注意"）
-              - 已完成 → h-0.5 + 极浅品牌色（"已结束，不再抢注意力"）
+              单项进度条（语义分层：**粗细 + 颜色双重区分**）：
+              - 进行中 → h-1 + 满饱和品牌色（"在动、要注意"）
+              - 已完成 → h-0.5 + **中性灰**（读作"已归档"，而非"进度满"）
               - 失败 → h-0.5 + 红
               注：进度条**不表达具体百分比**（uv 不报单项进度，编造数字属"作假"），
               只表达"进行中 / 已完成"这一状态事实。
+              ⚠️ 已完成项**不能用满格的绿色** —— 它上方就是总进度条（可能只有 24%），
+              一排满格绿条与"24%"并列会被读成"这些项各自 100% 完成"，
+              与总进度自相矛盾。中性灰明确表示"这一项结束了"，不承担进度语义。
+              实现上走 Progress 的 `disabled` 属性（其语义正是"填充转中性灰"），
+              而不是覆写 class —— 填充色的类与 `barColor` 同权重，靠 class 覆盖不可靠。
             -->
             <Progress
               v-if="item.status !== 'pending'"
               :model-value="itemPercent(item)"
               :indeterminate="itemIndeterminate(item)"
-              :class="
-                cn(
-                  isDone(item.status) || item.status === 'failed' ? 'h-0.5' : 'h-1',
-                  isDone(item.status) && '[&>div]:bg-primary/30',
-                  item.status === 'failed' && '[&>div]:bg-destructive',
-                )
-              "
+              :disabled="isDone(item.status)"
+              :class="cn(isDone(item.status) || item.status === 'failed' ? 'h-0.5' : 'h-1', item.status === 'failed' && '[&>div]:!bg-destructive')"
             />
           </li>
         </ul>

@@ -255,3 +255,85 @@ fn rfc3339_timestamp_is_well_formed() {
     let day: u32 = s[8..10].parse().expect("日期应为数字");
     assert!((1..=31).contains(&day), "日期越界：{day}");
 }
+
+// ════════════════════════════════════════════════════════════
+// 运行时安装事件（Channel 推送，字段名必须与前端 `api/index.ts` 的
+// `RuntimeEvent` 判别联合一一对应 —— 前端按 `kind` 分派，字段名错则静默丢失）
+// ════════════════════════════════════════════════════════════
+
+#[test]
+fn runtime_event_kinds_match_frontend() {
+    use multitts_studio_lib::runtime::RuntimeEvent;
+
+    // 前端 TS： { kind: "stage" | "progress" | "log" | "done" }
+    let samples = [
+        (RuntimeEvent::Stage { stage: "deps".into(), message: "安装依赖…".into() }, "stage"),
+        (
+            RuntimeEvent::Progress {
+                downloaded: 1024,
+                total: 4096,
+                percent: 25.0,
+                source: "deps",
+            },
+            "progress",
+        ),
+        (RuntimeEvent::Log { line: "Downloading torch (3.2GiB)".into() }, "log"),
+        (RuntimeEvent::Done { ok: true, message: "完成".into() }, "done"),
+    ];
+    for (ev, expect_kind) in samples {
+        let j = serde_json::to_value(&ev).unwrap();
+        assert_eq!(
+            j["kind"], expect_kind,
+            "RuntimeEvent 的 kind 标识应为 snake_case 的 `{expect_kind}`，实际 {:?}",
+            j["kind"]
+        );
+    }
+}
+
+#[test]
+fn runtime_progress_event_field_names_match_frontend() {
+    use multitts_studio_lib::runtime::RuntimeEvent;
+
+    let j = serde_json::to_value(RuntimeEvent::Progress {
+        downloaded: 33_554_432,
+        total: 67_108_864,
+        percent: 50.0,
+        source: "deps",
+    })
+    .unwrap();
+    let k = keys(&j);
+    // 前端 `{ kind: "progress"; downloaded: number; total: number; percent: number; source: string }`
+    for f in ["kind", "downloaded", "total", "percent", "source"] {
+        assert!(k.contains(&f.to_string()), "Progress 事件缺少字段 {f}（实际：{k:?}）");
+    }
+    assert_eq!(j["downloaded"], 33_554_432u64);
+    assert_eq!(j["total"], 67_108_864u64);
+    assert_eq!(j["percent"], 50.0);
+    // source 用于区分 uv 组件下载与依赖包下载（前端据此写阶段文案）
+    assert_eq!(j["source"], "deps");
+    assert_eq!(
+        serde_json::to_value(RuntimeEvent::Progress {
+            downloaded: 1,
+            total: 2,
+            percent: 50.0,
+            source: "uv",
+        })
+        .unwrap()["source"],
+        "uv"
+    );
+}
+
+#[test]
+fn runtime_stage_event_field_names_match_frontend() {
+    use multitts_studio_lib::runtime::RuntimeEvent;
+    let j = serde_json::to_value(RuntimeEvent::Stage {
+        stage: "torch".into(),
+        message: "正在安装 CUDA 版 PyTorch…".into(),
+    })
+    .unwrap();
+    let k = keys(&j);
+    // 前端 `{ kind: "stage"; stage: string; message: string }`
+    for f in ["kind", "stage", "message"] {
+        assert!(k.contains(&f.to_string()), "Stage 事件缺少字段 {f}（实际：{k:?}）");
+    }
+}

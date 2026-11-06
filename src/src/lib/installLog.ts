@@ -61,8 +61,22 @@ export interface InstallSummary {
    * 1. **按体积**（仅当所有项都有体积）—— 最贴近"下载了多少"；
    * 2. 回退**按项数**（有源码构建项时无体积数据）。
    * 两者都是真实进度，绝不臆造；`percentByCount` 表明用的是哪一种。
+   *
+   * 注：若后端推送了**真实字节进度**（`RuntimeEvent::Progress`，由 Rust 侧
+   * 解析 uv 的 `Downloading/Downloaded` 得出），UI 应优先采用那个值 ——
+   * 它比这里的估算更精确。见 `InstallTaskList` 的 `progress` prop。
    */
   bytesPercent: number | null;
+  /**
+   * 已完成的体积（字节）。
+   *
+   * **仅统计"已完成项"的体积**，与 `bytesPercent` 同源。
+   * 注意这与后端推送的真实字节进度不同：后者是**下载中**的累计量，
+   * 前者是"已完成项"的量（粒度更粗，但无需后端配合）。
+   */
+  doneBytes: number;
+  /** 全部可计项的体积之和（字节）；有无体积项时小于真实总量 */
+  totalBytes: number;
   /** `bytesPercent` 是否按"项数"计算（true 时 UI 应调整措辞） */
   percentByCount: boolean;
   /**
@@ -363,14 +377,14 @@ export function buildSummary(items: InstallItem[]): InstallSummary {
 
   // 体积进度：只在**所有项都有体积**时才用体积算（否则会给用户错误印象）
   const withSize = countable.filter((i) => i.sizeBytes !== null);
+  const totalBytes = withSize.reduce((acc, i) => acc + (i.sizeBytes ?? 0), 0);
+  const doneBytes = withSize
+    .filter((i) => doneStatuses.includes(i.status))
+    .reduce((acc, i) => acc + (i.sizeBytes ?? 0), 0);
   const allSized = withSize.length === countable.length && countable.length > 0;
   let bytesPercent: number | null = null;
   if (allSized) {
-    const total = withSize.reduce((acc, i) => acc + (i.sizeBytes ?? 0), 0);
-    const done = withSize
-      .filter((i) => doneStatuses.includes(i.status))
-      .reduce((acc, i) => acc + (i.sizeBytes ?? 0), 0);
-    bytesPercent = total > 0 ? Math.round((done / total) * 100) : null;
+    bytesPercent = totalBytes > 0 ? Math.round((doneBytes / totalBytes) * 100) : null;
   }
   // 回退：有源码构建项（无下载体积）时用**项数**算。
   // 这同样是真实进度（已完成的项 / 总项），不是臆造的数字。
@@ -395,6 +409,8 @@ export function buildSummary(items: InstallItem[]): InstallSummary {
     totalCount: countable.length,
     // 优先体积百分比（更贴近"下载了多少"），无体积数据时回退项数百分比
     bytesPercent: bytesPercent ?? countPercent,
+    doneBytes,
+    totalBytes,
     /**
      * 该百分比是**按项数**算的（体积数据不全）。UI 据此调整措辞，
      * 避免把"项数进度"说成"体积进度"。

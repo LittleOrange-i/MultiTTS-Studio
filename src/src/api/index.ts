@@ -296,7 +296,23 @@ export interface EngineEnvInfo {
 /** 运行时安装进度事件（按 kind 判别） */
 export type RuntimeEvent =
   | { kind: "stage"; stage: string; message: string }
-  | { kind: "progress"; downloaded: number; total: number; percent: number }
+  | {
+      kind: "progress";
+      /** 已下载字节（后端已做**单调化**，可直接驱动进度条） */
+      downloaded: number;
+      /**
+       * 总量字节。
+       *
+       * ⚠️ 这是"**已播报体积的项**之和"，会随日志推进而变大
+       * （uv 并行下载，部分包不报体积）。故**应直接使用 `percent`**，
+       * 不要用 `downloaded / total` 重算 —— 会在 total 突变时产生回退。
+       */
+      total: number;
+      /** 百分比（0–100，后端已保证单调不减且不超 100） */
+      percent: number;
+      /** 来源：`uv` = uv 自身组件下载；`deps` = 依赖包下载（文案不同） */
+      source: "uv" | "deps";
+    }
   | { kind: "log"; line: string }
   | { kind: "done"; ok: boolean; message: string };
 

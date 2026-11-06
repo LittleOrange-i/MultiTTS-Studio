@@ -216,8 +216,22 @@ export const useAppStore = defineStore("app", () => {
   const engineEnvs = ref<EngineEnvInfo[]>([]);
   /** 安装阶段说明（人话） */
   const runtimeStage = ref("");
-  /** 安装进度百分比（仅 uv 下载阶段有精确值，其余阶段为 0） */
+  /**
+   * 安装进度百分比（0–100）。
+   *
+   * 数据来源见 `runtimeProgress` —— 由后端从 uv 输出还原的**真实下载字节**算出。
+   * 若后端未给出（纯阶段推进阶段），保持 0 并由 UI 走不确定态。
+   */
   const runtimePercent = ref(0);
+  /**
+   * 下载进度的真实字节数（后端 `RuntimeEvent::Progress` 推送）。
+   *
+   * - `downloaded` 已由 Rust 侧**单调化**，可安全直接驱动进度条；
+   * - `total` 是"已播报体积的项之和"，会随日志推进变大 ——
+   *   因此百分比应取每次事件的 `percent`，而不是用 `downloaded/total` 重算
+   *   （重算会在 total 突变时产生回退）。
+   */
+  const runtimeBytes = ref<{ downloaded: number; total: number } | null>(null);
   /** 安装日志尾部（真实子进程输出，供用户排查） */
   const runtimeLogs = ref<string[]>([]);
   /** 是否正在安装 */
@@ -411,6 +425,7 @@ export const useAppStore = defineStore("app", () => {
     runtimeInstalling.value = true;
     runtimeStage.value = "准备中…";
     runtimePercent.value = 0;
+    runtimeBytes.value = null;
     runtimeLogs.value = [];
     runtimeSucceeded.value = true;
 
@@ -419,8 +434,14 @@ export const useAppStore = defineStore("app", () => {
         if (e.kind === "stage") {
           runtimeStage.value = e.message;
         } else if (e.kind === "progress") {
+          // 真实字节进度（后端从 uv 的 Downloading/Downloaded 行还原）。
+          // 阶段文案按 source 区分 —— 否则依赖包下载时会被错误地写成"下载 uv 组件"
           runtimePercent.value = e.percent;
-          runtimeStage.value = `正在下载 uv 组件（${e.percent.toFixed(0)}%）`;
+          runtimeBytes.value = { downloaded: e.downloaded, total: e.total };
+          runtimeStage.value =
+            e.source === "uv"
+              ? `正在下载 uv 组件（${e.percent.toFixed(0)}%）`
+              : "正在下载依赖包…";
         } else if (e.kind === "log") {
           runtimeLogs.value.push(e.line);
           // 上限放宽到 2000 行：结构化列表会用它们重建完整任务状态，
@@ -686,6 +707,7 @@ export const useAppStore = defineStore("app", () => {
     engineEnvs,
     runtimeStage,
     runtimePercent,
+    runtimeBytes,
     runtimeLogs,
     runtimeInstalling,
     runtimeSucceeded,
