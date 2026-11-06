@@ -138,8 +138,34 @@ const step = ref(0);
  * 各平台是**独立的产线**（离线包走 VITS，GSV/Index/Breeze 各有各的流程），
  * 素材与音色档案并不通用。清空是正确语义，不是"丢功能"。
  *
- * 注：**切页签（离开向导又回来）不触发本函数** —— 那时要的正是保留现场。
+ * ## ⚠️ 只在"真的换了平台"时重置（实测踩到的坑）
+ *
+ * 最初写成 `watch(platform, resetWizardState)` —— **错的**。
+ * 离开向导时 `route.params.platform` 变为 `undefined`（当前路由已不是向导），
+ * 回来时又变回 `"offline"` → watch 触发 → **把刚保住的状态又清掉了**。
+ * 现象很迷惑：实例没销毁（KeepAlive 生效），但 `step` 归零。
+ *
+ * 现改为**只在两个平台之间切换时**重置：用独立变量记住上次的平台，
+ * 且忽略 `undefined`/空值（那是"离开向导"，不是"换平台"）。
  */
+const lastPlatform = ref<Platform | null>(null);
+
+watch(platform, (now, prev) => {
+  // 离开向导（platform 变为 undefined）不算换平台 —— 这正是"切页签"的场景
+  if (!now) return;
+  // 首次进入：只记录，不重置
+  if (!lastPlatform.value) {
+    lastPlatform.value = now;
+    return;
+  }
+  // 真的从 A 平台切到 B 平台 → 清空（prev 为 undefined 时不算，那是重进）
+  if (prev && prev !== now) {
+    resetWizardState();
+  }
+  lastPlatform.value = now;
+});
+
+/** 清空全部向导状态（换平台 / 完成后调用） */
 function resetWizardState() {
   step.value = 0;
   // 上传相关
@@ -177,8 +203,6 @@ function resetWizardState() {
   engineCodeTouched.value = false;
   void loadEngineCode();
 }
-
-watch(platform, resetWizardState);
 
 /** 释放试听音频的 Blob URL（避免泄漏；重置与卸载都要调） */
 function revokeAudioUrl() {
