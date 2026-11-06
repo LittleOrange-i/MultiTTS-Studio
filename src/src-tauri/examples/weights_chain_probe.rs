@@ -1,4 +1,14 @@
-//! 探针：离线包权重"已安装但没读取到"的链路排查
+//! 探针：权重"已安装但没读取到"的链路排查（v4.10 起保留）。
+//!
+//! ## 为什么保留它
+//!
+//! "权重明明装了却说没有"这类问题横跨**两层**：
+//! `assets::detect_weights`（文件系统检测）与 `runtime::status`（环境判定）。
+//! 两层曾给出**矛盾结论**（设置页说"已就绪"、向导说"未就绪"）。
+//! 本探针把两层逐项打印出来，一眼能看出是哪一层、哪一步断了，
+//! 是排查同类问题的固定工具。
+//!
+//! 运行：cargo run --example weights_chain_probe
 use multitts_studio_lib::assets::*;
 use multitts_studio_lib::runtime::{spec_for_engine, status};
 use std::path::Path;
