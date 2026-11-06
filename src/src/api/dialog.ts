@@ -16,6 +16,12 @@ import { isTauri } from "./index";
 /** 音频文件扩展名（导入参考音频用） */
 export const AUDIO_EXTENSIONS = ["wav", "mp3", "m4a", "flac", "ogg", "aac"] as const;
 
+/** 离线语音包扩展名（导入已有语音包用） */
+export const PACKAGE_EXTENSIONS = ["zip"] as const;
+
+/** 头像图片扩展名 */
+export const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp"] as const;
+
 /** 媒体文件扩展名（素材导入用：音频 + 视频） */
 export const MEDIA_EXTENSIONS = [
   "wav",

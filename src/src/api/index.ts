@@ -584,6 +584,134 @@ export async function removeEngineEnv(envId: string): Promise<void> {
   await callStrict<null>("remove_engine_env", { envId }, null);
 }
 
+// ============================================================
+// 离线语音包（组包 / 导入 / 校验）
+// 《离线语音包制作指导》§3.3 组包 + §3.4 校验器
+// ============================================================
+
+/** 打包事件（按 kind 判别；字段名与 Rust `PackEvent` 一一对应） */
+export type PackEvent =
+  | { kind: "stage"; stage: string; message: string }
+  | {
+      kind: "progress";
+      /** 已处理字节 */
+      done: number;
+      /** 总字节（打包前扫描得到，精确） */
+      total: number;
+      /** 百分比（0–100） */
+      percent: number;
+      /** 当前处理的文件（人话展示） */
+      current: string;
+    }
+  | { kind: "done"; out_path: string; files: number; bytes: number };
+
+/** 打包请求（字段名与 Rust `PackRequest` 一一对应） */
+export interface PackRequest {
+  /** 音色展示名（决定 zip 文件名与 README 文案） */
+  voice_name: string;
+  /** 音色代号（= 模型目录名，MultiTTS 内部标识） */
+  voice_code: string;
+  /** 引擎代号（config.yaml 顶层键） */
+  engine_code: string;
+  /** 模型目录绝对路径 */
+  model_dir: string;
+  /** 头像文件绝对路径（可选） */
+  avatar_path: string | null;
+  /** 采样率（跟随模型） */
+  sample_rate: number;
+  /** 性别 0 女 / 1 男 */
+  gender: number;
+  /** 描述（可选） */
+  desc: string | null;
+  /** 输出目录（zip 落在这里） */
+  out_dir: string;
+}
+
+/** 校验项严重级别 */
+export type Severity = "error" | "warning";
+
+/** 一条校验结果 */
+export interface CheckItem {
+  id: string;
+  severity: Severity;
+  message: string;
+  passed: boolean;
+}
+
+/** 校验报告 */
+export interface ValidationReport {
+  items: CheckItem[];
+  /** 是否可交付（无 error 级未通过项） */
+  ok: boolean;
+  /** 包内顶层条目名（zip 校验时）或模型目录名 */
+  model_dirs: string[];
+}
+
+/** 导入时解析出的音色 */
+export interface ImportedVoice {
+  name: string;
+  code: string;
+  engine_code: string;
+  gender: number;
+  sample_rate: number;
+  desc: string | null;
+  /** 解包后模型目录的绝对路径（可用于重新打包） */
+  model_dir: string | null;
+}
+
+/** 导入报告 */
+export interface ImportReport {
+  voices: ImportedVoice[];
+  validation: ValidationReport;
+  /** 解包落地目录 */
+  extracted_dir: string | null;
+}
+
+/**
+ * 打包离线语音包（流式压缩 + 字节进度）。
+ * @returns 产出 zip 的绝对路径
+ */
+export async function packOfflinePackage(
+  request: PackRequest,
+  taskId: string,
+  onEvent: (e: PackEvent) => void,
+): Promise<string> {
+  const channel = await makeChannel<PackEvent>(onEvent);
+  return callStrict<string>("pack_offline_package", { request, taskId, onEvent: channel }, "");
+}
+
+/** 取消正在进行的打包 */
+export async function cancelOfflinePack(taskId: string): Promise<boolean> {
+  return call<boolean>("cancel_offline_pack", { taskId }, false);
+}
+
+/** 导入已有离线包（zip 或含 config.yaml 的目录） */
+export async function importOfflinePackage(input: string): Promise<ImportReport | null> {
+  return call<ImportReport | null>("import_offline_package", { input }, null);
+}
+
+/** 校验离线包（只读，不修改任何文件） */
+export async function validateOfflinePackage(
+  input: string,
+  engineCode: string,
+): Promise<ValidationReport | null> {
+  return call<ValidationReport | null>(
+    "validate_offline_package",
+    { input, engineCode },
+    null,
+  );
+}
+
+/**
+ * 取当前使用的 sherpa 引擎代号（config.yaml 顶层键）。
+ *
+ * ⚠️ 这是**待真机确认**的项：该字符串受 MultiTTS 侧混淆保护，静态不可还原。
+ * 浏览器态返回 `null`，UI 应显示"待确认"而非伪造一个确定值。
+ */
+export async function fetchSherpaEngineCode(): Promise<string | null> {
+  return call<string | null>("get_sherpa_engine_code", undefined, null);
+}
+
 /** 安装某引擎的运行环境（真实下载 uv → Python → 依赖）；进度通过回调推送 */
 export async function installEngineEnv(
   engineId: string,

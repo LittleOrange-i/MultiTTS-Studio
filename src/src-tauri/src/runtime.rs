@@ -348,11 +348,21 @@ pub fn status(engine_id: &str) -> EngineEnvStatus {
     } else if !venv {
         format!("Python 已就绪，尚未创建「{}」", spec.label)
     } else if !deps {
-        format!(
-            "「{}」已创建，尚未安装推理依赖（{}）",
-            spec.label,
-            spec.packages.join(" + ")
-        )
+        // 依赖清单可能为空（如 IndexTTS 走 `-e .` 从官方源码装依赖，没有显式包列表）——
+        // 此时**不能**直接 join，否则会输出「尚未安装推理依赖（）」这种空括号
+        // （用户报告的文案问题）。改为如实说明"依赖来自官方源码安装"。
+        if spec.packages.is_empty() {
+            format!(
+                "「{}」已创建，尚未安装推理依赖（将从官方源码仓库安装）",
+                spec.label
+            )
+        } else {
+            format!(
+                "「{}」已创建，尚未安装推理依赖（{}）",
+                spec.label,
+                spec.packages.join(" + ")
+            )
+        }
     } else if !weights_marked {
         "运行时就绪；还缺模型权重（到「引擎中心」下载 ONNX 权重）".to_string()
     } else if !onnx_present {

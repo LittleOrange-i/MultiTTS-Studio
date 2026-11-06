@@ -13,6 +13,7 @@
 pub mod assets;
 pub mod download;
 pub mod hardware;
+pub mod packager;
 pub mod runtime;
 pub mod settings;
 
@@ -356,12 +357,109 @@ fn read_data_file_bytes(path: String) -> Result<Vec<u8>, String> {
     runtime::read_data_file(&path)
 }
 
+// ============================================================
+// 离线包组包 / 导入（《离线语音包制作指导》§3.3 / §0）
+// ============================================================
+
+/// 打包任务表（用于取消正在进行的打包；结构与 `DownloadTasks` 同构）
+#[derive(Default)]
+pub struct PackTasks(pub std::sync::Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>);
+
+/// 把离线包目录打包成可导入手机的 zip（流式压缩 + 字节进度）。
+///
+/// 返回产出 zip 的绝对路径。打包前后都会跑校验器 ——
+/// 不合格的输入在打包前就被拦住，产出物也会自检，保证"交到用户手里一定能导入"。
+#[tauri::command]
+async fn pack_offline_package(
+    request: packager::PackRequest,
+    task_id: String,
+    tasks: tauri::State<'_, PackTasks>,
+    on_event: Channel<packager::PackEvent>,
+) -> Result<String, String> {
+    // 登记取消标志（同 task_id 覆盖旧值，避免残留）
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = tasks
+            .0
+            .lock()
+            .map_err(|_| "打包任务表已中毒".to_string())?;
+        map.insert(task_id.clone(), Arc::clone(&cancel));
+    }
+
+    let result = tokio::task::spawn_blocking(move || {
+        packager::pack_offline_package(&request, &cancel, &on_event)
+    })
+    .await
+    .map_err(|e| format!("打包任务异常：{e}"))?;
+
+    // 无论成败都摘掉登记项
+    if let Ok(mut map) = tasks.0.lock() {
+        map.remove(&task_id);
+    }
+    result
+}
+
+/// 取消正在进行的打包
+#[tauri::command]
+fn cancel_offline_pack(
+    task_id: String,
+    tasks: tauri::State<'_, PackTasks>,
+) -> Result<bool, String> {
+    let map = tasks.0.lock().map_err(|_| "打包任务表已中毒".to_string())?;
+    match map.get(&task_id) {
+        Some(flag) => {
+            flag.store(true, Ordering::Relaxed);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// 导入已有离线包（zip 或含 config.yaml 的目录），返回音色清单与校验报告。
+///
+/// 对应文档 §0 的进阶入口「导入现成音色」：拿到别人分享的包后
+/// 走"改名换头像 → 重新打包"的轻流程。
+#[tauri::command]
+async fn import_offline_package(input: String) -> Result<packager::ImportReport, String> {
+    tokio::task::spawn_blocking(move || packager::import_offline_package(&input))
+        .await
+        .map_err(|e| format!("导入任务异常：{e}"))?
+}
+
+/// 校验一个离线包（zip 或目录），只读不写 —— 供 UI 在导出前预检。
+#[tauri::command]
+async fn validate_offline_package(
+    input: String,
+    engine_code: String,
+) -> Result<packager::ValidationReport, String> {
+    tokio::task::spawn_blocking(move || {
+        let p = std::path::PathBuf::from(&input);
+        if p.is_file() {
+            packager::validate_package_zip(&p)
+        } else {
+            Ok(packager::validate_package_dir(&p, &engine_code))
+        }
+    })
+    .await
+    .map_err(|e| format!("校验任务异常：{e}"))?
+}
+
+/// 读取当前使用的 sherpa 引擎代号（config.yaml 顶层键）。
+///
+/// **待 PoC-0 确认项**：该字符串受 MultiTTS 侧 oxorany 混淆保护，静态不可还原。
+/// 这里返回默认候选值，UI 应如实标注"待真机确认"，并允许用户覆盖。
+#[tauri::command]
+fn get_sherpa_engine_code() -> String {
+    packager::ENGINE_CODE_SHERPA_DEFAULT.to_string()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(DownloadTasks::default())
         .manage(RuntimeTasks::default())
+        .manage(PackTasks::default())
         .invoke_handler(tauri::generate_handler![
             get_hardware_info,
             get_resource_usage,
@@ -395,6 +493,11 @@ pub fn run() {
             cancel_engine_env_install,
             synthesize_tts,
             read_data_file_bytes,
+            pack_offline_package,
+            cancel_offline_pack,
+            import_offline_package,
+            validate_offline_package,
+            get_sherpa_engine_code,
         ])
         .run(tauri::generate_context!())
         .expect("启动 MultiTTS Studio 失败");

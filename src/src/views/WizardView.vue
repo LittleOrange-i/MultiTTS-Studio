@@ -3,29 +3,57 @@ import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { toast } from "vue-sonner";
 import {
-  ArrowLeft,
-  Upload,
-  FileAudio2,
-  Check,
-  Info,
   AlertTriangle,
+  ArrowLeft,
+  Check,
+  CheckCircle2,
   Download,
-  Play,
+  FileAudio2,
   FolderOpen,
+  Info,
+  Package,
+  Play,
+  RefreshCw,
+  Smartphone,
+  Upload,
+  X,
 } from "lucide-vue-next";
 import { PLATFORMS, useAppStore, type Platform } from "@/stores/app";
-import { synthesizeTts, fetchDataFileBytes, isTauri } from "@/api";
-import { AUDIO_EXTENSIONS, pickFile } from "@/api/dialog";
+import {
+  cancelOfflinePack,
+  fetchDataFileBytes,
+  fetchSherpaEngineCode,
+  importOfflinePackage,
+  isTauri,
+  packOfflinePackage,
+  synthesizeTts,
+  validateOfflinePackage,
+  type CheckItem,
+  type ImportReport,
+  type ValidationReport,
+} from "@/api";
+import { AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, PACKAGE_EXTENSIONS, pickDirectory, pickFile } from "@/api/dialog";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Card from "@/components/ui/Card.vue";
+import Progress from "@/components/ui/Progress.vue";
 import { cn } from "@/lib/utils";
 
-/** §4.2 向导页（四平台共用壳，适配器驱动）· v1.1 §5.2
- * 吸顶步骤条 z-20 + 内容区滚动 + 吸底操作栏
- * header/footer 改不透明白底（去 bg-background/80 backdrop-blur）
- * 步骤切换只做 140ms 透明度（删除 translateY 位移）
- * v1.2：引擎/权重未就绪时**关闭上传**并说明原因，避免用户误以为上传后即可使用 */
+/** §4.2 向导页（四平台共用壳，适配器驱动）· v1.2 §5.2
+ * 吸顶步骤条 z-20 + 内容区滚动 + 吸底操作栏。
+ *
+ * v4.7：**离线包五步全部接入真实能力**（此前 Step 2–5 是占位说明）。
+ * 对照《离线语音包制作指导-全流程可视化方案》§2 的五步规格：
+ *   ① 上传素材（已有）
+ *   ② 试听验收 → 真实本地合成（复用引擎环境）
+ *   ③ 命名与头像 → 落盘为音色资产（voices.json）
+ *   ④ 生成离线包 → 真实组包（config.yaml + 模型目录 + zip，带字节进度）
+ *   ⑤ 传到手机 → 导出 zip + 三步图文说明（附在包内 README.txt）
+ *
+ * 「诚实原则」的落点：引擎代号（config.yaml 顶层键）受 MultiTTS 侧混淆保护，
+ * 是**尚未经真机确认**的参数值 —— UI 明确标注「待确认」并允许用户覆盖，
+ * 绝不伪造一个看起来像的确定值（详见 Rust `packager` 模块注释）。
+ */
 const route = useRoute();
 const router = useRouter();
 const store = useAppStore();
@@ -34,12 +62,8 @@ const platform = computed(() => route.params.platform as Platform);
 const meta = computed(() => PLATFORMS.find((p) => p.id === platform.value));
 
 /**
- * 该平台的模型是否已就绪：引擎代码包或模型权重任一到位，才允许上传素材。
- *
- * `installed` 自 v4.6 起语义就是"**有可用资产**"（代码目录存在 或 权重已下载），
- * 故此处**只需判它一个** —— 此前写作 `installed || weights_installed`，
- * 是对当时 `installed`（仅看 engines 目录）的补丁；两套口径并存会导致
- * 日后改判定时只改一处、另一处失效。现统一收口到 `installed`。
+ * 该平台的模型是否已就绪：`installed` 自 v4.6 起语义即"有可用资产"
+ * （引擎代码目录存在 或 权重已下载），故只需判它一个。
  */
 const modelReady = computed(() => !!store.engineOf(platform.value)?.installed);
 
@@ -55,7 +79,7 @@ const blockedReason = computed(() => {
   return "正在检测引擎状态…";
 });
 
-/** 向导步骤元数据（适配器模式：每平台的 wizardSteps；此处为 offline 五步无感向导 + GSV/Index/Breeze 差异化） */
+/** 向导步骤元数据（各平台差异化） */
 const wizards: Record<string, { steps: string[]; uploadHint: string }> = {
   offline: {
     steps: ["上传素材", "试听预览", "命名与头像", "生成离线包", "传到手机"],
@@ -81,20 +105,26 @@ watch(platform, () => (step.value = 0));
 
 const isFirst = computed(() => step.value === 0);
 const isLast = computed(() => step.value === wiz.value.steps.length - 1);
+/** 离线包专线（其余平台仍为部分实现，UI 按平台差异化） */
+const isOffline = computed(() => platform.value === "offline");
 
-/** 上传态（Step 1 内容演示：拖拽区 + 已选文件列表） */
+// ══════════ Step 1 · 上传素材 ══════════
 const dragging = ref(false);
-const files = ref<{ name: string; size: string }[]>([]);
+const files = ref<{ name: string; size: string; path: string | null }[]>([]);
 
 function addFiles(list: File[]) {
   files.value.push(
-    ...list.map((f) => ({ name: f.name, size: `${(f.size / 1e6).toFixed(1)}MB` })),
+    ...list.map((f) => ({
+      name: f.name,
+      size: `${(f.size / 1e6).toFixed(1)}MB`,
+      // 浏览器 File 对象拿不到真实路径（安全限制）；桌面端由 Tauri 注入
+      path: (f as File & { path?: string }).path ?? null,
+    })),
   );
 }
 
 function onDrop(e: DragEvent) {
   dragging.value = false;
-  // 模型未就绪时拒收（与禁用态一致，避免绕过 UI 造成误导）
   if (!modelReady.value) return;
   addFiles(Array.from(e.dataTransfer?.files ?? []));
 }
@@ -106,16 +136,30 @@ function onPick(e: Event) {
     return;
   }
   addFiles(Array.from(input.files ?? []));
+  input.value = "";
 }
 
-function next() {
-  if (!isLast.value) step.value++;
-  else router.push("/");
+/** 从素材库直接挑选（真实落盘文件，比浏览器 File 更可靠） */
+async function pickFromLibrary() {
+  if (!isTauri()) {
+    toast.error("仅在桌面应用中可导入本地文件");
+    return;
+  }
+  const picked = await pickFile(AUDIO_EXTENSIONS, "音频");
+  if (!picked) return;
+  const err = await store.importMaterialToLibrary(picked);
+  if (err) {
+    toast.error(err);
+    return;
+  }
+  const name = picked.split(/[\\/]/).pop() ?? picked;
+  files.value.push({ name, size: "", path: picked });
+  toast.success("已加入素材库");
 }
 
-// ── Index「试听调节」：真实本地合成（其他平台该步骤仍待接入）──
+// ══════════ Step 2 · 试听验收（真实本地合成）══════════
 const refAudio = ref("");
-const synthText = ref("大家好，这是 IndexTTS 在本地合成的语音。");
+const synthText = ref("大家好，这是用我的声音合成的试听样例。");
 const synthesizing = ref(false);
 const synthLogs = ref<string[]>([]);
 const synthError = ref("");
@@ -125,10 +169,22 @@ const audioUrl = ref("");
 /** 视频类扩展名：不适合直接做参考音（需要先提音轨） */
 const VIDEO_EXT = ["mp4", "mkv", "mov", "avi", "webm"];
 
-/** 可选参考音频：来自素材库的真实音频文件 */
-const refOptions = computed(() =>
-  store.materials.filter((m) => !VIDEO_EXT.includes(m.format) && m.health !== "unreadable"),
-);
+/** 可选参考音频：优先本次上传的，其次素材库 */
+const refOptions = computed(() => {
+  const fromUpload = files.value
+    .filter((f) => f.path && !VIDEO_EXT.includes(f.name.split(".").pop()?.toLowerCase() ?? ""))
+    .map((f) => ({ id: f.path as string, name: f.name, path: f.path as string }));
+  const fromLib = store.materials
+    .filter((m) => !VIDEO_EXT.includes(m.format) && m.health !== "unreadable")
+    .map((m) => ({ id: m.id, name: m.name, path: m.path }));
+  // 去重（同一路径只出现一次）
+  const seen = new Set<string>();
+  return [...fromUpload, ...fromLib].filter((o) => {
+    if (seen.has(o.path)) return false;
+    seen.add(o.path);
+    return true;
+  });
+});
 
 const canSynth = computed(
   () =>
@@ -159,42 +215,229 @@ async function runSynth() {
     const blob = new Blob([new Uint8Array(bytes)], { type: "audio/wav" });
     if (audioUrl.value) URL.revokeObjectURL(audioUrl.value);
     audioUrl.value = URL.createObjectURL(blob);
-    toast.success(`合成完成，耗时 ${(res.elapsed_ms / 1000).toFixed(1)} 秒`);
+    toast.success(`试听合成完成，耗时 ${(res.elapsed_ms / 1000).toFixed(1)} 秒`);
   } catch (err) {
     synthError.value = err instanceof Error ? err.message : String(err);
   } finally {
     synthesizing.value = false;
   }
 }
-/** 从本地导入参考音频（真实复制落盘到素材库，并自动选中） */
-async function pickRefFile() {
+
+/** 试听是否满意（决定是否允许进入下一步） */
+const previewAccepted = ref(false);
+
+// ══════════ Step 3 · 命名与头像 ══════════
+const voiceName = ref("");
+const voiceDesc = ref("");
+const voiceGender = ref<0 | 1>(0);
+/** 音色代号：默认由名称派生（MultiTTS 限制字母数字下划线） */
+const voiceCode = ref("");
+/** 头像：本地图片路径，或 emoji 文本 */
+const avatarPath = ref("");
+const avatarEmoji = ref("");
+
+/** 从名称派生一个合法的 code（ASCII 化：中文名 → code_ + 时间戳后缀） */
+function deriveCode(name: string): string {
+  const ascii = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (ascii.length >= 2) return ascii;
+  // 全中文等无法 ASCII 化时，用时间戳保证唯一且合法
+  return `voice_${Date.now().toString(36)}`;
+}
+
+watch(voiceName, (n) => {
+  if (!voiceCode.value) voiceCode.value = deriveCode(n);
+});
+
+const codeValid = computed(() => /^[A-Za-z0-9_]+$/.test(voiceCode.value));
+const step3Ready = computed(() => voiceName.value.trim().length > 0 && codeValid.value);
+
+async function pickAvatar() {
   if (!isTauri()) {
-    toast.error("仅在桌面应用中可导入本地文件");
+    toast.error("仅在桌面应用中可选择本地图片");
     return;
   }
+  const p = await pickFile(IMAGE_EXTENSIONS, "图片");
+  if (!p) return;
+  avatarPath.value = p;
+  avatarEmoji.value = "";
+}
+
+/** 保存音色档案到音色库（真实落盘 voices.json） */
+async function saveVoiceProfile() {
+  await store.addVoice({
+    id: voiceCode.value,
+    name: voiceName.value.trim(),
+    platform: platform.value,
+    created_at: new Date().toISOString(),
+    ref_audio: refAudio.value || null,
+    description: voiceDesc.value.trim() || null,
+    avatar: avatarEmoji.value || avatarPath.value || null,
+  });
+}
+
+// ══════════ Step 4 · 生成离线包（真实组包）══════════
+/** 引擎代号：待真机确认项，UI 标注并允许覆盖 */
+const engineCode = ref("");
+const engineCodeTouched = ref(false);
+
+const packing = ref(false);
+const packPercent = ref(0);
+const packStage = ref("");
+const packCurrent = ref("");
+const packError = ref("");
+const packOutPath = ref("");
+const packTaskId = `pack-${Date.now()}`;
+/** 模型目录（打包输入） */
+const modelDir = ref("");
+/** 打包前的预检报告 */
+const precheck = ref<ValidationReport | null>(null);
+const checking = ref(false);
+
+/** 拉取默认引擎代号（待确认项，浏览器态返回 null） */
+async function loadEngineCode() {
+  const c = await fetchSherpaEngineCode();
+  if (c && !engineCodeTouched.value) engineCode.value = c;
+}
+
+async function pickModelDir() {
+  if (!isTauri()) {
+    toast.error("仅在桌面应用中可选择文件夹");
+    return;
+  }
+  const d = await pickDirectory("选择模型目录（含 model.onnx 与 tokens.txt）");
+  if (!d) return;
+  modelDir.value = d;
+  await runPrecheck();
+}
+
+/** 打包前预检（真实校验，不修改文件） */
+async function runPrecheck() {
+  if (!modelDir.value) return;
+  checking.value = true;
+  precheck.value = null;
   try {
-    const picked = await pickFile(AUDIO_EXTENSIONS, "音频");
-    if (!picked) return; // 用户取消
-    const err = await store.importMaterialToLibrary(picked);
-    if (err) {
-      toast.error(err);
-      return;
-    }
-    toast.success("已导入素材库");
-    const name = picked.split(/[\\/]/).pop() ?? "";
-    const found = store.materials.find((m) => m.name === name);
-    if (found) refAudio.value = found.path;
-  } catch (e) {
-    toast.error(`导入失败：${e instanceof Error ? e.message : String(e)}`);
+    precheck.value = await validateOfflinePackage(modelDir.value, engineCode.value);
+  } finally {
+    checking.value = false;
   }
 }
 
-/** 未实现步骤的诚实说明（按平台差异化，不复用同一句占位文案） */
+const packReady = computed(
+  () => !!modelDir.value && codeValid.value && voiceName.value.trim().length > 0 && !packing.value,
+);
+
+async function startPack() {
+  if (!packReady.value) return;
+  packing.value = true;
+  packError.value = "";
+  packPercent.value = 0;
+  packOutPath.value = "";
+  try {
+    // 头像：优先图片路径；emoji 无法进 zip，故仅图片作为 avatar_path
+    const out = await packOfflinePackage(
+      {
+        voice_name: voiceName.value.trim(),
+        voice_code: voiceCode.value,
+        engine_code: engineCode.value,
+        model_dir: modelDir.value,
+        avatar_path: avatarPath.value || null,
+        sample_rate: 44100,
+        gender: voiceGender.value,
+        desc: voiceDesc.value.trim() || null,
+        out_dir: store.appDataDir ? `${store.appDataDir}\\packages` : ".",
+      },
+      packTaskId,
+      (e) => {
+        if (e.kind === "stage") {
+          packStage.value = e.message;
+        } else if (e.kind === "progress") {
+          packPercent.value = e.percent;
+          packCurrent.value = e.current;
+        } else if (e.kind === "done") {
+          packOutPath.value = e.out_path;
+          packPercent.value = 100;
+          toast.success("离线语音包已生成");
+        }
+      },
+    );
+    if (!out) throw new Error("打包未返回产出路径");
+    packOutPath.value = out;
+    // 打包完成后把音色档案落盘（此时才算真正产出）
+    await saveVoiceProfile();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    packError.value = msg.includes("已取消") ? "已取消打包" : msg;
+  } finally {
+    packing.value = false;
+  }
+}
+
+async function cancelPack() {
+  await cancelOfflinePack(packTaskId);
+}
+
+// ══════════ Step 5 · 传到手机 ══════════
+/** 打开 zip 所在目录（复用原生对话框的目录能力受限，这里给出路径与复制） */
+async function copyPath() {
+  if (!packOutPath.value) return;
+  try {
+    await navigator.clipboard.writeText(packOutPath.value);
+    toast.success("路径已复制到剪贴板");
+  } catch {
+    toast.error("复制失败，请手动选择路径");
+  }
+}
+
+// ══════════ 导入已有语音包（§0 进阶入口）══════════
+const importing = ref(false);
+const importReport = ref<ImportReport | null>(null);
+
+async function doImport() {
+  if (!isTauri()) {
+    toast.error("仅在桌面应用中可导入语音包");
+    return;
+  }
+  const p = await pickFile(PACKAGE_EXTENSIONS, "语音包");
+  if (!p) return;
+  importing.value = true;
+  importReport.value = null;
+  try {
+    const r = await importOfflinePackage(p);
+    if (!r) throw new Error("导入未返回结果");
+    importReport.value = r;
+    if (r.voices.length) {
+      // 直接用导入的音色填充后续步骤，走"改名换头像 → 重新打包"轻流程
+      const v0 = r.voices[0];
+      voiceName.value = v0.name;
+      voiceCode.value = v0.code;
+      voiceDesc.value = v0.desc ?? "";
+      voiceGender.value = v0.gender === 1 ? 1 : 0;
+      if (v0.model_dir) modelDir.value = v0.model_dir;
+      if (v0.engine_code) engineCode.value = v0.engine_code;
+      toast.success(`已导入 ${r.voices.length} 个音色，可直接改名后重新打包`);
+    } else {
+      toast.warning("包解析成功，但没读到音色条目");
+    }
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : String(err));
+  } finally {
+    importing.value = false;
+  }
+}
+
+/** 导入报告里的错误/警告分组（供 UI 如实展示） */
+const importErrors = computed(
+  () => importReport.value?.validation.items.filter((i) => !i.passed) ?? [],
+);
+
+// ══════════ 未实现说明（其余平台）══════════
 const notImplementedWhy = computed(() => {
   const name = meta.value?.name ?? "该平台";
   switch (platform.value) {
-    case "offline":
-      return `${name} 需要 VITS ONNX 推理与离线包组包（config.yaml + zip），属下一阶段开发内容。`;
     case "gsv":
       return `${name} 需要「数据预处理 → 特征提取 → 微调训练 → 导出」GPU 训练链路，尚未接入。`;
     case "breeze":
@@ -203,6 +446,33 @@ const notImplementedWhy = computed(() => {
       return "该步骤需要音色资产落盘与推理服务管线，尚未接入。";
   }
 });
+
+/** 当前步是否可见（离线包专线用五步；Index 第 2 步是真实合成） */
+const showIndexSynth = computed(() => platform.value === "index" && step.value === 1);
+
+function next() {
+  if (!isLast.value) step.value++;
+  else router.push("/");
+}
+
+/** 首步继续条件：模型就绪 + 有素材；命名步要求名称与代号合法 */
+const canGoNext = computed(() => {
+  if (step.value === 0) return modelReady.value && files.value.length > 0;
+  // 离线包专线的命名步：名称必填、代号必须合法（它会当模型目录名用）
+  if (isOffline.value && step.value === 2) return step3Ready.value;
+  return true;
+});
+
+function checkIcon(item: CheckItem) {
+  return item.passed ? CheckCircle2 : AlertTriangle;
+}
+function checkClass(item: CheckItem) {
+  if (item.passed) return "text-success";
+  return item.severity === "error" ? "text-destructive" : "text-warning";
+}
+
+// 初始化：拉取引擎代号
+void loadEngineCode();
 </script>
 
 <template>
@@ -225,7 +495,7 @@ const notImplementedWhy = computed(() => {
         </span>
       </div>
 
-      <!-- 步骤条三态（v1.1 §5.2）：未来=白底描边 / 当前=主色实心+外环 / 完成=主色实心+对勾 -->
+      <!-- 步骤条三态：未来=白底描边 / 当前=主色实心+外环 / 完成=主色实心+对勾 -->
       <div class="mx-auto flex max-w-3xl items-center gap-1.5 px-6 pb-3">
         <template v-for="(s, i) in wiz.steps" :key="s">
           <div class="flex items-center gap-1.5">
@@ -262,15 +532,26 @@ const notImplementedWhy = computed(() => {
       </div>
     </header>
 
-    <!-- 内容区（滚动；步骤卡垂直居中，避免下方大面积死空间） -->
+    <!-- 内容区 -->
     <main class="flex flex-1 flex-col overflow-y-auto">
       <Transition name="step" mode="out-in">
-        <div :key="step" class="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-center space-y-4 p-6">
-          <!-- Step 1：上传素材（三平台差异化首步演示） -->
+        <!--
+          垂直定位用子元素的 `my-auto` 而非父容器的 `justify-center`：
+          - 内容短时（如首步空素材）→ `my-auto` 生效，同样居中；
+          - 内容长时（如第 4/5 步的多张卡片）→ `my-auto` 退化为 0，
+            内容从顶部开始、靠 main 的 overflow-y-auto 正常滚动。
+          用 `justify-center` 则不行：内容超出时它会**裁掉顶部**（flexbox 已知行为），
+          且内容略短时会在上下留出大片空白，读起来像"页面没加载完"。
+        -->
+        <div
+          :key="step"
+          class="mx-auto my-auto flex w-full max-w-3xl flex-col space-y-4 p-6"
+        >
+          <!-- ══════ Step 1 · 上传素材 ══════ -->
           <template v-if="step === 0">
             <p class="text-sm text-muted-foreground">{{ wiz.uploadHint }}</p>
 
-            <!-- 模型未就绪：明确禁用上传并说明原因，避免"传了却用不了"的误导 -->
+            <!-- 模型未就绪：明确禁用上传并说明原因 -->
             <div
               v-if="!modelReady"
               class="flex items-start gap-2.5 rounded-[var(--radius-card)] border border-warning-line bg-warning-soft px-3.5 py-3"
@@ -304,8 +585,6 @@ const notImplementedWhy = computed(() => {
               @dragleave="dragging = false"
               @drop.prevent="onDrop"
             >
-              <!-- 中心图标：44px 方形 / 6px 圆角 / 1px 描边
-                   （v4.0 纯平面：已移除 v1.0 的 float-soft 浮动动效） -->
               <div
                 class="flex size-11 items-center justify-center rounded-[var(--radius-menu)] border border-border bg-background"
               >
@@ -315,10 +594,8 @@ const notImplementedWhy = computed(() => {
               <p class="text-2xs text-faint-foreground">
                 支持 wav / mp3 / m4a / mp4 / mkv（自动提音轨）
               </p>
-              <!-- 文件选择触发器：此处**刻意**用 <span> 而非 <Button> ——
-                   它需要嵌在 <label> 内借用 label 的原生"点击唤起文件对话框"行为，
-                   而 <button> 嵌在 <label> 中会产生事件冲突（且触发两次）。
-                   故这是"标签样式化"而非"按钮仿制品"，勿按假按钮处理。 -->
+              <!-- 文件选择触发器：刻意用 <span> 而非 <Button> —— 需嵌在 <label> 内
+                   借用 label 的原生"点击唤起文件对话框"行为（<button> 嵌在 <label> 中会事件冲突） -->
               <label :class="cn('mt-1', modelReady ? 'cursor-pointer' : 'cursor-not-allowed')">
                 <span
                   :class="
@@ -343,40 +620,106 @@ const notImplementedWhy = computed(() => {
               </label>
             </div>
 
-            <!-- 已选文件：仅读取浏览器的文件名与大小（真实），
-                 音频质检（降噪/切片/声纹聚类）依赖尚未实现的 Python 管线，
-                 因此统一标注"待质检"，不伪造"体检通过"结论 -->
+            <!-- 已选文件列表（真实文件名与大小） -->
             <div v-if="files.length" class="space-y-1.5">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-medium text-foreground">
+                  已选 {{ files.length }} 个文件
+                </span>
+                <Button size="sm" variant="text" @click="pickFromLibrary">
+                  <FolderOpen class="size-3" /> 从素材库挑选
+                </Button>
+              </div>
               <div
-                v-for="f in files"
-                :key="f.name"
+                v-for="(f, i) in files"
+                :key="`${f.name}-${i}`"
                 class="flex h-10 items-center gap-3 rounded-[var(--radius-card)] border border-border bg-card px-3"
               >
                 <FileAudio2 class="size-4 shrink-0 text-plat-offline" />
                 <span class="min-w-0 flex-1 truncate text-sm text-foreground" :title="f.name">
                   {{ f.name }}
                 </span>
-                <span class="text-2xs text-muted-foreground tnum">{{ f.size }}</span>
-                <Badge variant="secondary">待质检</Badge>
+                <span v-if="f.size" class="text-2xs text-muted-foreground tnum">{{ f.size }}</span>
+                <Button
+                  variant="text"
+                  size="icon"
+                  title="移除"
+                  @click="files.splice(i, 1)"
+                >
+                  <X class="size-3.5" />
+                </Button>
               </div>
               <p class="text-2xs text-faint-foreground">
-                音频质检与自动切片将在引擎接入后自动执行（当前尚未接入）。
+                音频质检与自动切片（降噪/切片/声纹聚类）依赖后续接入的 Python 管线；
+                当前版本按原样使用，试听环节可先确认效果。
               </p>
             </div>
+
+            <!-- 导入已有语音包（进阶入口：跳过 ①②，直接改名重打包） -->
+            <Card class="p-3.5">
+              <div class="flex items-start gap-2.5">
+                <Package class="mt-0.5 size-4 shrink-0 text-faint-foreground" />
+                <div class="min-w-0 flex-1 space-y-2">
+                  <div class="text-xs font-medium text-foreground">
+                    已有别人分享的语音包？
+                  </div>
+                  <p class="text-2xs text-muted-foreground">
+                    直接导入 zip 或含 config.yaml 的文件夹 → 自动读出音色，改名换头像后重新打包。
+                  </p>
+                  <div class="flex items-center gap-2">
+                    <Button size="sm" variant="outline" :disabled="importing" @click="doImport">
+                      <RefreshCw :class="cn('size-3.5', importing && 'animate-spin')" />
+                      {{ importing ? "导入中…" : "导入语音包" }}
+                    </Button>
+                  </div>
+                  <!-- 导入结果：如实展示校验项 -->
+                  <div v-if="importReport" class="space-y-1.5 border-t border-border-subtle pt-2">
+                    <div class="text-2xs text-muted-foreground">
+                      读到 {{ importReport.voices.length }} 个音色
+                      <template v-if="importReport.voices.length">
+                        （{{ importReport.voices.map((v) => v.name).join("、") }}）
+                      </template>
+                    </div>
+                    <div
+                      v-for="item in importErrors"
+                      :key="item.id"
+                      class="flex items-start gap-1.5 text-2xs"
+                    >
+                      <component
+                        :is="checkIcon(item)"
+                        :class="cn('mt-0.5 size-3 shrink-0', checkClass(item))"
+                      />
+                      <span :class="item.severity === 'error' ? 'text-destructive' : 'text-warning'">
+                        {{ item.message }}
+                      </span>
+                    </div>
+                    <div
+                      v-if="!importErrors.length"
+                      class="flex items-center gap-1.5 text-2xs text-success"
+                    >
+                      <CheckCircle2 class="size-3" /> 包结构校验全部通过
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </Card>
           </template>
 
-          <!-- Index 第 2 步「试听调节」= 真实本地合成；其余步骤如实说明（不再是转圈占位） -->
-          <template v-else>
-            <Card v-if="platform === 'index' && step === 1" class="enter-fade p-4">
+          <!-- ══════ Step 2 · 试听验收（离线包专线，真实本地合成）══════ -->
+          <template v-else-if="isOffline && step === 1">
+            <p class="text-sm text-muted-foreground">
+              先听一段用你的素材合成的样例，确认方向对再往下走。
+            </p>
+
+            <Card class="p-4">
               <div class="space-y-3">
                 <div class="flex items-center justify-between gap-2">
-                  <div class="text-sm font-semibold text-foreground">试听调节（本地真实合成）</div>
+                  <div class="text-sm font-semibold text-foreground">试听预览</div>
                   <Badge :variant="store.engineEnvStatus.ready ? 'success' : 'warning'">
                     {{ store.engineEnvStatus.ready ? "引擎已就绪" : "引擎未就绪" }}
                   </Badge>
                 </div>
 
-                <!-- 引擎/权重未就绪：给出明确下一步 -->
                 <div
                   v-if="!store.engineEnvStatus.ready"
                   class="space-y-2 rounded-[var(--radius-control)] border border-warning-line bg-warning-soft px-3 py-2"
@@ -387,15 +730,10 @@ const notImplementedWhy = computed(() => {
                   </Button>
                 </div>
 
-                <!-- 参考音频：来自素材库真实文件，可直接从本地导入 -->
+                <!-- 参考音频 -->
                 <div class="space-y-1.5">
-                  <div class="flex items-center justify-between gap-2">
-                    <div class="text-xs text-muted-foreground">
-                      参考音频（3~10 秒干净人声，素材库位于 {{ store.appDataDir }}\materials）
-                    </div>
-                    <Button size="sm" variant="outline" @click="pickRefFile">
-                      <FolderOpen class="size-3.5" /> 从本地导入
-                    </Button>
+                  <div class="text-xs text-muted-foreground">
+                    参考音频（3~10 秒干净人声，取自本次上传或素材库）
                   </div>
                   <div v-if="refOptions.length" class="flex flex-wrap gap-1.5">
                     <button
@@ -415,11 +753,430 @@ const notImplementedWhy = computed(() => {
                     </button>
                   </div>
                   <p v-else class="text-2xs text-faint-foreground">
-                    素材库暂无音频：把参考人声放进上面的 materials 目录，再到「素材库」点重新扫描。
+                    暂无可用参考音频：回到上一步上传，或到「素材库」导入音频后重新扫描。
                   </p>
                 </div>
 
-                <!-- 合成文本 -->
+                <div class="space-y-1.5">
+                  <div class="text-xs text-muted-foreground">试听文本</div>
+                  <textarea
+                    v-model="synthText"
+                    rows="2"
+                    class="w-full resize-y rounded-[var(--radius-control)] border border-border bg-card px-2 py-1.5 text-sm text-foreground placeholder:text-faint-foreground focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
+                    placeholder="输入要试听的文本…"
+                  />
+                </div>
+
+                <div class="flex items-center gap-2">
+                  <Button size="sm" :disabled="!canSynth" @click="runSynth">
+                    <Play class="size-3.5" /> {{ synthesizing ? "合成中…" : "开始试听" }}
+                  </Button>
+                  <span v-if="synthesizing" class="text-2xs text-muted-foreground">
+                    首次合成要加载模型（约 10~60 秒）
+                  </span>
+                </div>
+
+                <p v-if="synthError" class="text-2xs text-destructive">{{ synthError }}</p>
+
+                <pre
+                  v-if="synthLogs.length"
+                  class="max-h-24 overflow-auto rounded-[var(--radius-control)] border border-border bg-muted p-2 text-2xs text-faint-foreground"
+                  >{{ synthLogs.slice(-8).join("\n") }}</pre
+                >
+
+                <div v-if="audioUrl" class="space-y-2 border-t border-border-subtle pt-2.5">
+                  <audio :src="audioUrl" controls class="w-full" />
+                  <div class="flex items-center gap-2">
+                    <Button
+                      size="sm"
+                      :variant="previewAccepted ? 'primary' : 'outline'"
+                      @click="previewAccepted = true"
+                    >
+                      <Check class="size-3.5" /> {{ previewAccepted ? "已确认满意" : "满意，继续" }}
+                    </Button>
+                    <Button size="sm" variant="text" @click="step = 0">
+                      <ArrowLeft class="size-3.5" /> 回去调整素材
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </Card>
+
+            <!-- 预期管理（文档 §Step 2：降低训练后差评率） -->
+            <div class="flex items-start gap-2 rounded-[var(--radius-card)] border border-border bg-card px-3 py-2.5">
+              <Info class="mt-0.5 size-3.5 shrink-0 text-faint-foreground" />
+              <p class="text-2xs text-muted-foreground">
+                这里只是**快速预览**：素材越多、越干净，最终包里的音色越自然（推荐总时长 3~10 分钟）。
+              </p>
+            </div>
+          </template>
+
+          <!-- ══════ Step 3 · 命名与头像 ══════ -->
+          <template v-else-if="isOffline && step === 2">
+            <p class="text-sm text-muted-foreground">
+              给这个音色起个名字 —— 它会出现在手机的发音人列表里。
+            </p>
+
+            <Card class="space-y-3.5 p-4">
+              <div class="space-y-1.5">
+                <label class="text-xs font-medium text-foreground">
+                  名称 <span class="text-destructive">*</span>
+                </label>
+                <input
+                  v-model="voiceName"
+                  type="text"
+                  maxlength="24"
+                  placeholder="例如：小明的声音"
+                  class="w-full rounded-[var(--radius-control)] border border-border bg-card px-2 py-1.5 text-sm text-foreground placeholder:text-faint-foreground focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
+                />
+              </div>
+
+              <div class="space-y-1.5">
+                <label class="text-xs font-medium text-foreground">标识代号</label>
+                <input
+                  v-model="voiceCode"
+                  type="text"
+                  placeholder="xiaoming"
+                  :class="
+                    cn(
+                      'w-full rounded-[var(--radius-control)] border bg-card px-2 py-1.5 font-mono text-sm text-foreground placeholder:text-faint-foreground focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring',
+                      codeValid ? 'border-border' : 'border-destructive',
+                    )
+                  "
+                />
+                <p :class="cn('text-2xs', codeValid ? 'text-faint-foreground' : 'text-destructive')">
+                  {{
+                    codeValid
+                      ? "仅字母、数字、下划线；同时用作模型目录名，重名会覆盖"
+                      : "只能包含字母、数字、下划线"
+                  }}
+                </p>
+              </div>
+
+              <div class="space-y-1.5">
+                <label class="text-xs font-medium text-foreground">描述（可选）</label>
+                <input
+                  v-model="voiceDesc"
+                  type="text"
+                  maxlength="60"
+                  placeholder="例如：给家人的睡前故事专用"
+                  class="w-full rounded-[var(--radius-control)] border border-border bg-card px-2 py-1.5 text-sm text-foreground placeholder:text-faint-foreground focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
+                />
+              </div>
+
+              <div class="space-y-1.5">
+                <label class="text-xs font-medium text-foreground">
+                  性别 <span class="text-faint-foreground">（仅影响手机里的排序图标）</span>
+                </label>
+                <div class="flex items-center gap-3">
+                  <label class="flex cursor-pointer items-center gap-1.5 text-sm text-foreground">
+                    <input v-model="voiceGender" type="radio" :value="0" class="accent-primary" />
+                    女
+                  </label>
+                  <label class="flex cursor-pointer items-center gap-1.5 text-sm text-foreground">
+                    <input v-model="voiceGender" type="radio" :value="1" class="accent-primary" />
+                    男
+                  </label>
+                </div>
+              </div>
+
+              <div class="space-y-1.5">
+                <label class="text-xs font-medium text-foreground">头像（可选）</label>
+                <div class="flex items-center gap-2">
+                  <Button size="sm" variant="outline" @click="pickAvatar">
+                    <FolderOpen class="size-3.5" /> 选择图片
+                  </Button>
+                  <span class="min-w-0 flex-1 truncate text-2xs text-faint-foreground">
+                    {{ avatarPath || "未选择（沿用默认头像）" }}
+                  </span>
+                  <Button
+                    v-if="avatarPath"
+                    variant="text"
+                    size="icon"
+                    title="清除"
+                    @click="avatarPath = ''"
+                  >
+                    <X class="size-3.5" />
+                  </Button>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <span class="text-2xs text-faint-foreground">或用 emoji：</span>
+                  <button
+                    v-for="e in ['🎤', '😊', '🐱', '🌟', '🎧']"
+                    :key="e"
+                    :class="
+                      cn(
+                        'size-7 rounded-[var(--radius-control)] border text-sm transi-feedback',
+                        avatarEmoji === e
+                          ? 'border-primary bg-primary-soft'
+                          : 'border-border hover:border-border-hover',
+                      )
+                    "
+                    @click="
+                      avatarEmoji = e;
+                      avatarPath = '';
+                    "
+                  >
+                    {{ e }}
+                  </button>
+                </div>
+              </div>
+            </Card>
+          </template>
+
+          <!-- ══════ Step 4 · 生成离线包（真实组包）══════ -->
+          <template v-else-if="isOffline && step === 3">
+            <p class="text-sm text-muted-foreground">
+              把音色模型打成手机能直接导入的 zip 包。
+            </p>
+
+            <!-- 引擎代号：诚实标注"待真机确认" -->
+            <div
+              class="flex items-start gap-2.5 rounded-[var(--radius-card)] border border-warning-line bg-warning-soft px-3.5 py-3"
+            >
+              <AlertTriangle class="mt-0.5 size-4 shrink-0 text-warning" />
+              <div class="min-w-0 flex-1 space-y-2">
+                <div class="text-xs font-medium text-warning">
+                  引擎代号需真机确认（当前为默认候选值）
+                </div>
+                <p class="text-2xs text-warning">
+                  它是 config.yaml 的顶层键。MultiTTS 侧该字符串受混淆保护，无法从代码还原 ——
+                  请用手机 MultiTTS「⋮ → 引擎管理 → 导出数据」读出实际值后在此填入。
+                  填错不会损坏包（MultiTTS 对未知代号走兜底分支），但可能不出声。
+                </p>
+                <input
+                  v-model="engineCode"
+                  type="text"
+                  placeholder="sherpaonnx"
+                  class="w-full max-w-xs rounded-[var(--radius-control)] border border-warning-line bg-card px-2 py-1.5 font-mono text-sm text-foreground focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
+                  @input="engineCodeTouched = true"
+                />
+              </div>
+            </div>
+
+            <!-- 模型目录（打包输入） -->
+            <Card class="space-y-3 p-4">
+              <div class="text-sm font-semibold text-foreground">音色模型</div>
+              <div class="flex items-center gap-2">
+                <Button size="sm" variant="outline" @click="pickModelDir">
+                  <FolderOpen class="size-3.5" /> 选择模型目录
+                </Button>
+                <Button
+                  size="sm"
+                  variant="text"
+                  :disabled="!modelDir || checking"
+                  @click="runPrecheck"
+                >
+                  <RefreshCw :class="cn('size-3.5', checking && 'animate-spin')" /> 重新检查
+                </Button>
+              </div>
+              <p class="break-all text-2xs text-faint-foreground">
+                {{ modelDir || "需含 model.onnx 与 tokens.txt（VITS 导出产物）" }}
+              </p>
+
+              <!-- 预检报告：如实展示每一项 -->
+              <div v-if="precheck" class="space-y-1.5 border-t border-border-subtle pt-2.5">
+                <div class="text-2xs font-medium text-muted-foreground">
+                  打包前检查（{{ precheck.ok ? "通过" : "有问题" }}）
+                </div>
+                <div v-for="item in precheck.items" :key="item.id" class="flex items-start gap-1.5">
+                  <component
+                    :is="checkIcon(item)"
+                    :class="cn('mt-0.5 size-3 shrink-0', checkClass(item))"
+                  />
+                  <span
+                    class="text-2xs"
+                    :class="
+                      item.passed
+                        ? 'text-muted-foreground'
+                        : item.severity === 'error'
+                          ? 'text-destructive'
+                          : 'text-warning'
+                    "
+                  >
+                    {{ item.message }}
+                  </span>
+                </div>
+              </div>
+            </Card>
+
+            <!-- 打包执行 -->
+            <Card class="space-y-3 p-4">
+              <div class="text-sm font-semibold text-foreground">开始打包</div>
+              <div
+                v-if="!packing && !packOutPath"
+                class="text-2xs text-muted-foreground"
+              >
+                将把「{{ voiceName || "未命名" }}」的模型目录 + config.yaml + README.txt
+                打成 <span class="font-mono">{{ voiceName || "音色名" }}.zip</span>
+              </div>
+
+              <div v-if="packing" class="space-y-1.5">
+                <Progress :model-value="packPercent" status="running" />
+                <div class="flex items-center justify-between text-2xs text-faint-foreground">
+                  <span class="truncate">{{ packStage }} · {{ packCurrent }}</span>
+                  <span class="tnum shrink-0">{{ packPercent.toFixed(0) }}%</span>
+                </div>
+              </div>
+
+              <p v-if="packError" class="text-2xs text-destructive">{{ packError }}</p>
+
+              <!-- 产出 -->
+              <div
+                v-if="packOutPath"
+                class="space-y-1.5 rounded-[var(--radius-control)] border border-success-line bg-success-soft px-3 py-2.5"
+              >
+                <div class="flex items-center gap-1.5 text-xs font-medium text-success">
+                  <CheckCircle2 class="size-3.5" /> 语音包已生成并通过结构校验
+                </div>
+                <div class="break-all font-mono text-2xs text-muted-foreground">
+                  {{ packOutPath }}
+                </div>
+              </div>
+
+              <div class="flex items-center gap-2">
+                <Button size="sm" :disabled="!packReady" @click="startPack">
+                  <Package class="size-3.5" /> {{ packing ? "打包中…" : "开始打包" }}
+                </Button>
+                <Button v-if="packing" size="sm" variant="outline" @click="cancelPack">
+                  <X class="size-3.5" /> 取消
+                </Button>
+              </div>
+            </Card>
+          </template>
+
+          <!-- ══════ Step 5 · 传到手机 ══════ -->
+          <template v-else-if="isOffline && step === 4">
+            <p class="text-sm text-muted-foreground">把包传到手机，跟着三步导入。</p>
+
+            <Card class="space-y-3 p-4">
+              <div class="flex items-center justify-between gap-2">
+                <div class="text-sm font-semibold text-foreground">语音包文件</div>
+                <Badge :variant="packOutPath ? 'success' : 'warning'">
+                  {{ packOutPath ? "已就绪" : "尚未生成" }}
+                </Badge>
+              </div>
+
+              <div
+                v-if="packOutPath"
+                class="space-y-2 rounded-[var(--radius-control)] border border-border bg-surface-secondary px-3 py-2.5"
+              >
+                <div class="break-all font-mono text-2xs text-foreground">{{ packOutPath }}</div>
+                <Button size="sm" variant="outline" @click="copyPath">复制路径</Button>
+              </div>
+              <div v-else class="space-y-2">
+                <p class="text-2xs text-warning">
+                  还没有生成语音包 —— 回到上一步点「开始打包」。
+                </p>
+                <Button size="sm" variant="outline" @click="step = 3">
+                  <ArrowLeft class="size-3.5" /> 去生成
+                </Button>
+              </div>
+            </Card>
+
+            <!-- 手机端三步（与包内 README.txt 内容一致） -->
+            <Card class="space-y-3 p-4">
+              <div class="flex items-center gap-1.5 text-sm font-semibold text-foreground">
+                <Smartphone class="size-4" /> 手机上的最后三步
+              </div>
+              <ol class="space-y-2.5">
+                <li class="flex items-start gap-2.5">
+                  <span
+                    class="flex size-5 shrink-0 items-center justify-center rounded-full bg-primary text-2xs font-semibold text-primary-foreground"
+                    >1</span
+                  >
+                  <div class="text-xs text-muted-foreground">
+                    把 zip 传到手机（微信/数据线/U盘都行），然后打开
+                    <span class="font-medium text-foreground">MultiTTS → 右上角 ⋮ → 导入数据</span>
+                    ，选择这个 zip（<span class="text-foreground">不要解压</span>）。
+                  </div>
+                </li>
+                <li class="flex items-start gap-2.5">
+                  <span
+                    class="flex size-5 shrink-0 items-center justify-center rounded-full bg-primary text-2xs font-semibold text-primary-foreground"
+                    >2</span
+                  >
+                  <div class="text-xs text-muted-foreground">等提示「新增发音人」。</div>
+                </li>
+                <li class="flex items-start gap-2.5">
+                  <span
+                    class="flex size-5 shrink-0 items-center justify-center rounded-full bg-primary text-2xs font-semibold text-primary-foreground"
+                    >3</span
+                  >
+                  <div class="text-xs text-muted-foreground">
+                    打开听书 App → 朗读引擎选
+                    <span class="font-medium text-foreground">MultiTTS</span> → 发音人选
+                    <span class="font-medium text-foreground">{{ voiceName || "你的音色" }}</span
+                    >。
+                  </div>
+                </li>
+              </ol>
+              <p class="border-t border-border-subtle pt-2.5 text-2xs text-faint-foreground">
+                同样的三步图文已随包附在 <span class="font-mono">README.txt</span> 里，手机上随时可查。
+              </p>
+            </Card>
+
+            <!-- 没有声音时的排查（诚实告知常见原因） -->
+            <div
+              class="flex items-start gap-2 rounded-[var(--radius-card)] border border-border bg-card px-3 py-2.5"
+            >
+              <Info class="mt-0.5 size-3.5 shrink-0 text-faint-foreground" />
+              <div class="space-y-1 text-2xs text-muted-foreground">
+                <div class="font-medium text-foreground">导入后没有声音？</div>
+                <div>· 引擎代号可能不是真机所用的那个 —— 按上一步的说明用手机上「导出数据」读出实际值后重新打包。</div>
+                <div>· 确认是直接导入 zip（解压后再导入会报"首层没有 config.yaml"）。</div>
+                <div>· 在 MultiTTS 里长按该发音人可调语速与音量。</div>
+              </div>
+            </div>
+          </template>
+
+          <!-- ══════ Index 第 2 步「试听调节」= 真实本地合成 ══════ -->
+          <template v-else-if="showIndexSynth">
+            <Card class="p-4">
+              <div class="space-y-3">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="text-sm font-semibold text-foreground">试听调节（本地真实合成）</div>
+                  <Badge :variant="store.engineEnvStatus.ready ? 'success' : 'warning'">
+                    {{ store.engineEnvStatus.ready ? "引擎已就绪" : "引擎未就绪" }}
+                  </Badge>
+                </div>
+
+                <div
+                  v-if="!store.engineEnvStatus.ready"
+                  class="space-y-2 rounded-[var(--radius-control)] border border-warning-line bg-warning-soft px-3 py-2"
+                >
+                  <p class="text-2xs text-warning">{{ store.engineEnvStatus.note }}</p>
+                  <Button size="sm" variant="outline" @click="router.push('/settings')">
+                    <Download class="size-3.5" /> 去设置安装环境 / 下载权重
+                  </Button>
+                </div>
+
+                <div class="space-y-1.5">
+                  <div class="text-xs text-muted-foreground">
+                    参考音频（3~10 秒干净人声）
+                  </div>
+                  <div v-if="refOptions.length" class="flex flex-wrap gap-1.5">
+                    <button
+                      v-for="m in refOptions"
+                      :key="m.id"
+                      :class="
+                        cn(
+                          'rounded-[var(--radius-chip)] border px-2 py-1 text-2xs transi-feedback',
+                          refAudio === m.path
+                            ? 'border-primary bg-primary-soft text-primary'
+                            : 'border-border text-muted-foreground hover:border-border-hover',
+                        )
+                      "
+                      @click="refAudio = m.path"
+                    >
+                      {{ m.name }}
+                    </button>
+                  </div>
+                  <p v-else class="text-2xs text-faint-foreground">
+                    素材库暂无音频：把参考人声放进 materials 目录，再到「素材库」点重新扫描。
+                  </p>
+                </div>
+
                 <div class="space-y-1.5">
                   <div class="text-xs text-muted-foreground">合成文本（中英混读亦可）</div>
                   <textarea
@@ -435,7 +1192,7 @@ const notImplementedWhy = computed(() => {
                     <Play class="size-3.5" /> {{ synthesizing ? "合成中…" : "开始合成" }}
                   </Button>
                   <span v-if="synthesizing" class="text-2xs text-muted-foreground">
-                    首次合成要加载模型（约 10~60 秒），之后会快很多
+                    首次合成要加载模型（约 10~60 秒）
                   </span>
                 </div>
 
@@ -455,10 +1212,11 @@ const notImplementedWhy = computed(() => {
                 </div>
               </div>
             </Card>
+          </template>
 
-            <!-- 其余步骤：如实说明依赖什么，不再用转圈动画糊弄 -->
+          <!-- ══════ 其余平台：如实说明依赖什么 ══════ -->
+          <template v-else>
             <div
-              v-else
               class="flex flex-col items-center justify-center gap-2.5 rounded-[var(--radius-card)] border border-dashed border-border-strong bg-card p-14 text-center"
             >
               <div
@@ -476,14 +1234,19 @@ const notImplementedWhy = computed(() => {
       </Transition>
     </main>
 
-    <!-- 吸底操作栏（§4.2 主按钮唯一） -->
+    <!-- 吸底操作栏（主按钮唯一） -->
     <footer class="border-t border-border bg-background">
       <div class="mx-auto flex max-w-3xl items-center justify-between px-6 py-2.5">
         <Button variant="outline" :disabled="isFirst" @click="step--">
           <ArrowLeft class="size-4" /> 上一步
         </Button>
-        <!-- 首步必须"模型就绪 + 已选素材"才能继续，避免带着空素材/无引擎进入后续步骤 -->
-        <Button :disabled="step === 0 && (!modelReady || !files.length)" @click="next">
+        <span v-if="step === 0" class="text-2xs text-faint-foreground">
+          {{ canGoNext ? "可以继续" : files.length ? "等待引擎就绪" : "请先选择素材" }}
+        </span>
+        <span v-else-if="isOffline && step === 2" class="text-2xs text-faint-foreground">
+          {{ step3Ready ? "可以继续" : "请填写名称" }}
+        </span>
+        <Button :disabled="!canGoNext" @click="next">
           {{ isLast ? "完成" : "继续" }}
         </Button>
       </div>
