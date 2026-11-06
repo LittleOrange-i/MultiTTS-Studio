@@ -16,7 +16,16 @@ pub struct EngineStatus {
     /// 引擎标识：offline / gsv / index / breeze
     pub id: String,
     /// 是否已安装（检测到引擎目录或权重文件）
+    /// **是否已安装**（v4.6 修正语义：= 有可用资产，即「引擎代码目录存在」**或**「权重已下载」）。
+    ///
+    /// 此前仅看 `engines/<id>` 目录，而全仓没有任何代码会创建它（权重都落在 `models/`），
+    /// 导致权重下完后仍报 `false`、UI 显示"未安装"且状态点不亮。详见 `detect_engine` 注释。
     pub installed: bool,
+    /// **引擎代码**是否已放置（`engines/<id>` 目录存在）。
+    ///
+    /// 与 `installed` 区分：本项目的引擎多为随运行环境安装的 Python 包，
+    /// 代码目录通常为空，故 UI 的体积显示应回退到权重体积。
+    pub code_installed: bool,
     /// 是否正在运行（检测到监听端口 / 进程，当前未实现进程探测则为 false）
     pub running: bool,
     /// 检测到的大小（MB），未安装为 None
@@ -253,6 +262,23 @@ pub fn dir_size_mb(path: &Path, depth: u8) -> Option<u64> {
 }
 
 /// 检测单个引擎的安装状态（引擎代码包 + 模型权重分别判定）。
+///
+/// ## `installed` 的语义（v4.6 修正，此前有缺陷）
+///
+/// 此前 `installed` 仅表示"`engines/<id>` 目录存在"，而**全仓没有任何代码会创建该目录**
+/// —— 权重下载全部落在 `models/<name>`（见 `weights_dir`）。于是：
+///
+/// | 实际磁盘状态 | 旧 `installed` | 后果 |
+/// |---|---|---|
+/// | 权重已下完（783MB / ONNX 齐全 / 完成标记在） | `false` | UI 显示"未安装"、"未下载"，**原点不亮** |
+///
+/// 实测复现：`models/offline` 有 13 个文件、`.download_complete.json` 与 `.onnx` 均存在，
+/// 但 `detect_all_engines()` 返回 `installed=false, weights_installed=true`。
+/// 用户把一个已下载好的引擎读成"未下载"，属实——这是判定口径的缺陷，不是显示问题。
+///
+/// 现把 `installed` 修正为**"该引擎在本机有可用资产"** =
+/// 引擎代码目录存在 **或** 权重已下载。这样它才能承担"这个引擎我可不可以用"的语义。
+/// 需要区分"代码包"时读新增的 `code_installed` 字段（前端表格用它显示体积）。
 fn detect_engine(spec: &EngineSpec) -> EngineStatus {
     let root = engines_root();
     let (weights_installed, weights_path, weights_size_mb) = detect_weights(spec.id);
@@ -274,49 +300,64 @@ fn detect_engine(spec: &EngineSpec) -> EngineStatus {
         "权重已下载".to_string()
     };
 
+    // 引擎**代码**目录（本项目的引擎多为随环境安装的 Python 包，此处仅兼容
+    // 「用户手动放入引擎源码」的历史形态，故通常为空）
+    let mut code_dir: Option<PathBuf> = None;
     for dir_name in spec.dir_names {
         let candidate = root.join(dir_name);
         if candidate.is_dir() {
-            // 认定为已安装：目录存在且内有文件
             let has_content = std::fs::read_dir(&candidate)
                 .map(|mut it| it.next().is_some())
                 .unwrap_or(false);
             if has_content {
-                return EngineStatus {
-                    id: spec.id.into(),
-                    installed: true,
-                    running: false, // 进程探测见下方注释
-                    size_mb: dir_size_mb(&candidate, 4),
-                    path: Some(candidate.to_string_lossy().to_string()),
-                    license: spec.license.into(),
-                    recommend_vram_gb: spec.recommend_vram_gb,
-                    weights_installed,
-                    weights_path,
-                    weights_size_mb,
-                    inference_weights_ready,
-                    weights_note: weights_note.clone(),
-                    detection: format!("检测到引擎目录 engines/{dir_name}；{weights_note}"),
-                    cpu_capable: spec.cpu_capable,
-                    cpu_note: spec.cpu_note.into(),
-                };
+                code_dir = Some(candidate);
+                break;
             }
         }
     }
 
+    let code_installed = code_dir.is_some();
+    // 有代码包按代码包算体积；只有权重则按权重算（否则体积显示会一直是"未安装"）
+    let (size_mb, path) = match &code_dir {
+        Some(dir) => (
+            dir_size_mb(dir, 4),
+            Some(dir.to_string_lossy().to_string()),
+        ),
+        None => (
+            if weights_installed { weights_size_mb } else { None },
+            weights_path.clone(),
+        ),
+    };
+
+    // 侦测依据：说清楚"凭什么叫已安装/未安装"
+    let detection = match (&code_dir, weights_installed) {
+        (Some(dir), _) => format!(
+            "检测到引擎目录 engines/{}；{weights_note}",
+            dir.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        (None, true) => format!("未放置引擎源码目录；模型权重已就绪（{weights_note}）"),
+        (None, false) => format!(
+            "未在 {} 下找到引擎目录；{weights_note}",
+            root.to_string_lossy()
+        ),
+    };
+
     EngineStatus {
         id: spec.id.into(),
-        installed: false,
-        running: false,
-        size_mb: None,
-        path: None,
+        // 修正后的语义：有可用资产（代码包或权重）即为"已安装"
+        installed: code_installed || weights_installed,
+        code_installed,
+        running: false, // 进程探测见下方注释
+        size_mb,
+        path,
         license: spec.license.into(),
         recommend_vram_gb: spec.recommend_vram_gb,
         weights_installed,
         weights_path,
         weights_size_mb,
         inference_weights_ready,
-        weights_note: weights_note.clone(),
-        detection: format!("未在 {} 下找到引擎目录；{weights_note}", root.to_string_lossy()),
+        weights_note,
+        detection,
         cpu_capable: spec.cpu_capable,
         cpu_note: spec.cpu_note.into(),
     }

@@ -136,19 +136,18 @@ const engineSummary = computed(() => {
               )
             "
           >
-            <!-- 图标：折叠态叠加状态点（否则收起后完全看不到就绪情况） -->
-            <span class="relative shrink-0">
-              <component
-                :is="item.icon"
-                class="size-4"
-                :class="isActive(item) ? 'text-primary' : 'text-faint-foreground'"
-              />
-              <span
-                v-if="store.sidebarCollapsed && item.platform"
-                class="absolute -right-1 -top-1 size-1.5 rounded-full ring-2 ring-sidebar"
-                :class="dotOf(item).cls"
-              />
-            </span>
+            <!--
+              图标：折叠态**不再叠加状态点**（v4.6，用户要求移除）。
+              此前在图标右上角挂了一颗状态点，但折叠态下图标本就只有 16px，
+              再压一颗带描边环的小点，视觉上像"图标渲染坏了"而不是"状态提示"。
+              就绪情况在折叠态改由**底部的四颗状态点**承担（那里有空间、且带 Tooltip
+              说明每个点对应哪个引擎），信息并未丢失。
+            -->
+            <component
+              :is="item.icon"
+              class="size-4 shrink-0"
+              :class="isActive(item) ? 'text-primary' : 'text-faint-foreground'"
+            />
 
             <span v-if="!store.sidebarCollapsed" class="truncate">{{ item.label }}</span>
 

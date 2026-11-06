@@ -98,7 +98,18 @@ export interface HardwareInfo {
 
 export interface EngineStatus {
   id: string;
+  /**
+   * **是否已安装**（v4.6 修正语义：= 有可用资产，
+   * 即「引擎代码目录存在」**或**「权重已下载」）。
+   *
+   * ⚠️ 此前仅表示"`engines/<id>` 目录存在"，而全仓没有任何代码会创建它
+   * （权重全落在 `models/`）→ 权重下完后仍为 `false`，
+   * UI 显示"未安装"且侧栏状态点不亮。**勿再把它当"引擎代码"用** ——
+   * 需要区分代码包时读 `code_installed`。
+   */
   installed: boolean;
+  /** **引擎代码**是否已放置（`engines/<id>` 目录存在）；体积显示应回退到权重体积 */
+  code_installed: boolean;
   running: boolean;
   size_mb: number | null;
   path: string | null;

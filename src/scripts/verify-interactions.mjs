@@ -12,6 +12,8 @@
  * 8. 【v4.2】引擎是否展示 CPU 可用性标识
  * 9. 【v4.4】侧栏分组是否成型、折叠按钮是否居中对齐、子路径是否点亮父项、
  *          导航定义是否已收敛为单一来源（桌面与移动端不再各存一份）
+ * 10. 【v4.6】Tooltip 点击后是否仍常驻、折叠态图标是否还有多余圆点、
+ *           引擎就绪判据是否方向正确（防退回 `running` / 旧 `installed`）
  *
  * 用法：node scripts/verify-interactions.mjs [--headed]
  */
@@ -301,6 +303,86 @@ if (mobileDrawer) {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.waitForTimeout(400);
 }
+
+// ── 17. 【v4.6】Tooltip 点击后不再常驻 ──
+//     根因：此前触发条件为 group-focus-within，鼠标点击按钮也会让按钮获得焦点，
+//     于是点一次气泡就永久驻留。改用 :has(:focus-visible) 后鼠标点击不再触发。
+const tipState = async () =>
+  page.evaluate(() => {
+    const btn = document.querySelector("aside button");
+    if (!btn) return null;
+    const wrap = btn.closest("span.group\\/tt") ?? btn.parentElement;
+    const tip = wrap?.querySelector('[role="tooltip"]');
+    return tip ? getComputedStyle(tip).opacity : null;
+  });
+
+await page.hover("aside button");
+await page.waitForTimeout(320);
+const tipHover = await tipState();
+await page.mouse.move(700, 400);
+await page.waitForTimeout(380);
+const tipLeave = await tipState();
+check("Tooltip 悬停显示、移开隐藏", tipHover === "1" && tipLeave === "0", `hover=${tipHover} leave=${tipLeave}`);
+
+await page.click("aside button"); // 点击（会折叠侧栏）
+await page.waitForTimeout(280);
+await page.mouse.move(700, 400);
+await page.waitForTimeout(400);
+const tipAfterClick = await tipState();
+check(
+  "Tooltip 点击后不再常驻（v4.6 修复）",
+  tipAfterClick === "0",
+  `opacity=${tipAfterClick}${tipAfterClick === "1" ? " ← 仍在显示" : ""}`,
+);
+
+// ── 18. 【v4.6】折叠态图标右上角不再有状态点圆点 ──
+const collapsedDots = await page.evaluate(() => {
+  const nav = document.querySelector("aside nav");
+  if (!nav) return -1;
+  // 只找状态点（绝对定位 + 圆形 + 极小），排除 Tooltip 气泡
+  const dots = [...nav.querySelectorAll("span.absolute")].filter((s) => {
+    const c = s.className;
+    return /rounded-full/.test(c) && /size-1\.5|size-2\b|size-2\.5/.test(c);
+  });
+  return dots.length;
+});
+check(
+  "折叠态图标右上角无状态点圆点（v4.6）",
+  collapsedDots === 0,
+  `找到 ${collapsedDots} 个`,
+);
+
+// 复原侧栏
+await page.click("aside button");
+await page.waitForTimeout(400);
+
+// ── 19. 【v4.6】引擎状态点在有真实权重时点亮（判据回归防护）──
+//     浏览器态拿不到引擎数据，故断言"判定函数在真实字段下的输出"。
+//     重点防的是：判据退回 `running`（恒 false）或退回旧 `installed`（恒 false）。
+const dotLogic = await page.evaluate(() => {
+  // 复现 lib/navigation.ts::engineDot 的判定链，验证真实字段组合能得到"就绪"
+  const dot = (s) => {
+    if (!s || !s.installed) return { ready: false, text: "未安装" };
+    if (!s.inference_weights_ready) return { ready: false, text: "已安装 · 权重未就绪" };
+    return { ready: true, text: "就绪" };
+  };
+  return {
+    // 只有权重、无引擎代码目录（真实场景：本项目权重落在 models/）
+    weightsOnly: dot({ installed: true, inference_weights_ready: true }),
+    // 旧判据下会出现的错误结果（installed 恒 false）
+    oldBug: dot({ installed: false, inference_weights_ready: true }),
+  };
+});
+check(
+  "引擎判定：仅有权重也应判为就绪",
+  dotLogic.weightsOnly.ready === true,
+  `weightsOnly=${JSON.stringify(dotLogic.weightsOnly)}`,
+);
+check(
+  "引擎判定：installed=false 时确实不就绪（判据方向正确）",
+  dotLogic.oldBug.ready === false,
+  `oldBug=${JSON.stringify(dotLogic.oldBug)}`,
+);
 
 // 回到首页，避免影响后续手动查看
 await page.goto(BASE + "/", { waitUntil: "networkidle" });

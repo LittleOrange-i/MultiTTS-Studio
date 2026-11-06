@@ -125,23 +125,23 @@ export interface EngineDot {
 /**
  * 引擎状态点。
  *
- * ## 为什么不采用 `running` 字段
+ * ## 判据演进（两处坑都踩过）
  *
- * Rust 侧 `assets.rs` 的 `running` **恒为 `false`** —— 全仓没有任何进程探测实现，
- * 且引擎在本项目里都是**按需启动的子进程**（非常驻服务），本就不存在"正在运行"这个状态。
- * 若照搬 `e.running ? 平台色 : 灰` 的写法，结果是四个点**永远不亮**：
- * 既是无效信息，也等于 UI 承诺了一个后端做不到的状态。
+ * 1. **初版用 `running`** —— Rust 侧该字段**恒为 `false`**（无进程探测实现，
+ *    且引擎是按需启动的子进程、本就不存在常驻"运行中"态）→ 四个点**永远不亮**。
+ * 2. **改用 `installed`** —— 但 `installed` 当时的语义是"`engines/<id>` 目录存在"，
+ *    而全仓**没有任何代码会创建该目录**（权重全落在 `models/`）→ 权重下完后仍是 `false`，
+ *    点还是不亮。这是真实的判定缺陷（v4.6 已在 Rust 侧修正 `installed` 语义）。
  *
- * 故改为如实反映两个**真实且已实现**的字段：
- * - `installed` —— 引擎目录是否存在
+ * 现在判据是**两个真实且已实现**的字段：
+ * - `installed` —— 有可用资产（代码目录存在 或 权重已下载）
  * - `inference_weights_ready` —— **推理用**权重是否到位（与"有权重"不同，见 `assets.rs`）
  *
  * ## 视觉：就绪=实心彩点，未就绪=空心描边圈
  *
- * 初版让未就绪也画**浅灰实心点**，实测在白侧栏上几乎不可见 ——
- * 读起来像"渲染缺了个口"而不是"未安装"。改为空心描边后：
- * 位置上始终有指示物（不会让人以为漏渲染），但**只有真正能用的才亮起实心彩点**，
- * 于是"有点亮 = 能开跑"这条规则无需图例即可成立。
+ * 未就绪画**空心圈**而非浅灰实心点：白侧栏上浅灰点几乎不可见，
+ * 读起来像"渲染缺了个口"；空心圈保证位置始终有指示物，
+ * "有点亮 = 能开跑"无需图例即可成立。
  * 具体状态文案由 Tooltip 补充（不会因为视觉简化而丢信息）。
  */
 export function engineDot(status: EngineStatus | undefined): EngineDot {
@@ -153,7 +153,7 @@ export function engineDot(status: EngineStatus | undefined): EngineDot {
   }
   return {
     cls: PLATFORM_DOT[status.id as Platform] ?? "bg-plat-offline",
-    text: "已就绪",
+    text: "就绪",
     ready: true,
   };
 }

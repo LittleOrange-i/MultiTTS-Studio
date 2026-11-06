@@ -55,7 +55,7 @@ fn gpu_info_has_vram_kind() {
 #[test]
 fn engine_status_field_names_match_frontend() {
     let e = EngineStatus {
-        id: "gsv".into(), installed: false, running: false,
+        id: "gsv".into(), installed: false, code_installed: false, running: false,
         size_mb: None, path: None, license: "MIT".into(),
         recommend_vram_gb: 6, detection: "x".into(),
         weights_installed: false, weights_path: None, weights_size_mb: None,
@@ -64,7 +64,8 @@ fn engine_status_field_names_match_frontend() {
     };
     let k = keys(&serde_json::to_value(&e).unwrap());
     for f in [
-        "id", "installed", "running", "size_mb", "path", "license", "recommend_vram_gb",
+        "id", "installed", "code_installed", "running", "size_mb", "path", "license",
+        "recommend_vram_gb",
         "weights_installed", "weights_path", "weights_size_mb",
         "inference_weights_ready", "weights_note", "detection",
         // v4.2 新增：CPU 可用性标识（前端「引擎中心」据此显示「支持 CPU」徽标）
@@ -72,6 +73,73 @@ fn engine_status_field_names_match_frontend() {
     ] {
         assert!(k.contains(&f.to_string()), "EngineStatus 缺少字段 {f}");
     }
+}
+
+/// **回归防护**：只有权重、没有引擎代码目录时，也必须判为 `installed`。
+///
+/// 这正是本次修复的缺陷 —— 此前 `installed` 仅表示"`engines/<id>` 目录存在"，
+/// 而全仓**没有任何代码会创建该目录**（权重全落在 `models/`），
+/// 于是权重下完（实测 783MB、ONNX 齐全、完成标记在）仍报 `installed=false`：
+/// UI 显示"未安装/未下载"、侧栏状态点不亮。
+///
+/// 该测试用**真实文件系统**构造"仅权重"状态，断言
+/// `installed=true` 且 `code_installed=false`（两字段语义严格分离）。
+#[test]
+fn engine_with_only_weights_counts_as_installed() {
+    use multitts_studio_lib::assets::{
+        WEIGHTS_COMPLETE_MARKER, detect_all_engines, weights_dir,
+    };
+
+    // 选一个当前**未安装**的引擎做实验，避免污染用户已有数据
+    let target = detect_all_engines()
+        .into_iter()
+        .find(|e| !e.installed)
+        .map(|e| e.id);
+    let Some(id) = target else {
+        // 四个引擎都已就绪：无法构造"未安装"场景。跳过（不假装通过）
+        eprintln!("跳过：所有引擎均已安装，无法构造『仅权重』场景");
+        return;
+    };
+
+    let dir = weights_dir(&id);
+    let created_dir = !dir.exists();
+    if created_dir {
+        std::fs::create_dir_all(&dir).expect("创建权重目录");
+    }
+    let marker = dir.join(WEIGHTS_COMPLETE_MARKER);
+    let created_marker = !marker.exists();
+    if created_marker {
+        // 完成标记即"权重已下完"的判据（见 assets.rs::detect_weights）
+        std::fs::write(&marker, "{}").expect("写入完成标记");
+    }
+
+    let after = detect_all_engines()
+        .into_iter()
+        .find(|e| e.id == id)
+        .expect("应能取到该引擎");
+
+    // 清理：只删自己创建的部分，不动用户数据
+    if created_marker {
+        let _ = std::fs::remove_file(&marker);
+    }
+    if created_dir {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    assert!(
+        after.weights_installed,
+        "刚写入完成标记，weights_installed 应为 true（引擎 {id}）"
+    );
+    assert!(
+        after.installed,
+        "只有权重、无引擎代码目录时 installed 也应为 true —— \
+         这是『已下载却显示未安装』的回归防护（引擎 {id}，detection={}）",
+        after.detection
+    );
+    assert!(
+        !after.code_installed,
+        "未放置引擎代码目录时 code_installed 应为 false（两字段语义须分离）"
+    );
 }
 
 #[test]

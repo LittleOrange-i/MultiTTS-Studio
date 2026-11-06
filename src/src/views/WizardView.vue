@@ -33,11 +33,15 @@ const store = useAppStore();
 const platform = computed(() => route.params.platform as Platform);
 const meta = computed(() => PLATFORMS.find((p) => p.id === platform.value));
 
-/** 该平台的模型是否已就绪：引擎代码包或模型权重任一到位，才允许上传素材 */
-const modelReady = computed(() => {
-  const engine = store.engineOf(platform.value);
-  return !!(engine?.installed || engine?.weights_installed);
-});
+/**
+ * 该平台的模型是否已就绪：引擎代码包或模型权重任一到位，才允许上传素材。
+ *
+ * `installed` 自 v4.6 起语义就是"**有可用资产**"（代码目录存在 或 权重已下载），
+ * 故此处**只需判它一个** —— 此前写作 `installed || weights_installed`，
+ * 是对当时 `installed`（仅看 engines 目录）的补丁；两套口径并存会导致
+ * 日后改判定时只改一处、另一处失效。现统一收口到 `installed`。
+ */
+const modelReady = computed(() => !!store.engineOf(platform.value)?.installed);
 
 /** 不能上传时的人话原因（诚实告知，不静默禁用） */
 const blockedReason = computed(() => {

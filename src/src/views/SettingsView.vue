@@ -71,11 +71,20 @@ function licenseTypeOf(id: string, nonCommercial?: boolean) {
   return id === "gsv" || id === "offline" ? ("mit" as const) : ("bilibili" as const);
 }
 
-/** 引擎体积显示（真实扫描结果；未安装显示 "未安装"） */
+/**
+ * 引擎占盘显示（真实扫描结果）。
+ *
+ * 取 `size_mb`（引擎代码目录）优先，回退 `weights_size_mb`（权重目录）——
+ * 本项目的引擎代码多为随运行环境安装的 Python 包，
+ * 代码目录通常为空，此时**必须回退到权重体积**，
+ * 否则权重下完了还显示"未安装"（实测踩到）。
+ */
 function engineSizeText(id: string): string {
   const e = store.engineOf(id as Platform);
-  if (!e?.installed || e.size_mb === null) return "未安装";
-  return formatBytes(e.size_mb * 1024 * 1024);
+  if (!e) return "未检测到";
+  const mb = e.size_mb ?? e.weights_size_mb;
+  if (mb === null || mb === undefined) return "未安装";
+  return formatBytes(mb * 1024 * 1024);
 }
 
 /** 权重状态文案（真实扫描结果；区分"有权重"与"推理可用"） */
