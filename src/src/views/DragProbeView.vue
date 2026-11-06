@@ -4,7 +4,7 @@ import { AlertTriangle, CheckCircle2, Copy, Info, RefreshCw, XCircle } from "luc
 import Card from "@/components/ui/Card.vue";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
-import { isTauri } from "@/api";
+import { isTauri, fetchRuntimeDiagnostics, type RuntimeDiagnostics } from "@/api";
 import { onFileDrop, type FileDropEvent } from "@/api/dialog";
 import { cn } from "@/lib/utils";
 
@@ -73,8 +73,15 @@ function domHandler(ev: DragEvent) {
 }
 
 let unlisten: (() => void) | null = null;
+/** 运行时诊断（主要是"是否管理员运行"）—— 决定能否排除权限拦截 */
+const diag = ref<RuntimeDiagnostics | null>(null);
+
 onMounted(async () => {
   log("init", `Tauri 运行时 = ${isTauri()}`);
+  diag.value = await fetchRuntimeDiagnostics();
+  if (diag.value) {
+    log("init", `管理员运行 = ${diag.value.elevated}（true 会因 UIPI 阻断拖放）`);
+  }
   unlisten = await onFileDrop((e: FileDropEvent) => {
     nativeCounts.value[e.type] += 1;
     const paths = "paths" in e ? `paths=${JSON.stringify(e.paths)}` : "";
@@ -96,56 +103,77 @@ const totalNative = computed(() =>
 
 /**
  * 自动结论 —— 用户不需要理解原理，看这一行就够。
+ *
+ * 判定顺序按"证据强度"排列：先看有没有事件到达（通路正常），
+ * 再看有没有环境性阻断（权限），最后才给"等拖拽"。
  */
-const verdict = computed<{ level: "ok" | "warn" | "bad" | "idle"; text: string; detail: string }>(
+const verdict = computed<{ level: "ok" | "warn" | "bad" | "idle"; title: string; detail: string }>(
   () => {
-    if (totalDom.value === 0 && totalNative.value === 0) {
-      return {
-        level: "idle",
-        text: "等待拖拽…",
-        detail: "把任意文件拖到上面的框里，这里会自动给出结论。",
-      };
-    }
-    // 原生事件到达 → 通路正常
+    const noEvents = totalDom.value === 0 && totalNative.value === 0;
+
+    // ① 原生事件到达 → 通路正常
     if (nativeCounts.value.enter > 0 || nativeCounts.value.drop > 0) {
       return {
         level: "ok",
-        text: "拖放通路正常（原生事件已到达）",
-        detail: `收到原生 enter=${nativeCounts.value.enter} / drop=${nativeCounts.value.drop} 事件。若界面仍显示 🚫，那是 Windows 在拖拽过程中的光标反馈（DropEffect），不影响实际放下——放下时会正常触发 drop。`,
+        title: "拖放通路正常（系统层事件已到达）",
+        detail:
+          `收到原生 enter=${nativeCounts.value.enter} / drop=${nativeCounts.value.drop} 事件。` +
+          "即使拖拽过程中光标显示 🚫，只要放下时这里计数增加，功能就是正常的。",
       };
     }
-    // DOM 事件到达且有文件 → HTML5 通路可用
+
+    // ② HTML5 事件到达且读到文件 → 通路正常
     if (totalDom.value > 0 && domSawFiles.value > 0) {
       return {
         level: "ok",
-        text: "拖放通路正常（HTML5 事件已到达）",
+        title: "拖放通路正常（HTML5 事件已到达）",
         detail: `收到 DOM 事件 ${totalDom.value} 次，读到 ${domSawFiles.value} 个文件。`,
       };
     }
-    // DOM 有事件但读不到文件
+
+    // ③ HTML5 有事件但读不到文件
     if (totalDom.value > 0) {
       return {
         level: "warn",
-        text: "HTML5 事件到达但读不到文件列表",
-        detail: `types=[${domTypes.value.join(",")}]。拖的可能是非文件内容（如文本/链接/压缩包内条目），或被系统过滤了。`,
+        title: "收到拖拽事件，但读不到文件列表",
+        detail: `dataTransfer.types=[${domTypes.value.join(",")}]。拖的可能是非文件内容（文本/链接/压缩包内条目）。`,
       };
     }
+
+    // ④ 已订阅、但拖过之后什么都没有 → 环境性阻断
+    if (subscribed.value && noEvents && dragged.value) {
+      if (diag.value?.elevated) {
+        return {
+          level: "bad",
+          title: "确认是系统权限拦截（应用以管理员运行）",
+          detail:
+            "Windows 的 UIPI 会阻断从普通权限窗口（资源管理器）到管理员窗口的拖放，" +
+            "事件在进入应用之前就被系统拦掉了，**任何代码都无法绕过**。",
+        };
+      }
+      return {
+        level: "bad",
+        title: "拖放被系统层拦截",
+        detail:
+          "三层都没有收到事件，说明系统在应用之前就拦截了拖放。" +
+          "常见原因：以管理员运行（UIPI）、安全软件拦截、或远程桌面/虚拟机环境。",
+      };
+    }
+
     return {
       level: "idle",
-      text: "等待拖拽…",
-      detail: "",
+      title: "等待拖拽…",
+      detail: "把任意文件拖到上面的框里（即使显示 🚫 也请放下），这里会自动给出结论。",
     };
   },
 );
 
-/** 拖了但什么都没有 → 系统层拦截（权限等），代码无法解决 */
-const systemBlocked = computed(
-  () =>
-    totalDom.value === 0 &&
-    totalNative.value === 0 &&
-    Object.values(nativeCounts.value).every((v) => v === 0) &&
-    dragging.value === false &&
-    logs.value.some((l) => l.includes("已订阅")) === true,
+/** 是否已成功订阅原生事件（没订阅就没资格判定"被系统拦截"） */
+const subscribed = computed(() => logs.value.some((l) => l.includes("已订阅原生")));
+
+/** 用户是否真的拖过一次（用"最近一次拖拽时间"近似：有任一日志含拖拽关键词） */
+const dragged = computed(() =>
+  logs.value.some((l) => /拖|drag|enter|over|drop|leave/i.test(l) && !l.includes("init")),
 );
 
 function copyAll() {
@@ -153,12 +181,14 @@ function copyAll() {
     "=== MultiTTS Studio 拖放诊断 ===",
     `时间: ${new Date().toISOString()}`,
     `Tauri: ${isTauri()}`,
+    `管理员运行: ${diag.value?.elevated ?? "(未知)"}`,
+    `操作系统: ${diag.value?.os ?? "(未知)"}`,
     `UA: ${navigator.userAgent}`,
     `DOM 计数: ${JSON.stringify(domCounts.value)}`,
     `原生计数: ${JSON.stringify(nativeCounts.value)}`,
     `DOM 读到的文件数: ${domSawFiles.value}`,
     `DOM types: ${JSON.stringify(domTypes.value)}`,
-    `结论: ${verdict.value.text}`,
+    `结论: ${verdict.value.title}`,
     "",
     "--- 事件明细 ---",
     ...logs.value,
@@ -211,37 +241,66 @@ function reset() {
         cn(
           verdict.level === 'ok' && 'border-success-line bg-success-soft',
           verdict.level === 'warn' && 'border-warning-line bg-warning-soft',
+          verdict.level === 'bad' && 'border-destructive-line bg-destructive-soft',
         )
       "
     >
       <div class="flex items-start gap-2.5">
         <CheckCircle2 v-if="verdict.level === 'ok'" class="mt-0.5 size-4 shrink-0 text-success" />
-        <AlertTriangle v-else-if="verdict.level === 'warn'" class="mt-0.5 size-4 shrink-0 text-warning" />
+        <AlertTriangle
+          v-else-if="verdict.level === 'warn'"
+          class="mt-0.5 size-4 shrink-0 text-warning"
+        />
+        <XCircle v-else-if="verdict.level === 'bad'" class="mt-0.5 size-4 shrink-0 text-destructive" />
         <Info v-else class="mt-0.5 size-4 shrink-0 text-faint-foreground" />
         <div class="min-w-0 flex-1 space-y-1.5">
-          <div class="text-sm font-semibold text-foreground">{{ verdict.text }}</div>
+          <div class="text-sm font-semibold text-foreground">{{ verdict.title }}</div>
           <p v-if="verdict.detail" class="text-2xs text-muted-foreground">{{ verdict.detail }}</p>
 
-          <!-- 系统层拦截的额外说明（这种情况代码无法解决） -->
+          <!-- 已确认是权限拦截 → 给可执行的出路 -->
           <div
-            v-if="systemBlocked"
-            class="space-y-1.5 rounded-[var(--radius-control)] border border-warning-line bg-card px-2.5 py-2"
+            v-if="verdict.level === 'bad'"
+            class="space-y-1.5 rounded-[var(--radius-control)] border border-border bg-card px-2.5 py-2"
           >
-            <div class="flex items-center gap-1.5 text-2xs font-medium text-warning">
-              <XCircle class="size-3" /> 三层都没有记录 → 拖放被系统层拦截
-            </div>
-            <p class="text-2xs text-muted-foreground">
-              Windows 在拖拽进入窗口**之前**就拦截了（常见原因：应用以管理员身份运行，
-              而资源管理器是普通权限，UIPI 会阻断跨权限拖放）。
-              这种情况**代码层面无法绕过**，请：
-            </p>
+            <div class="text-2xs font-medium text-foreground">怎么办？</div>
             <ul class="ml-4 list-disc space-y-0.5 text-2xs text-muted-foreground">
-              <li>改用「选择文件」按钮（始终可用）</li>
-              <li>或关闭应用后以**普通权限**重新打开，再试拖拽</li>
+              <li>
+                <span class="text-foreground">改用「选择文件」按钮</span>
+                —— 它随时可用，不受拖放限制
+              </li>
+              <li v-if="diag?.elevated">
+                关闭应用后**以普通权限**重新打开（当前是管理员运行，这是被拦的主因）
+              </li>
+              <li>若在远程桌面 / 虚拟机里使用，拖放可能被环境限制</li>
             </ul>
           </div>
         </div>
       </div>
+    </Card>
+
+    <!-- 环境信息 -->
+    <Card v-if="diag" class="p-4">
+      <div class="mb-2 text-sm font-semibold text-foreground">运行环境</div>
+      <table class="w-full text-2xs">
+        <tbody>
+          <tr class="border-b border-border-subtle">
+            <td class="py-1 text-muted-foreground">管理员运行</td>
+            <td class="py-1 text-right">
+              <span :class="diag.elevated ? 'font-medium text-warning' : 'text-success'">
+                {{ diag.elevated ? "是（会导致拖放被系统拦截）" : "否" }}
+              </span>
+            </td>
+          </tr>
+          <tr class="border-b border-border-subtle">
+            <td class="py-1 text-muted-foreground">操作系统</td>
+            <td class="py-1 text-right">{{ diag.os }}</td>
+          </tr>
+          <tr>
+            <td class="py-1 text-muted-foreground">数据目录</td>
+            <td class="py-1 text-right break-all">{{ diag.app_data_dir }}</td>
+          </tr>
+        </tbody>
+      </table>
     </Card>
 
     <!-- 三层证据 -->

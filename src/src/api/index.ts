@@ -712,6 +712,25 @@ export async function validateOfflinePackage(
   );
 }
 
+/** 运行时诊断信息（供拖放诊断页判定环境性故障） */
+export interface RuntimeDiagnostics {
+  /** 是否以管理员权限运行（Windows 上会因 UIPI 阻断拖放） */
+  elevated: boolean;
+  os: string;
+  app_data_dir: string;
+}
+
+/**
+ * 采集运行时诊断信息（只读）。
+ *
+ * 主要用途：判断"拖拽 🚫"是否由**权限不对等**导致 ——
+ * 应用以管理员运行、资源管理器是普通权限时，Windows 会直接阻断拖放，
+ * 且任何层都收不到事件（代码无法绕过）。浏览器态返回 `null`。
+ */
+export async function fetchRuntimeDiagnostics(): Promise<RuntimeDiagnostics | null> {
+  return call<RuntimeDiagnostics | null>("get_runtime_diagnostics", undefined, null);
+}
+
 /**
  * 取当前使用的 sherpa 引擎代号（config.yaml 顶层键）。
  *

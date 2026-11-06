@@ -1,4 +1,14 @@
 <script setup lang="ts">
+
+/**
+ * 组件名必须与路由 `name` 一致 —— `App.vue` 的 `<KeepAlive :include>` 按
+ * **组件名**匹配，而本项目路由用懒加载（`() => import(...)`），
+ * 组件名由文件名推导、打包后可能被压缩，不可靠。显式声明最稳。
+ *
+ * 该页在路由表里声明了 `meta.keepAlive`，故会被缓存：切走再回来**恢复现场**。
+ */
+defineOptions({ name: "wizard" });
+
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { toast } from "vue-sonner";
@@ -112,7 +122,71 @@ const wizards: Record<string, { steps: string[]; uploadHint: string }> = {
 
 const wiz = computed(() => wizards[platform.value] ?? wizards.offline);
 const step = ref(0);
-watch(platform, () => (step.value = 0));
+
+/**
+ * 换平台时**完整重置**向导状态（v4.10）。
+ *
+ * ## 为什么不能只重置 `step`
+ *
+ * 此前只有 `step.value = 0`。页面被 `<KeepAlive>` 缓存后，
+ * 同一组件实例会**跨平台复用**（`<component :key="route.name">` 的 key 相同），
+ * 于是换平台时会出现"步骤回到第 1 步，但上次填的名称/上传的素材还在"的错乱 ——
+ * 上一个平台的数据泄漏到下一个平台，属真实的数据串台。
+ *
+ * ## 为什么换平台必须清空
+ *
+ * 各平台是**独立的产线**（离线包走 VITS，GSV/Index/Breeze 各有各的流程），
+ * 素材与音色档案并不通用。清空是正确语义，不是"丢功能"。
+ *
+ * 注：**切页签（离开向导又回来）不触发本函数** —— 那时要的正是保留现场。
+ */
+function resetWizardState() {
+  step.value = 0;
+  // 上传相关
+  dragging.value = false;
+  uploadingCount.value = 0;
+  // 试听相关
+  refAudio.value = "";
+  synthText.value = "大家好，这是用我的声音合成的试听样例。";
+  synthesizing.value = false;
+  synthLogs.value = [];
+  synthError.value = "";
+  synthOutPath.value = "";
+  revokeAudioUrl();
+  previewAccepted.value = false;
+  // 命名与头像
+  voiceName.value = "";
+  voiceDesc.value = "";
+  voiceCode.value = "";
+  avatarPath.value = "";
+  avatarEmoji.value = "";
+  // 打包相关
+  modelDir.value = "";
+  precheck.value = null;
+  checking.value = false;
+  packing.value = false;
+  packPercent.value = 0;
+  packStage.value = "";
+  packCurrent.value = "";
+  packError.value = "";
+  packOutPath.value = "";
+  // 导入相关
+  importing.value = false;
+  importReport.value = null;
+  // 引擎代号回到默认候选值（换平台后应重新按平台取）
+  engineCodeTouched.value = false;
+  void loadEngineCode();
+}
+
+watch(platform, resetWizardState);
+
+/** 释放试听音频的 Blob URL（避免泄漏；重置与卸载都要调） */
+function revokeAudioUrl() {
+  if (audioUrl.value) {
+    URL.revokeObjectURL(audioUrl.value);
+    audioUrl.value = "";
+  }
+}
 
 const isFirst = computed(() => step.value === 0);
 const isLast = computed(() => step.value === wiz.value.steps.length - 1);
@@ -233,6 +307,8 @@ onMounted(async () => {
 });
 onUnmounted(() => {
   unlistenDrop?.();
+  // 释放试听音频的 Blob URL（避免内存泄漏）
+  revokeAudioUrl();
 });
 
 // ══════════ Step 2 · 试听验收（真实本地合成）══════════
@@ -550,8 +626,15 @@ const notImplementedWhy = computed(() => {
 const showIndexSynth = computed(() => platform.value === "index" && step.value === 1);
 
 function next() {
-  if (!isLast.value) step.value++;
-  else router.push("/");
+  if (!isLast.value) {
+    step.value++;
+    return;
+  }
+  // 「完成」＝这条产线走完了：回首页**并清空待办状态**，
+  // 否则页面被 KeepAlive 缓存，下次进来还停在第 5 步、还留着上次的素材，
+  // 读起来像"上次没做完"（实际是已完成）。
+  resetWizardState();
+  router.push("/");
 }
 
 /** 首步继续条件：模型就绪 + 有素材；命名步要求名称与代号合法 */

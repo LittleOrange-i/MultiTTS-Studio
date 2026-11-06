@@ -308,15 +308,32 @@ pub fn status(engine_id: &str) -> EngineEnvStatus {
 
     // 尚未接入推理链路的引擎：如实说明，不假装就绪
     let Some(spec) = spec_for_engine(engine_id) else {
-        let (weights, weights_path, _) = crate::assets::detect_weights(engine_id);
+        let (weights_marked, weights_path, _) = crate::assets::detect_weights(engine_id);
+        // 与 `assets::detect_engine` 保持**同一口径**：ONNX 路线还要真有 .onnx 图
+        let onnx_present = crate::assets::has_onnx_weights(engine_id);
+        let weights = weights_marked && onnx_present;
         return EngineEnvStatus {
             engine_id: engine_id.to_string(),
+            // 「推理链路未接入」所以整体不就绪，但**这不代表权重没装** ——
+            // 下面各分量字段仍如实反映真实检测结果（见 note 的措辞）。
             ready: false,
             uv_ready: uv,
             python_ready: py,
             venv_ready: false,
             deps_ready: false,
-            weights_ready: false,
+            /**
+             * ⚠️ 此前这里硬编码 `false`，是个确凿的缺陷（用户报告：
+             * 设置页显示"权重已就绪 783.0MB"，向导却显示"权重未就绪"）。
+             *
+             * 根因：`assets::detect_engine`（设置页读）与 `runtime::status`
+             * （向导读）**对同一个事实给出了矛盾结论** —— 前者真实检测，
+             * 后者写死 false。同一个词"权重已就绪"在两级出现两种答案，
+             * 用户无法判断哪个是真的。
+             *
+             * 现改为报告**真实检测值**：权重装了就是 `true`，
+             * "能不能推理"由 `ready`（整体）表达，不再混淆。
+             */
+            weights_ready: weights,
             env_id: None,
             env_label: None,
             env_dir: String::new(),
@@ -324,10 +341,20 @@ pub fn status(engine_id: &str) -> EngineEnvStatus {
             weights_dir: weights_path.unwrap_or_else(|| {
                 crate::assets::weights_dir(engine_id).to_string_lossy().to_string()
             }),
-            note: if weights {
-                "该引擎的推理链路尚未接入（权重已在本地，但还没有可用的运行环境）".to_string()
-            } else {
-                "该引擎的推理链路尚未接入".to_string()
+            // 文案分层：先说自己知不知道权重的情况，再说缺什么
+            note: match (weights, weights_marked) {
+                // 权重齐（含 ONNX 图），缺的是运行环境
+                (true, _) => {
+                    "模型权重已就绪；该引擎的推理运行环境尚未接入（离线包制作不受影响）"
+                        .to_string()
+                }
+                // 有完成标记但目录里没 .onnx
+                (false, true) => {
+                    "权重目录里没有 ONNX 图（可能下成了 PyTorch 权重），需重新下载 ONNX 权重"
+                        .to_string()
+                }
+                // 真没下
+                (false, false) => "该引擎的权重尚未下载；推理链路也尚未接入".to_string(),
             },
         };
     };
@@ -1707,6 +1734,46 @@ mod tests {
                 s.note
             );
         }
+    }
+
+    /// **回归防护**：`runtime::status` 的 `weights_ready` 必须与
+    /// `assets::detect_engine` 的 `inference_weights_ready` 一致。
+    ///
+    /// 实测缺陷：未接入推理链路的引擎（如 offline）此前**硬编码**
+    /// `weights_ready: false`，导致设置页（读 assets 层）显示"权重已就绪 783.0MB"、
+    /// 而向导（读 runtime 层）显示"权重未就绪" —— 同一个事实两个矛盾结论。
+    #[test]
+    fn weights_ready_agrees_with_assets_layer() {
+        for e in crate::assets::detect_all_engines() {
+            let st = status(&e.id);
+            assert_eq!(
+                st.weights_ready, e.inference_weights_ready,
+                "引擎 {} 的权重就绪判定两层不一致：runtime={} / assets={}（{:?}）",
+                e.id, st.weights_ready, e.inference_weights_ready, e.weights_note
+            );
+        }
+    }
+
+    /// 权重已就绪时，说明文案应**明确告知权重是好的**，而不是笼统说"未就绪"。
+    ///
+    /// 用户看到的是文案，所以文案必须承担一部分"消除歧义"的责任：
+    /// 权重装好了就该说"权重已就绪"，缺什么再说缺什么。
+    #[test]
+    fn note_mentions_weights_when_weights_are_ready() {
+        // 找一个权重已就绪、但整体未就绪（缺运行环境）的引擎
+        let ready_weights = crate::assets::detect_all_engines()
+            .into_iter()
+            .find(|e| e.inference_weights_ready && !status(&e.id).ready);
+        let Some(e) = ready_weights else {
+            eprintln!("跳过：当前没有『权重已就绪但整体未就绪』的引擎");
+            return;
+        };
+        let note = status(&e.id).note;
+        assert!(
+            note.contains("权重已就绪") || note.contains("权重已下载"),
+            "引擎 {} 权重已就绪，文案应明确说明，实际：{note}",
+            e.id
+        );
     }
 
     /// 联网安装验证：真实下载 uv → Python 3.10 → 引擎环境 → onnxruntime。

@@ -1,4 +1,14 @@
 <script setup lang="ts">
+
+/**
+ * 组件名必须与路由 `name` 一致 —— `App.vue` 的 `<KeepAlive :include>` 按
+ * **组件名**匹配，而本项目路由用懒加载（`() => import(...)`），
+ * 组件名由文件名推导、打包后可能被压缩，不可靠。显式声明最稳。
+ *
+ * 该页在路由表里声明了 `meta.keepAlive`，故会被缓存：切走再回来**恢复现场**。
+ */
+defineOptions({ name: "settings" });
+
 import { computed, ref } from "vue";
 import { useRouter } from "vue-router";
 import { toast } from "vue-sonner";

@@ -462,6 +462,59 @@ fn get_sherpa_engine_code() -> String {
     packager::ENGINE_CODE_SHERPA_DEFAULT.to_string()
 }
 
+/// 运行时诊断信息（供「设置 → 诊断 → 拖放诊断」判定环境性故障）。
+///
+/// ## 为什么需要它
+///
+/// Windows 上"拖拽显示 🚫"有一类成因**在应用外部**：
+/// 应用以**管理员**运行而资源管理器是普通权限时，Windows 的 UIPI
+/// （用户界面特权隔离）会**直接阻断**跨权限拖放 —— 表现为拖到窗口上显示 🚫，
+/// 且 **DOM 层与 Tauri 原生层都收不到任何事件**。
+/// 这种情况代码无法绕过（系统安全设计），只能如实告知用户改用按钮或降权重启。
+///
+/// 故探针需拿到"本进程是否提权"，才能区分
+/// 「系统拦截」与「代码没接上」这两种完全不同的故障。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RuntimeDiagnostics {
+    /// 是否以管理员（提升）权限运行
+    pub elevated: bool,
+    /// 操作系统标识
+    pub os: String,
+    /// 应用数据目录
+    pub app_data_dir: String,
+}
+
+/// 采集运行时诊断信息（只读，无副作用）
+#[tauri::command]
+fn get_runtime_diagnostics() -> RuntimeDiagnostics {
+    RuntimeDiagnostics {
+        elevated: is_elevated(),
+        os: std::env::consts::OS.to_string(),
+        app_data_dir: assets::app_data_dir().to_string_lossy().to_string(),
+    }
+}
+
+/// 判断当前进程是否以管理员权限运行。
+///
+/// 实现：尝试打开需要管理员权限才能访问的设备（`\\.\PHYSICALDRIVE0`）。
+/// 能打开 = 有管理员权限；被拒（错误码 5 = ACCESS_DENIED）= 普通权限。
+/// 这样判断无需引入额外 crate。
+#[cfg(windows)]
+fn is_elevated() -> bool {
+    use std::fs::OpenOptions;
+    // 物理磁盘设备需要管理员权限；普通权限会得到 ACCESS_DENIED
+    OpenOptions::new()
+        .read(true)
+        .open(r"\\.\PHYSICALDRIVE0")
+        .is_ok()
+}
+
+#[cfg(not(windows))]
+fn is_elevated() -> bool {
+    // 非 Windows 平台无 UIPI 机制，拖放不受权限影响
+    false
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -508,6 +561,7 @@ pub fn run() {
             import_offline_package,
             validate_offline_package,
             get_sherpa_engine_code,
+            get_runtime_diagnostics,
         ])
         .run(tauri::generate_context!())
         .expect("启动 MultiTTS Studio 失败");

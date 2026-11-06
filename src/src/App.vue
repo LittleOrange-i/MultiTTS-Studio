@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted, onBeforeUnmount } from "vue";
+import { onMounted, onBeforeUnmount, computed } from "vue";
+import { useRouter } from "vue-router";
 import { useAppStore } from "@/stores/app";
 import AppTitleBar from "@/components/layout/AppTitleBar.vue";
 import AppSidebar from "@/components/layout/AppSidebar.vue";
@@ -17,8 +18,25 @@ import { useGlobalShortcuts } from "@/composables/useGlobalShortcuts";
  * v4.1：主题切换统一收口到 useTheme（此前此处重复 toggle，属冗余逻辑）
  *       右栏不再由骨架层代渲染空槽位，改由页面自持（详见 router.ts 注释） */
 const store = useAppStore();
+const router = useRouter();
 /** 全局快捷键：持有注销函数，组件卸载时摘除监听（此前只挂不摘） */
 const disposeShortcuts = useGlobalShortcuts();
+
+/**
+ * 需要缓存的**组件名**列表（供 `<KeepAlive :include>`）。
+ *
+ * 来源是路由表里声明了 `meta.keepAlive: true` 的路由名；
+ * 各视图用 `defineOptions({ name })` 把自己的组件名与路由名对齐
+ * （懒加载组件的名字不可靠，必须显式声明）。
+ *
+ * 在 `setup` 里读取一次即可 —— 路由表是静态的，不会变。
+ */
+const keepAliveNames = computed(() =>
+  router
+    .getRoutes()
+    .filter((r) => r.meta.keepAlive && typeof r.name === "string")
+    .map((r) => r.name as string),
+);
 
 let usageTimer: number | undefined;
 
@@ -49,9 +67,32 @@ onBeforeUnmount(() => {
 
       <!-- 主内容区（路由出口，页面自身管理滚动；需要右栏的页面自行挂载 AppInspector） -->
       <main class="min-w-0 flex-1 overflow-y-auto">
-        <router-view v-slot="{ Component }">
+        <!--
+          `KeepAlive` 按 **路由名** 缓存页面组件（v4.10）。
+          
+          ## 为什么需要
+          
+          不加缓存时，切走 → 组件被销毁 → 再回来是**全新实例**，
+          所有局部状态全部丢失。`WizardView` 有 26 个 `ref`
+          （走到第几步、已上传素材、表单、试听文本……）是重灾区 ——
+          用户报告"在某个 tab 的第二步，切走再回来就丢了"。
+          
+          ## include 用路由名，不用组件名
+          
+          `include` 匹配的是**组件 name**，而路由使用懒加载
+          （`() => import(...)`）时组件名由文件名推导，容易对不上。
+          这里改用路由名列表（来自 `route.meta.keepAlive`），更稳且可显式声明。
+          
+          ## 为什么不用全局缓存
+          
+          有些页面**期望每次进来是干净的**（诊断页的计数），
+          故按 `meta.keepAlive` 逐页声明。
+        -->
+        <router-view v-slot="{ Component, route }">
           <Transition name="page" mode="out-in">
-            <component :is="Component" />
+            <KeepAlive :include="keepAliveNames">
+              <component :is="Component" :key="route.name as string" />
+            </KeepAlive>
           </Transition>
         </router-view>
       </main>
