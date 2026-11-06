@@ -73,3 +73,50 @@ export async function pickFile(
   });
   return typeof picked === "string" ? picked : null;
 }
+
+/**
+ * 打开原生"选择文件"对话框并**允许一次选多个**。
+ * @returns 选中的绝对路径数组；取消或非桌面环境返回 `[]`
+ */
+export async function pickFiles(
+  extensions?: readonly string[],
+  label = "文件",
+): Promise<string[]> {
+  if (!isTauri()) return [];
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({
+    multiple: true,
+    directory: false,
+    ...(extensions?.length ? { filters: [{ name: label, extensions: [...extensions] }] } : {}),
+  });
+  if (typeof picked === "string") return [picked];
+  return Array.isArray(picked) ? picked : [];
+}
+
+/**
+ * 订阅**原生窗口拖拽**事件，回调收到拖入文件的**真实绝对路径**。
+ *
+ * ## 为什么必须用原生事件而不是 HTML5 拖拽
+ *
+ * HTML5 的 `DragEvent.dataTransfer.files` 给的 `File` 对象
+ * **拿不到本地绝对路径**（浏览器安全限制）—— 只有 `name` 与 `size`。
+ * 而"上传素材"的本质是把它**复制进素材库**（`assets::import_material` 需要路径），
+ * 所以必须走 Tauri 的原生 `onDragDropEvent`，它的 payload 直接带 `paths`。
+ *
+ * 实测踩到：此前用 HTML5 拖拽，`File.path` 恒为 `undefined`，
+ * 于是素材只留在组件内存里、切步即丢（用户报告的"上传的音频没了"）。
+ *
+ * @returns 取消订阅函数；非桌面环境返回 `null`（调用方无需处理）
+ */
+export async function onFileDrop(
+  handler: (paths: string[]) => void,
+): Promise<(() => void) | null> {
+  if (!isTauri()) return null;
+  const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+  const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+    if (event.payload.type === "drop") {
+      handler(event.payload.paths);
+    }
+  });
+  return unlisten;
+}

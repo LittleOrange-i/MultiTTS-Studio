@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { toast } from "vue-sonner";
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowRight,
   Check,
   CheckCircle2,
   Download,
@@ -23,6 +24,7 @@ import {
   cancelOfflinePack,
   fetchDataFileBytes,
   fetchSherpaEngineCode,
+  formatBytes,
   importOfflinePackage,
   isTauri,
   packOfflinePackage,
@@ -32,7 +34,15 @@ import {
   type ImportReport,
   type ValidationReport,
 } from "@/api";
-import { AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, PACKAGE_EXTENSIONS, pickDirectory, pickFile } from "@/api/dialog";
+import {
+  AUDIO_EXTENSIONS,
+  IMAGE_EXTENSIONS,
+  PACKAGE_EXTENSIONS,
+  onFileDrop,
+  pickDirectory,
+  pickFile,
+  pickFiles,
+} from "@/api/dialog";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Card from "@/components/ui/Card.vue";
@@ -109,53 +119,92 @@ const isLast = computed(() => step.value === wiz.value.steps.length - 1);
 const isOffline = computed(() => platform.value === "offline");
 
 // ══════════ Step 1 · 上传素材 ══════════
+//
+// ## v4.8 修正：上传即落盘，切步不丢
+//
+// 此前把上传的文件存在组件局部的 `files` ref 里 —— 问题有两个：
+// 1. **切一步就没了**（组件内 `step` 切换不会卸载，但用户报告的场景是
+//    浏览器 File 对象拿不到路径，落库失败后看起来"消失"）；
+// 2. **更根本**：HTML5 拖拽给的 `File` 没有本地绝对路径，
+//    而"上传素材"的本质是把它复制进素材库（`import_material` 需要路径）。
+//
+// 现改为：**上传 → 真实复制进素材库（落盘） → 从 store.materials 读回来**。
+// 于是 (a) 切步不丢、(b) 刷新页面不丢、(c) 素材库页也能看到这些文件。
 const dragging = ref(false);
-const files = ref<{ name: string; size: string; path: string | null }[]>([]);
 
-function addFiles(list: File[]) {
-  files.value.push(
-    ...list.map((f) => ({
-      name: f.name,
-      size: `${(f.size / 1e6).toFixed(1)}MB`,
-      // 浏览器 File 对象拿不到真实路径（安全限制）；桌面端由 Tauri 注入
-      path: (f as File & { path?: string }).path ?? null,
-    })),
-  );
+/** 正在上传的文件数（真实文件 IO，给个反馈；与 Step5 的「导入语音包」区分开） */
+const uploadingCount = ref(0);
+
+/**
+ * 已选素材 —— **直接读素材库**（真实落盘的文件），而非组件局部状态。
+ *
+ * 这就是"切下一步就没了"的修复：数据源从组件内存换成**持久化的素材库**，
+ * 无论切步、返回、刷新页面都还在。
+ */
+const addedMaterials = computed(() => store.materials);
+
+/**
+ * 把一批**绝对路径**导入素材库（真实复制落盘）。
+ *
+ * 所有上传入口（拖拽 / 选择 / 批量选择）都汇聚到这里，
+ * 保证"落盘"这一步不会被某个入口漏掉 —— 这正是此前缺陷的教训。
+ */
+async function importPaths(paths: string[]) {
+  if (!paths.length) return;
+  if (!isTauri()) {
+    toast.error("仅在桌面应用中可上传素材");
+    return;
+  }
+  uploadingCount.value += paths.length;
+  let okCount = 0;
+  const errors: string[] = [];
+  for (const p of paths) {
+    const err = await store.importMaterialToLibrary(p);
+    if (err) errors.push(`${p.split(/[\\/]/).pop() ?? p}：${err}`);
+    else okCount += 1;
+  }
+  uploadingCount.value = Math.max(0, uploadingCount.value - paths.length);
+  if (okCount > 0) toast.success(`已加入 ${okCount} 个素材（已复制到素材库）`);
+  if (errors.length) toast.error(errors.join("；"));
 }
 
-function onDrop(e: DragEvent) {
+/** 原生拖拽：由 Tauri 的 onDragDropEvent 提供**真实路径**（见 onFileDrop 注释） */
+async function onNativeDrop(paths: string[]) {
   dragging.value = false;
   if (!modelReady.value) return;
-  addFiles(Array.from(e.dataTransfer?.files ?? []));
+  await importPaths(paths);
 }
 
-function onPick(e: Event) {
-  const input = e.target as HTMLInputElement;
-  if (!modelReady.value) {
-    input.value = "";
-    return;
-  }
-  addFiles(Array.from(input.files ?? []));
-  input.value = "";
+/** 原生拖拽的悬停/离开（只影响高亮，不涉及数据） */
+function onEnter() {
+  if (modelReady.value) dragging.value = true;
 }
 
-/** 从素材库直接挑选（真实落盘文件，比浏览器 File 更可靠） */
-async function pickFromLibrary() {
-  if (!isTauri()) {
-    toast.error("仅在桌面应用中可导入本地文件");
-    return;
-  }
-  const picked = await pickFile(AUDIO_EXTENSIONS, "音频");
-  if (!picked) return;
-  const err = await store.importMaterialToLibrary(picked);
-  if (err) {
-    toast.error(err);
-    return;
-  }
-  const name = picked.split(/[\\/]/).pop() ?? picked;
-  files.value.push({ name, size: "", path: picked });
-  toast.success("已加入素材库");
+/** 点击选择：用原生对话框（同样拿得到真实路径，且支持多选） */
+async function onPickNative() {
+  if (!modelReady.value) return;
+  const picked = await pickFiles(AUDIO_EXTENSIONS, "音频");
+  await importPaths(picked);
 }
+
+/** 从素材库移除（真实删除文件） */
+async function removeMaterial(id: string) {
+  try {
+    await store.removeMaterial(id);
+    toast.success("已从素材库移除");
+  } catch (e) {
+    toast.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+// 订阅原生拖拽（组件卸载时取消）
+let unlistenDrop: (() => void) | null = null;
+onMounted(async () => {
+  unlistenDrop = await onFileDrop(onNativeDrop);
+});
+onUnmounted(() => {
+  unlistenDrop?.();
+});
 
 // ══════════ Step 2 · 试听验收（真实本地合成）══════════
 const refAudio = ref("");
@@ -170,25 +219,46 @@ const audioUrl = ref("");
 const VIDEO_EXT = ["mp4", "mkv", "mov", "avi", "webm"];
 
 /** 可选参考音频：优先本次上传的，其次素材库 */
-const refOptions = computed(() => {
-  const fromUpload = files.value
-    .filter((f) => f.path && !VIDEO_EXT.includes(f.name.split(".").pop()?.toLowerCase() ?? ""))
-    .map((f) => ({ id: f.path as string, name: f.name, path: f.path as string }));
-  const fromLib = store.materials
+const refOptions = computed(() =>
+  // 素材库就是唯一数据源（上传即落盘），无需再拼"本次上传"那一路
+  store.materials
     .filter((m) => !VIDEO_EXT.includes(m.format) && m.health !== "unreadable")
-    .map((m) => ({ id: m.id, name: m.name, path: m.path }));
-  // 去重（同一路径只出现一次）
-  const seen = new Set<string>();
-  return [...fromUpload, ...fromLib].filter((o) => {
-    if (seen.has(o.path)) return false;
-    seen.add(o.path);
-    return true;
-  });
+    .map((m) => ({ id: m.id, name: m.name, path: m.path })),
+);
+
+/**
+ * **离线包线的试听前置条件**（v4.8 修正）。
+ *
+ * ## 为什么不能复用 `engineEnvStatus`
+ *
+ * `store.engineEnvStatus` 是 **IndexTTS 的运行环境**（`WIRED_ENGINE = "index"`）。
+ * 此前离线包的 Step 2 直接拿它当门槛，等于**要求用户先装 IndexTTS 才能做离线包** ——
+ * 架构上是错的：离线包走 VITS 路线（见《离线语音包制作指导》§3.2），
+ * 与 GSV / IndexTTS / BreezeTTS 三引擎**毫无关系**。
+ * 用户报告"必须用三个模型之一吗"，正是这个错误耦合的表现。
+ *
+ * ## 离线包真实需要什么
+ *
+ * 试听是"用素材快速合成一句"，走的是**离线包自己的运行时**（VITS + sherpa-onnx）。
+ * 它由 `runtime::ENV_SPECS` 中 `engines` 含 `offline` 的规格提供；
+ * 当前尚无该规格（`ENV_SPECS` 只有 index 一条），故：
+ * - 若运行时就绪 → 可真实合成试听；
+ * - 若未就绪 → **如实说明"试听需要 VITS 运行环境，尚未接入"**，
+ *   并允许用户**跳过试听直接继续**（试听只是预期管理，不是制作离线包的必要条件）。
+ *
+ * ## 关键：试听不通过也必须能继续
+ *
+ * 文档 §Step 2 明确试听是"预期管理"环节。硬拦会变成
+ * "没装 IndexTTS 就做不了离线包"的假门槛 —— 那正是本次要修的缺陷。
+ */
+const offlinePreviewReady = computed(() => {
+  // 离线包自己的环境（不是 index 的）
+  return store.engineEnvStatus.engine_id === "offline" && store.engineEnvStatus.ready;
 });
 
 const canSynth = computed(
   () =>
-    store.engineEnvStatus.ready &&
+    offlinePreviewReady.value &&
     !!refAudio.value &&
     synthText.value.trim().length > 0 &&
     !synthesizing.value,
@@ -457,7 +527,7 @@ function next() {
 
 /** 首步继续条件：模型就绪 + 有素材；命名步要求名称与代号合法 */
 const canGoNext = computed(() => {
-  if (step.value === 0) return modelReady.value && files.value.length > 0;
+  if (step.value === 0) return modelReady.value && addedMaterials.value.length > 0;
   // 离线包专线的命名步：名称必填、代号必须合法（它会当模型目录名用）
   if (isOffline.value && step.value === 2) return step3Ready.value;
   return true;
@@ -581,9 +651,10 @@ void loadEngineCode();
                     : 'border-border-strong bg-card hover:border-border-hover'
               "
               :aria-disabled="!modelReady"
-              @dragover.prevent="modelReady && (dragging = true)"
+              @dragenter.prevent="onEnter"
+              @dragover.prevent="onEnter"
               @dragleave="dragging = false"
-              @drop.prevent="onDrop"
+              @drop.prevent="dragging = false"
             >
               <div
                 class="flex size-11 items-center justify-center rounded-[var(--radius-menu)] border border-border bg-background"
@@ -594,57 +665,57 @@ void loadEngineCode();
               <p class="text-2xs text-faint-foreground">
                 支持 wav / mp3 / m4a / mp4 / mkv（自动提音轨）
               </p>
-              <!-- 文件选择触发器：刻意用 <span> 而非 <Button> —— 需嵌在 <label> 内
-                   借用 label 的原生"点击唤起文件对话框"行为（<button> 嵌在 <label> 中会事件冲突） -->
-              <label :class="cn('mt-1', modelReady ? 'cursor-pointer' : 'cursor-not-allowed')">
-                <span
-                  :class="
-                    cn(
-                      'inline-flex h-8 items-center rounded-[var(--radius-control)] border border-border-strong bg-card px-4 text-sm transi-feedback',
-                      modelReady
-                        ? 'text-foreground hover:border-primary hover:text-primary'
-                        : 'text-faint-foreground',
-                    )
-                  "
-                >
-                  选择文件
-                </span>
-                <input
-                  type="file"
-                  multiple
-                  accept="audio/*,video/*"
-                  class="hidden"
-                  :disabled="!modelReady"
-                  @change="onPick"
-                />
-              </label>
+              <!--
+                选择文件用普通按钮 + 原生对话框，**不再用 `<label>`+`<input type=file>`**。
+                原因：那条路拿不到本地绝对路径（HTML5 安全限制），而上传素材必须落盘，
+                落盘必须知道路径 —— 故改为原生对话框（`pickFiles`），可多选且带真实路径。
+                （拖拽则由 Tauri 的 `onDragDropEvent` 提供路径，见 onFileDrop 注释。）
+              -->
+              <Button
+                size="sm"
+                variant="outline"
+                class="mt-1"
+                :disabled="!modelReady || uploadingCount > 0"
+                @click="onPickNative"
+              >
+                <FolderOpen class="size-3.5" />
+                {{ uploadingCount > 0 ? `正在导入 ${uploadingCount} 个…` : "选择文件" }}
+              </Button>
             </div>
 
-            <!-- 已选文件列表（真实文件名与大小） -->
-            <div v-if="files.length" class="space-y-1.5">
+            <!-- 素材库内容（**读写同一份真实数据**，切步/刷新都不丢） -->
+            <div v-if="addedMaterials.length" class="space-y-1.5">
               <div class="flex items-center justify-between">
                 <span class="text-xs font-medium text-foreground">
-                  已选 {{ files.length }} 个文件
+                  素材库共 {{ addedMaterials.length }} 个文件
                 </span>
-                <Button size="sm" variant="text" @click="pickFromLibrary">
-                  <FolderOpen class="size-3" /> 从素材库挑选
-                </Button>
+                <span class="text-2xs text-faint-foreground">
+                  已复制落盘 · 切步不会丢
+                </span>
               </div>
               <div
-                v-for="(f, i) in files"
-                :key="`${f.name}-${i}`"
+                v-for="m in addedMaterials"
+                :key="m.id"
                 class="flex h-10 items-center gap-3 rounded-[var(--radius-card)] border border-border bg-card px-3"
               >
                 <FileAudio2 class="size-4 shrink-0 text-plat-offline" />
-                <span class="min-w-0 flex-1 truncate text-sm text-foreground" :title="f.name">
-                  {{ f.name }}
+                <span class="min-w-0 flex-1 truncate text-sm text-foreground" :title="m.path">
+                  {{ m.name }}
                 </span>
-                <span v-if="f.size" class="text-2xs text-muted-foreground tnum">{{ f.size }}</span>
+                <span
+                  v-if="m.duration_sec !== null"
+                  class="shrink-0 text-2xs text-muted-foreground tnum"
+                >
+                  {{ m.duration_sec.toFixed(1) }}s
+                </span>
+                <span class="shrink-0 text-2xs text-muted-foreground tnum">
+                  {{ formatBytes(m.size_bytes) }}
+                </span>
                 <Button
                   variant="text"
                   size="icon"
-                  title="移除"
-                  @click="files.splice(i, 1)"
+                  title="从素材库移除"
+                  @click="removeMaterial(m.id)"
                 >
                   <X class="size-3.5" />
                 </Button>
@@ -715,19 +786,50 @@ void loadEngineCode();
               <div class="space-y-3">
                 <div class="flex items-center justify-between gap-2">
                   <div class="text-sm font-semibold text-foreground">试听预览</div>
-                  <Badge :variant="store.engineEnvStatus.ready ? 'success' : 'warning'">
-                    {{ store.engineEnvStatus.ready ? "引擎已就绪" : "引擎未就绪" }}
+                  <!--
+                    徽标状态改判**离线包自己的环境**，不再误用 IndexTTS 的。
+                    离线包走 VITS 路线，与三引擎无关（见 offlinePreviewReady 注释）。
+                  -->
+                  <Badge :variant="offlinePreviewReady ? 'success' : 'secondary'">
+                    {{ offlinePreviewReady ? "可试听" : "试听暂不可用" }}
                   </Badge>
                 </div>
 
+                <!--
+                  离线包与三引擎无关：明确告知，消除"必须用三个模型之一吗"的困惑。
+                  这是用户报告的疑问点，属**产品信息缺失**而非用户误解。
+                -->
                 <div
-                  v-if="!store.engineEnvStatus.ready"
+                  class="flex items-start gap-2 rounded-[var(--radius-control)] border border-border bg-surface-secondary px-3 py-2"
+                >
+                  <Info class="mt-0.5 size-3.5 shrink-0 text-faint-foreground" />
+                  <p class="text-2xs text-muted-foreground">
+                    离线包用 <span class="font-medium text-foreground">VITS 音色模型</span>，
+                    与 GSV / IndexTTS / BreezeTTS 三个在线引擎
+                    <strong class="text-foreground">互不依赖</strong> ——
+                    制作离线包无需安装其中任何一个。
+                  </p>
+                </div>
+
+                <!-- 试听环境未接入：如实说明，并且**不阻断**后续步骤 -->
+                <div
+                  v-if="!offlinePreviewReady"
                   class="space-y-2 rounded-[var(--radius-control)] border border-warning-line bg-warning-soft px-3 py-2"
                 >
-                  <p class="text-2xs text-warning">{{ store.engineEnvStatus.note }}</p>
-                  <Button size="sm" variant="outline" @click="router.push('/settings')">
-                    <Download class="size-3.5" /> 去设置安装环境 / 下载权重
-                  </Button>
+                  <p class="text-2xs text-warning">
+                    试听需要离线包自己的运行环境（VITS 推理），
+                    <span class="font-medium">当前版本尚未接入</span>。
+                    <strong>这不影响生成离线包</strong> —— 可以跳过试听直接继续，
+                    或在「设置」里查看环境状态。
+                  </p>
+                  <div class="flex items-center gap-2">
+                    <Button size="sm" variant="outline" @click="router.push('/settings')">
+                      <Download class="size-3.5" /> 查看环境状态
+                    </Button>
+                    <Button size="sm" variant="text" @click="step = 2">
+                      跳过试听，直接继续 <ArrowRight class="size-3.5" />
+                    </Button>
+                  </div>
                 </div>
 
                 <!-- 参考音频 -->
@@ -1241,7 +1343,7 @@ void loadEngineCode();
           <ArrowLeft class="size-4" /> 上一步
         </Button>
         <span v-if="step === 0" class="text-2xs text-faint-foreground">
-          {{ canGoNext ? "可以继续" : files.length ? "等待引擎就绪" : "请先选择素材" }}
+          {{ canGoNext ? "可以继续" : addedMaterials.length ? "等待引擎就绪" : "请先上传素材" }}
         </span>
         <span v-else-if="isOffline && step === 2" class="text-2xs text-faint-foreground">
           {{ step3Ready ? "可以继续" : "请填写名称" }}

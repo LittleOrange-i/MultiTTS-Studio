@@ -416,6 +416,16 @@ export function importMaterial(srcPath: string): Promise<MaterialItem[]> {
   return callStrict<MaterialItem[]>("import_material", { srcPath }, []);
 }
 
+/**
+ * 从素材库移除一个素材（真实删除文件），返回最新清单。
+ *
+ * 只接受 `id`（由扫描生成）而非路径 —— 后端会校验目标确实位于素材库目录内，
+ * 避免越界删除。
+ */
+export function removeMaterial(id: string): Promise<MaterialItem[]> {
+  return callStrict<MaterialItem[]>("remove_material", { id }, []);
+}
+
 /** 读取音色资产（文件不存在返回空数组） */
 export function fetchVoices(): Promise<VoiceAsset[]> {
   return call<VoiceAsset[]>("get_voices", undefined, []);

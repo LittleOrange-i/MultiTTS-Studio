@@ -5,6 +5,7 @@ import {
   fetchEngineStatus,
   fetchMaterials,
   importMaterial as apiImportMaterial,
+  removeMaterial as apiRemoveMaterial,
   fetchVoices,
   fetchResourceUsage,
   fetchAppDataDir,
@@ -369,6 +370,11 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
+  /** 从素材库移除一个素材（真实删除文件） */
+  async function removeMaterial(id: string): Promise<void> {
+    materials.value = await apiRemoveMaterial(id);
+  }
+
   /** 加载音色资产 */
   async function loadVoices() {
     voicesState.value = "loading";
@@ -723,6 +729,7 @@ export const useAppStore = defineStore("app", () => {
     loadEngines,
     loadMaterials,
     importMaterialToLibrary,
+    removeMaterial,
     loadVoices,
     loadAppDataDir,
     loadSettings,

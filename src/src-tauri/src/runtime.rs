@@ -1678,6 +1678,37 @@ mod tests {
         assert!(!s.weights_dir.is_empty());
     }
 
+    /// **回归防护**：说明文案不得出现空括号。
+    ///
+    /// 实测缺陷：`spec.packages` 为空数组（IndexTTS 走 `-e .` 从官方源码装依赖，
+    /// 没有显式包列表）时，`packages.join(" + ")` 得到空串，
+    /// 于是 UI 显示成「尚未安装推理依赖（）」—— 用户报告的文案问题。
+    #[test]
+    fn status_note_never_has_empty_parentheses() {
+        for spec in ENV_SPECS {
+            let s = status(&spec.engines[0]);
+            assert!(
+                !s.note.contains("（）"),
+                "引擎 {} 的状态说明出现空括号：{}",
+                spec.id,
+                s.note
+            );
+            assert!(
+                !s.note.contains("()"),
+                "引擎 {} 的状态说明出现空括号：{}",
+                spec.id,
+                s.note
+            );
+            // 也不应出现孤立的连接符（如 "依赖（ + ）" 这类拼装残留）
+            assert!(
+                !s.note.contains("（ + ") && !s.note.contains(" + ）"),
+                "引擎 {} 的状态说明连接符异常：{}",
+                spec.id,
+                s.note
+            );
+        }
+    }
+
     /// 联网安装验证：真实下载 uv → Python 3.10 → 引擎环境 → onnxruntime。
     /// 会向数据目录写入约 300MB，默认跳过，手动执行：
     /// `cargo test --lib -- --ignored --nocapture`

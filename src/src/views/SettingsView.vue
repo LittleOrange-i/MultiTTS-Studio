@@ -591,12 +591,17 @@ function segClass(active: boolean) {
                 </div>
                 <div
                   class="truncate text-2xs text-faint-foreground"
-                  :title="env.source_repo ?? env.packages.join(' + ')"
+                  :title="
+                    env.source_repo ??
+                    (env.packages.length ? env.packages.join(' + ') : '（依赖来自官方源码安装）')
+                  "
                 >
                   {{
                     env.source_repo
                       ? `源码：${env.source_repo}`
-                      : `依赖：${env.packages.join(" + ")}`
+                      : env.packages.length
+                        ? `依赖：${env.packages.join(" + ")}`
+                        : "依赖：随官方源码安装（无显式包列表）"
                   }}
                 </div>
                 <div class="text-2xs text-faint-foreground">

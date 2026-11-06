@@ -426,6 +426,35 @@ pub fn import_material(src_path: &str) -> Result<Vec<MaterialItem>, String> {
     Ok(scan_materials())
 }
 
+/// 从素材库移除一个素材（真实删除文件），返回最新素材清单。
+///
+/// ## 安全约束
+///
+/// 只允许删除**素材库目录内**的文件 —— 用 `id` 定位而非路径，
+/// 且最终仍校验目标是否落在 `materials_dir()` 下，防止越界删除用户其它文件。
+/// `id` 由 `scan_materials` 生成（与文件名同源），故先扫描定位真实路径。
+pub fn remove_material(id: &str) -> Result<Vec<MaterialItem>, String> {
+    let items = scan_materials();
+    let target = items
+        .iter()
+        .find(|m| m.id == id)
+        .ok_or_else(|| format!("素材不存在（可能已被移除）：{id}"))?;
+    let path = PathBuf::from(&target.path);
+    let root = materials_dir();
+    // 双保险：目标必须真实位于素材库目录内
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| format!("素材库目录不可用：{e}"))?;
+    let canon = path
+        .canonicalize()
+        .map_err(|e| format!("素材文件不可读：{e}"))?;
+    if !canon.starts_with(&canon_root) {
+        return Err("只允许移除素材库内的文件".to_string());
+    }
+    std::fs::remove_file(&canon).map_err(|e| format!("移除素材失败：{e}"))?;
+    Ok(scan_materials())
+}
+
 /// 用 ffprobe 读取媒体元数据。ffprobe 不存在或失败时返回 None（不编造数值）。
 fn probe_media(path: &Path) -> Option<(Option<f64>, Option<u32>, Option<u32>)> {
     let out = std::process::Command::new("ffprobe")

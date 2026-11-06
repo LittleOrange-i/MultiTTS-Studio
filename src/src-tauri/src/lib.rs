@@ -351,6 +351,15 @@ async fn synthesize_tts(
     runtime::synthesize(&engine_id, ref_audio, text, on_event).await
 }
 
+/// 从素材库移除一个素材（真实删除文件，供向导"移除"与素材库页共用）。
+#[tauri::command]
+async fn remove_material(id: String) -> Result<Vec<MaterialItem>, String> {
+    // 含文件删除与重新扫描（含逐文件 ffprobe），放阻塞线程池
+    tokio::task::spawn_blocking(move || assets::remove_material(&id))
+        .await
+        .map_err(|e| format!("移除任务异常：{e}"))?
+}
+
 /// 读取数据目录内的文件字节（供前端播放合成产物；仅允许数据目录内）。
 #[tauri::command]
 fn read_data_file_bytes(path: String) -> Result<Vec<u8>, String> {
@@ -466,6 +475,7 @@ pub fn run() {
             get_engine_status,
             scan_materials,
             import_material,
+            remove_material,
             get_voices,
             add_voice,
             remove_voice,
