@@ -321,18 +321,16 @@ pub fn status(engine_id: &str) -> EngineEnvStatus {
             python_ready: py,
             venv_ready: false,
             deps_ready: false,
-            /**
-             * ⚠️ 此前这里硬编码 `false`，是个确凿的缺陷（用户报告：
-             * 设置页显示"权重已就绪 783.0MB"，向导却显示"权重未就绪"）。
-             *
-             * 根因：`assets::detect_engine`（设置页读）与 `runtime::status`
-             * （向导读）**对同一个事实给出了矛盾结论** —— 前者真实检测，
-             * 后者写死 false。同一个词"权重已就绪"在两级出现两种答案，
-             * 用户无法判断哪个是真的。
-             *
-             * 现改为报告**真实检测值**：权重装了就是 `true`，
-             * "能不能推理"由 `ready`（整体）表达，不再混淆。
-             */
+            // ⚠️ 此前这里硬编码 `false`，是个确凿的缺陷（用户报告：
+            // 设置页显示"权重已就绪 783.0MB"，向导却显示"权重未就绪"）。
+            //
+            // 根因：`assets::detect_engine`（设置页读）与 `runtime::status`
+            // （向导读）**对同一个事实给出了矛盾结论** —— 前者真实检测，
+            // 后者写死 false。同一个词"权重已就绪"在两级出现两种答案，
+            // 用户无法判断哪个是真的。
+            //
+            // 现改为报告**真实检测值**：权重装了就是 `true`，
+            // "能不能推理"由 `ready`（整体）表达，不再混淆。
             weights_ready: weights,
             env_id: None,
             env_label: None,

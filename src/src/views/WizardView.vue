@@ -28,6 +28,7 @@ import {
   Smartphone,
   Upload,
   X,
+  XCircle,
 } from "lucide-vue-next";
 import { PLATFORMS, useAppStore, type Platform } from "@/stores/app";
 import {
@@ -925,6 +926,50 @@ void loadEngineCode();
                   <Badge :variant="offlinePreviewReady ? 'success' : 'secondary'">
                     {{ offlinePreviewReady ? "可试听" : "试听暂不可用" }}
                   </Badge>
+                </div>
+
+                <!--
+                  真实环境状态行（v4.10 新增）。
+                  为什么需要：此前只显示"试听暂不可用"，用户看到会困惑
+                  "我的权重明明装了，为什么这里说不行？" ——
+                  其实"权重就绪"与"试听可用"是**两件事**，
+                  必须把已就绪的部分明确列出来，否则用户无法判断自己的安装有没有被读到。
+                -->
+                <div class="space-y-1 rounded-[var(--radius-control)] border border-border bg-surface-secondary px-3 py-2">
+                  <div class="text-2xs font-medium text-muted-foreground">本机环境检测结果</div>
+                  <div class="flex flex-wrap gap-x-4 gap-y-1">
+                    <span class="flex items-center gap-1 text-2xs">
+                      <component
+                        :is="store.engineEnvStatus.weights_ready ? CheckCircle2 : XCircle"
+                        :class="
+                          cn(
+                            'size-3 shrink-0',
+                            store.engineEnvStatus.weights_ready ? 'text-success' : 'text-faint-foreground',
+                          )
+                        "
+                      />
+                      <span :class="store.engineEnvStatus.weights_ready ? 'text-success' : 'text-muted-foreground'">
+                        模型权重{{ store.engineEnvStatus.weights_ready ? "已就绪" : "未就绪" }}
+                      </span>
+                    </span>
+                    <span class="flex items-center gap-1 text-2xs">
+                      <component
+                        :is="offlinePreviewReady ? CheckCircle2 : XCircle"
+                        :class="cn('size-3 shrink-0', offlinePreviewReady ? 'text-success' : 'text-faint-foreground')"
+                      />
+                      <span :class="offlinePreviewReady ? 'text-success' : 'text-muted-foreground'">
+                        试听运行环境{{ offlinePreviewReady ? "已就绪" : "未接入" }}
+                      </span>
+                    </span>
+                  </div>
+                  <!-- 权重目录（让用户能对上自己在设置页看到的那份） -->
+                  <div
+                    v-if="store.engineEnvStatus.weights_dir"
+                    class="break-all font-mono text-2xs text-faint-foreground"
+                    :title="store.engineEnvStatus.weights_dir"
+                  >
+                    权重目录：{{ store.engineEnvStatus.weights_dir }}
+                  </div>
                 </div>
 
                 <!--
