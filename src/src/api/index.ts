@@ -790,6 +790,11 @@ export async function synthesizeTts(
   );
 }
 
+/** 取消正在进行的合成试听（后端终止子进程；调用方会收到"已取消"错误） */
+export async function cancelSynthTts(): Promise<void> {
+  await call<null>("cancel_synth_tts", undefined, null);
+}
+
 /** 读取数据目录内的文件字节（供播放试听；仅允许数据目录内的文件） */
 export function fetchDataFileBytes(path: string): Promise<number[]> {
   return callStrict<number[]>("read_data_file_bytes", { path }, []);

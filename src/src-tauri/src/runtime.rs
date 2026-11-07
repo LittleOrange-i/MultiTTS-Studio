@@ -560,7 +560,7 @@ pub fn status(engine_id: &str) -> EngineEnvStatus {
         // 2026-11-07 实测：旧版安装器把 GPU 机器静默装成了 CPU 版 torch
         // （无版本 pin，PyPI 高版本 CPU 轮子胜出）。合成能用但慢数倍，
         // 这里如实提示，一键修复走「安装 / 补齐」（torch 对齐已独立于依赖清单）。
-        "运行时就绪；但 PyTorch 未按 GPU 规格安装（旧版安装器可能装成了 CPU 版），推理明显偏慢 —— 点「安装 / 补齐」换成 GPU 版（约 2.5GB）".to_string()
+        "运行时就绪；但 PyTorch 未按 GPU 规格安装（旧版安装器可能装成了 CPU 版），推理明显偏慢 —— 点「安装 / 补齐」换成 GPU 版（约 3.2GB）".to_string()
     } else {
         "引擎已就绪，可以开始合成试听".to_string()
     };
@@ -957,12 +957,66 @@ fn install_pytorch(
         return run_uv(&args, cancel, on_event);
     }
 
-    // GPU：cu128。阿里云镜像的 flat 目录用 --find-links 接入（本地版本号 +cu128
-    // 会胜过 PyPI 的同版本 CPU 轮子）；镜像失败时回退官方 cu128 索引。
+    // GPU：优先由应用**自己直拉轮子文件**（字节级真实进度 + 断点续传），
+    // uv 只做本地安装与小依赖。
+    //
+    // ## 为什么不让 uv 下载（2026-11-07 用户实测）
+    //
+    // uv 在管道（非 TTY）模式下只在**每个包完成时**输出一行 `Downloaded x`，
+    // 中间没有任何增量 —— 3.2GB 的 torch 下载期间，完成式统计的进度条永远
+    // 停在"已完成项之和"（实测：网速正常，UI 卡在 4.5MiB / 3.2GiB 数十分钟）。
+    // 自己下载才能把每个字节的变化如实推给 UI。
     let _ = on_event.send(RuntimeEvent::Stage {
         stage: "torch".into(),
-        message: "正在安装 CUDA 版 PyTorch（阿里云镜像，约 2.5GB，可随时取消）…".into(),
+        message: "正在下载 GPU 版 PyTorch（约 3.2GB，实时字节进度，可随时取消）…".into(),
     });
+    let wheels = match download_gpu_wheels(cancel, on_event) {
+        Ok(w) => w,
+        Err(e) => {
+            if e.contains("已取消") {
+                return Err(e);
+            }
+            let _ = on_event.send(RuntimeEvent::Log {
+                line: format!("轮子直拉不可用（{e}），回退 uv 直装（下载期间进度按包完成计）…"),
+            });
+            return install_pytorch_via_uv(python_arg, cancel, on_event);
+        }
+    };
+
+    // 本地安装：**关掉进度事件** —— 轮子已在本地，这一步只装几秒的小依赖；
+    // 若放行它的小总量进度，总进度条会从 ~100% 跳回 0% 再瞬间冲满（读作回退）。
+    let _ = on_event.send(RuntimeEvent::Stage {
+        stage: "torch".into(),
+        message: "轮子已就绪，正在安装 GPU 版 PyTorch…".into(),
+    });
+    let mut args: Vec<&str> = vec!["pip", "install", "--python", python_arg, "--index-url", PYPI_MIRROR];
+    let wheel_strs: Vec<String> = wheels
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    let wheel_refs: Vec<&str> = wheel_strs.iter().map(String::as_str).collect();
+    args.extend(wheel_refs);
+    match run_uv_with(&args, cancel, on_event, false) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if e.contains("已取消") {
+                return Err(e);
+            }
+            let _ = on_event.send(RuntimeEvent::Log {
+                line: format!("本地安装失败（{e}），回退 uv 直装…"),
+            });
+            install_pytorch_via_uv(python_arg, cancel, on_event)
+        }
+    }
+}
+
+/// GPU 路径的兜底：让 uv 自己下载（`--find-links` 阿里云 flat 目录 + 官方 cu128 索引）。
+/// 进度是**完成式**的（uv 管道模式无增量输出），只在轮子直拉链路失败时使用。
+fn install_pytorch_via_uv(
+    python_arg: &str,
+    cancel: &AtomicBool,
+    on_event: &Channel<RuntimeEvent>,
+) -> Result<(), String> {
     let mut mirror_args: Vec<&str> = vec![
         "pip",
         "install",
@@ -1004,6 +1058,252 @@ fn install_pytorch(
              可在「设置 → 网络」里配置代理后重试"
         )),
     }
+}
+
+/// GPU 版 torch / torchaudio 轮子文件名（cp310 win_amd64，与 EnvSpec 的 Python 3.10 对应）。
+/// 官方 wheel 命名带本地版本号 `+cu128`，URL 里 `+` 必须编码为 `%2B`。
+const TORCH_WHEEL_FILE: &str = "torch-2.8.0+cu128-cp310-cp310-win_amd64.whl";
+const TORCHAUDIO_WHEEL_FILE: &str = "torchaudio-2.8.0+cu128-cp310-cp310-win_amd64.whl";
+
+/// GPU 版 PyTorch 轮子的本地缓存目录（`runtimes/torch-wheels`）。
+/// 保留**已完整下载**的轮子：重装环境时秒级就绪，2.6GB 不重复下载。
+fn torch_wheels_dir() -> PathBuf {
+    runtimes_root().join("torch-wheels")
+}
+
+/// 直拉 GPU 版 torch / torchaudio 轮子（阿里云镜像 → 官方源逐个尝试）。
+/// 返回本地 wheel 路径。取消时**保留半成品**，下次从断点续传。
+fn download_gpu_wheels(
+    cancel: &AtomicBool,
+    on_event: &Channel<RuntimeEvent>,
+) -> Result<Vec<PathBuf>, String> {
+    let dir = torch_wheels_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建轮子缓存目录失败：{e}"))?;
+    let files = [TORCH_WHEEL_FILE, TORCHAUDIO_WHEEL_FILE];
+    let sources = [TORCH_MIRROR_ALIYUN, TORCH_INDEX_OFFICIAL];
+    let mut last_err = String::new();
+    for base in sources {
+        match download_wheels_from(base, &files, &dir, cancel, on_event) {
+            Ok(paths) => return Ok(paths),
+            Err(e) => {
+                if e.contains("已取消") {
+                    return Err(e);
+                }
+                last_err = e;
+                let _ = on_event.send(RuntimeEvent::Log {
+                    line: format!("轮子下载源不可用（{last_err}），尝试备用源…"),
+                });
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// 从单个源拉齐全部轮子。总量来自 HEAD 探测；探测不到时进度退化为不确定态
+/// （仍是真实下载，只是 UI 无法给确定百分比）。
+fn download_wheels_from(
+    base: &str,
+    files: &[&str],
+    dir: &Path,
+    cancel: &AtomicBool,
+    on_event: &Channel<RuntimeEvent>,
+) -> Result<Vec<PathBuf>, String> {
+    // setup_env 运行在阻塞线程池：用 block_on 驱动异步下载器
+    tauri::async_runtime::block_on(async {
+        let client = http_client()?;
+        let mut sizes: Vec<Option<u64>> = Vec::with_capacity(files.len());
+        for file in files {
+            sizes.push(head_content_length(&client, &wheel_url(base, file)).await);
+        }
+        let total: u64 = sizes.iter().flatten().sum();
+        let total_known = sizes.iter().all(|s| s.is_some()) && total > 0;
+
+        let mut done_before: u64 = 0;
+        let mut paths = Vec::with_capacity(files.len());
+        for (idx, file) in files.iter().enumerate() {
+            let url = wheel_url(base, file);
+            let dest = dir.join(file);
+            let expected = sizes[idx];
+            let pkg = file.split('-').next().unwrap_or(file).to_string();
+            // 已缓存且大小吻合 → 秒过（重装/重试场景）
+            if let Some(expect) = expected {
+                if let Ok(meta) = std::fs::metadata(&dest) {
+                    if meta.len() == expect {
+                        done_before += expect;
+                        emit_wheel_progress(on_event, done_before, total, total_known);
+                        let _ = on_event.send(RuntimeEvent::Log {
+                            line: format!(" Downloaded {pkg}"),
+                        });
+                        paths.push(dest);
+                        continue;
+                    }
+                }
+            }
+            let size_text = expected
+                .map(human_size)
+                .unwrap_or_else(|| "体积未知".to_string());
+            // 合成 uv 风格的日志行：InstallTaskList 的单项列表据此归约出
+            // "torch 2.6GiB 下载中 → 已下载"，与 uv 直装路径的呈现保持一致
+            let _ = on_event.send(RuntimeEvent::Log {
+                line: format!("Downloading {pkg} ({size_text})"),
+            });
+            let written = download_wheel_resume(
+                &client,
+                &url,
+                &dest,
+                expected,
+                done_before,
+                total,
+                total_known,
+                cancel,
+                on_event,
+            )
+            .await
+            .map_err(|e| format!("{pkg}：{e}"))?;
+            done_before += written;
+            let _ = on_event.send(RuntimeEvent::Log {
+                line: format!(" Downloaded {pkg}"),
+            });
+            paths.push(dest);
+        }
+        Ok(paths)
+    })
+}
+
+/// wheel 文件的下载 URL：flat 镜像目录 + `+`→`%2B` 编码
+fn wheel_url(base: &str, file: &str) -> String {
+    format!("{}/{}", base.trim_end_matches('/'), file.replace('+', "%2B"))
+}
+
+/// HEAD 探测文件大小（拿不到返回 None，进度退化为不确定态而不是编数）
+async fn head_content_length(client: &reqwest::Client, url: &str) -> Option<u64> {
+    let resp = client.head(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.content_length()
+}
+
+/// 把当前累计字节推给 UI（仅总量已知时；未知的总量交给前端的不确定态）
+fn emit_wheel_progress(on_event: &Channel<RuntimeEvent>, downloaded: u64, total: u64, known: bool) {
+    if known && total > 0 {
+        let percent = ((downloaded as f64 / total as f64) * 100.0).min(100.0) as f32;
+        let _ = on_event.send(RuntimeEvent::Progress {
+            downloaded,
+            total,
+            percent,
+            source: "deps",
+        });
+    }
+}
+
+/// 字节 → uv 风格体积文本（"2.6GiB"，与 installLog.ts 的解析口径一致）
+fn human_size(bytes: u64) -> String {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < units.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    format!("{:.1}{}", v, units[i])
+}
+
+/// 下载单个轮子：**断点续传**（半成品保留，取消不丢进度）+ 字节级 Progress。
+///
+/// `done_before` 是同批前几个文件的已完成字节，用于跨文件的全局进度；
+/// 期望大小已知时在收尾做完整性校验（续传拼接错误在这里暴露）。
+/// 推送节流：每 8MiB 一次，避免每个网络 chunk 都打一个事件。
+#[allow(clippy::too_many_arguments)]
+async fn download_wheel_resume(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    expected: Option<u64>,
+    done_before: u64,
+    total: u64,
+    total_known: bool,
+    cancel: &AtomicBool,
+    on_event: &Channel<RuntimeEvent>,
+) -> Result<u64, String> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut start = tokio::fs::metadata(dest)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if Some(start) == expected && start > 0 {
+        return Ok(start);
+    }
+
+    let mut req = client.get(url);
+    if start > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={start}-"));
+    }
+    let mut resp = req.send().await.map_err(|e| format!("请求失败：{e}"))?;
+    if !resp.status().is_success() {
+        // 416 = 半成品比服务端文件还长（换源后内容变了等）：清掉重来
+        if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            let _ = tokio::fs::remove_file(dest).await;
+            start = 0;
+            resp = client
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| format!("请求失败：{e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("HTTP {}", resp.status().as_u16()));
+            }
+        } else {
+            return Err(format!("HTTP {}", resp.status().as_u16()));
+        }
+    }
+    // 206 = 续传成功（追加写）；200 = 服务端不支持 Range，重头写
+    let append = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && start > 0;
+    if !append {
+        start = 0;
+    }
+    let mut file = if append {
+        tokio::fs::OpenOptions::new().append(true).open(dest).await
+    } else {
+        tokio::fs::File::create(dest).await
+    }
+    .map_err(|e| format!("创建文件失败：{e}"))?;
+
+    let mut written = start;
+    let mut last_emitted = done_before + start;
+    if total_known {
+        emit_wheel_progress(on_event, last_emitted, total, true);
+    }
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("传输中断：{e}"))? {
+        if cancel.load(Ordering::Relaxed) {
+            // **保留半成品**：这是显式缓存目录，下次从断点继续（区别于临时目录）
+            file.flush().await.ok();
+            return Err("已取消".into());
+        }
+        file.write_all(&chunk).await.map_err(|e| format!("写入失败：{e}"))?;
+        written += chunk.len() as u64;
+        if total_known {
+            let abs = done_before + written;
+            if abs.saturating_sub(last_emitted) >= 8 * 1024 * 1024 {
+                last_emitted = abs;
+                emit_wheel_progress(on_event, abs, total, true);
+            }
+        }
+    }
+    file.flush().await.map_err(|e| format!("写入失败：{e}"))?;
+    // 完整性校验：期望大小已知时必须吻合（断点拼接错误在此暴露）
+    if let Some(expect) = expected {
+        if written != expect {
+            return Err(format!(
+                "下载不完整（{} / {}），重试将从断点续传",
+                human_size(written),
+                human_size(expect)
+            ));
+        }
+    }
+    emit_wheel_progress(on_event, done_before + written, total, total_known);
+    Ok(written)
 }
 
 // ============================================================
@@ -1157,6 +1457,20 @@ fn run_uv(
     cancel: &AtomicBool,
     on_event: &Channel<RuntimeEvent>,
 ) -> Result<(), String> {
+    run_uv_with(args, cancel, on_event, true)
+}
+
+/// [`run_uv`] 的可调变体：`emit_progress = false` 时只回传日志、不发进度事件。
+///
+/// 用途：GPU 轮子由应用自己下载（字节级进度）之后的**本地安装**步骤 ——
+/// 轮子已在本地，uv 只装几秒的小依赖；若放行它的小总量进度，总进度条会从
+/// ~100% 跳回 0% 再瞬间冲满，读作"进度回退"。
+fn run_uv_with(
+    args: &[&str],
+    cancel: &AtomicBool,
+    on_event: &Channel<RuntimeEvent>,
+    emit_progress: bool,
+) -> Result<(), String> {
     let mut cmd = Command::new(uv_exe());
     cmd.args(args);
     apply_uv_env(&mut cmd);
@@ -1218,7 +1532,9 @@ fn run_uv(
         std::thread::spawn(move || {
             use std::io::BufRead;
             for line in std::io::BufReader::new(s).lines().map_while(Result::ok) {
-                feed_progress(&tally_out, &line, &ev_out);
+                if emit_progress {
+                    feed_progress(&tally_out, &line, &ev_out);
+                }
                 let _ = ev_out.send(RuntimeEvent::Log { line });
             }
         })
@@ -1231,7 +1547,9 @@ fn run_uv(
             use std::io::BufRead;
             for line in std::io::BufReader::new(s).lines().map_while(Result::ok) {
                 // uv 的进度行实际走 stderr（见上方说明）
-                feed_progress(&tally_err, &line, &ev_err);
+                if emit_progress {
+                    feed_progress(&tally_err, &line, &ev_err);
+                }
                 let _ = ev_err.send(RuntimeEvent::Log { line });
             }
         })
@@ -1688,6 +2006,25 @@ fn looks_like_complete_wav(path: &Path) -> bool {
     riff_size + 8 == len
 }
 
+/// 取消标记：取消命令置位后，由合成任务终止子进程并以"已取消"收尾
+static SYNTH_CANCEL: AtomicBool = AtomicBool::new(false);
+/// 当前合成子进程句柄（仅在合成进行期间非空；取消命令据此终止进程）
+static SYNTH_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
+
+/// 终止当前合成试听（幂等：没有进行中的合成时是空操作）。
+///
+/// IndexTTS 单句推理在 CPU 上要一两分钟、GPU 上也要数十秒且**没有百分比进度**
+/// —— 没有取消按钮的长等待等于死等。kill 是异步生效的：合成任务的轮询循环
+/// 会在最多 200ms 后观察到进程退出并收尾（日志落盘、闸门释放）。
+pub fn cancel_synth() {
+    SYNTH_CANCEL.store(true, Ordering::SeqCst);
+    if let Ok(mut guard) = SYNTH_CHILD.lock() {
+        if let Some(child) = guard.as_mut() {
+            let _ = child.kill();
+        }
+    }
+}
+
 pub async fn synthesize(
     engine_id: &str,
     ref_audio: String,
@@ -1781,6 +2118,8 @@ pub async fn synthesize(
     if SYNTH_RUNNING.swap(true, Ordering::SeqCst) {
         return Err("已有合成任务正在进行（显存只够同时跑一个），请等它完成后再试".into());
     }
+    // 清掉上一次的取消标记（闸门保证同一时刻只有一个合成任务）
+    SYNTH_CANCEL.store(false, Ordering::SeqCst);
     // 进度事件用克隆副本进阻塞线程，外层保留一份用于最终 Done 事件
     let log_ev = on_event.clone();
     // 完整日志落盘：UI 只能滚动看尾部，且异常退出时最后一段可能没有换行符
@@ -1818,7 +2157,57 @@ pub async fn synthesize(
             })
         });
 
-        let status = child.wait().map_err(|e| format!("等待合成进程失败：{e}"))?;
+        // 登记句柄供「取消」终止；登记前若已收到取消（竞态），直接终止并返回
+        if SYNTH_CANCEL.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("已取消".into());
+        }
+        if let Ok(mut guard) = SYNTH_CHILD.lock() {
+            *guard = Some(child);
+        } else {
+            return Err("合成任务表已损坏".into());
+        }
+
+        // 轮询等待（**不持锁**）：取消命令需要短暂拿锁来 kill 子进程。
+        // IndexTTS 不输出百分比进度，等待期间每 200ms 查一次取消标记，
+        // kill 生效后最多 200ms 就能收尾（日志落盘、闸门释放）。
+        enum Poll {
+            Exited(std::process::ExitStatus),
+            Running,
+            Lost,
+        }
+        let status = loop {
+            if SYNTH_CANCEL.load(Ordering::SeqCst) {
+                if let Ok(mut guard) = SYNTH_CHILD.lock() {
+                    if let Some(c) = guard.as_mut() {
+                        let _ = c.kill(); // 幂等：已退出再 kill 会报错，忽略
+                    }
+                }
+            }
+            let poll = match SYNTH_CHILD.lock() {
+                Ok(mut guard) => match guard.as_mut() {
+                    Some(c) => match c.try_wait() {
+                        Ok(Some(st)) => Poll::Exited(st),
+                        Ok(None) => Poll::Running,
+                        Err(_) => Poll::Running,
+                    },
+                    None => Poll::Lost,
+                },
+                // 锁被取消命令短暂持有：当作仍在运行，下一轮再查
+                Err(_) => Poll::Running,
+            };
+            match poll {
+                Poll::Exited(st) => break Ok(st),
+                Poll::Lost => break Err("合成进程句柄丢失".to_string()),
+                Poll::Running => std::thread::sleep(std::time::Duration::from_millis(200)),
+            }
+        };
+        let status = match status {
+            Ok(st) => st,
+            Err(e) => return Err(e),
+        };
+        let _ = SYNTH_CHILD.lock().map(|mut guard| *guard = None);
         let out_lines = h1.and_then(|h| h.join().ok()).unwrap_or_default();
         let err_lines = h2.and_then(|h| h.join().ok()).unwrap_or_default();
 
@@ -1834,6 +2223,11 @@ pub async fn synthesize(
 
         let elapsed = started.elapsed().as_millis() as u64;
         if !status.success() {
+            // 用户主动取消：如实返回，不要把被杀进程当"合成失败"吓人，
+            // 也不能让下面的产物兜底把半截 wav 当成功
+            if SYNTH_CANCEL.load(Ordering::SeqCst) {
+                return Err("已取消".into());
+            }
             // 2026-11-07 实测：IndexTTS-2.5 合成**成功之后**，Python 解释器收尾阶段
             // （Py_FinalizeEx）可能失败 → 退出码 120、无 traceback，且 stdout 缓冲里
             // 最后几行（"wav saved"/"[mt] done"）被整体丢弃。这种情况下判断成败的
@@ -2146,6 +2540,22 @@ mod tests {
             py_assign_string(tricky, "cuda").as_deref(),
             Some("12.8")
         );
+    }
+
+    #[test]
+    fn wheel_url_and_human_size_match_real_mirror() {
+        // URL：flat 目录 + 官方命名里的 `+cu128` 必须编码为 %2B
+        assert_eq!(
+            wheel_url(
+                "https://mirrors.aliyun.com/pytorch-wheels/cu128/",
+                TORCH_WHEEL_FILE
+            ),
+            "https://mirrors.aliyun.com/pytorch-wheels/cu128/torch-2.8.0%2Bcu128-cp310-cp310-win_amd64.whl"
+        );
+        // 体积文本与真实轮子大小对齐（实测：torch 3,461,427,674 B / torchaudio 4,672,929 B），
+        // 且能被前端 installLog.ts 的 `([\d.]+)[A-Za-z]+` 规则解析
+        assert_eq!(human_size(3_461_427_674), "3.2GiB");
+        assert_eq!(human_size(4_672_929), "4.5MiB");
     }
 
     #[test]

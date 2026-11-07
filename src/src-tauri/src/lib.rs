@@ -363,6 +363,13 @@ async fn synthesize_tts(
     runtime::synthesize(&engine_id, ref_audio, text, on_event).await
 }
 
+/// 取消正在进行的合成试听（终止子进程；事件流以"已取消"错误收尾）。
+/// IndexTTS 单句推理没有百分比进度，长等待必须能中断。
+#[tauri::command]
+fn cancel_synth_tts() {
+    runtime::cancel_synth();
+}
+
 /// 从素材库移除一个素材（真实删除文件，供向导"移除"与素材库页共用）。
 #[tauri::command]
 async fn remove_material(id: String) -> Result<Vec<MaterialItem>, String> {
@@ -578,6 +585,7 @@ pub fn run() {
             install_engine_env,
             cancel_engine_env_install,
             synthesize_tts,
+            cancel_synth_tts,
             read_data_file_bytes,
             pack_offline_package,
             cancel_offline_pack,

@@ -32,6 +32,7 @@ import { PLATFORMS, useAppStore, type Platform } from "@/stores/app";
 import {
   buildVoiceModel,
   cancelOfflinePack,
+  cancelSynthTts,
   cancelVoiceBuild,
   fetchDataFileBytes,
   fetchSherpaEngineCode,
@@ -342,15 +343,75 @@ watch(
   },
 );
 
-/** 执行试听合成：真实子进程 → 读取产物字节 → Blob 播放（不做假进度） */
+// ── 合成过程的读秒与阶段状态 ──
+// IndexTTS 不输出百分比进度（自回归生成没有总步数可预知），
+// 所以诚实的呈现是：读秒 + 从日志推断的阶段 + 可随时取消。
+const synthElapsed = ref(0);
+let synthTimer: ReturnType<typeof setInterval> | null = null;
+
+/** 读秒显示（mm:ss） */
+const synthElapsedText = computed(() => {
+  const s = synthElapsed.value;
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+});
+
+/** 阶段状态：从最近的日志行推断（权重加载 / 推理 / 保存） */
+const synthPhase = computed(() => {
+  const lines = synthLogs.value;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const l = lines[i];
+    if (l.includes("starting inference")) return "推理中（自回归生成，文本越长越久）…";
+    if (l.includes("wav file saved") || l.includes("[mt] done")) return "保存音频…";
+    if (/restored|Loading weights|Removing weight norm|cfm loaded|length_regulator|bigvgan/.test(l))
+      return "加载模型权重…";
+  }
+  return "启动引擎…";
+});
+
+/** 本次合成实际使用的设备：来自子进程 [mt] 诊断行（比环境状态更实时） */
+const synthDevice = ref<{ torch: string; cuda: string | null; device: string } | null>(null);
+
+/** 展示用的设备信息：优先本次运行的实测值，否则用环境状态的文件检测结果 */
+const activeTorch = computed(() => {
+  if (synthDevice.value) {
+    return { version: synthDevice.value.torch, cuda: synthDevice.value.cuda };
+  }
+  return previewEnv.value?.torch ?? null;
+});
+
+/** 本机是否有 NVIDIA 独显（决定"CPU 构建"是否算装错了需要提示修复） */
+const hasNvidiaGpu = computed(() =>
+  store.hardwareReady
+    ? store.hardware.gpus.some((g) => /nvidia/i.test(`${g.vendor} ${g.name}`))
+    : false,
+);
+
+/** 用户是否点了取消（用于把"已取消"从红色报错里区分出来） */
+const synthCancelled = ref(false);
+
+/** 执行试听合成：真实子进程 → 读取产物字节 → Blob 播放（读秒 + 阶段状态，可取消） */
 async function runSynth() {
   synthesizing.value = true;
   synthError.value = "";
+  synthCancelled.value = false;
   synthLogs.value = [];
   synthOutPath.value = "";
+  synthDevice.value = null;
+  synthElapsed.value = 0;
+  synthTimer = setInterval(() => {
+    synthElapsed.value += 1;
+  }, 1000);
   try {
     const res = await synthesizeTts("index", refAudio.value, synthText.value, (e) => {
       if (e.kind === "log") {
+        const m = e.line.match(/^\[mt\] torch=(\S+) cuda=(\S+) device=(\S+)/);
+        if (m) {
+          synthDevice.value = {
+            torch: m[1],
+            cuda: m[2] === "None" ? null : m[2],
+            device: m[3],
+          };
+        }
         synthLogs.value.push(e.line);
         if (synthLogs.value.length > 200) synthLogs.value.shift();
       } else if (e.kind === "done") {
@@ -365,11 +426,40 @@ async function runSynth() {
     audioUrl.value = URL.createObjectURL(blob);
     toast.success(`试听合成完成，耗时 ${(res.elapsed_ms / 1000).toFixed(1)} 秒`);
   } catch (err) {
-    synthError.value = err instanceof Error ? err.message : String(err);
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes("已取消")) {
+      synthCancelled.value = true;
+      synthError.value = "";
+    } else {
+      synthError.value = msg;
+    }
   } finally {
+    if (synthTimer) {
+      clearInterval(synthTimer);
+      synthTimer = null;
+    }
     synthesizing.value = false;
   }
 }
+
+/** 取消当前合成（后端终止子进程，事件流以"已取消"收尾） */
+async function cancelSynth() {
+  if (!synthesizing.value) return;
+  try {
+    await cancelSynthTts();
+  } catch {
+    // 后端没有进行中的合成等情况下忽略；UI 状态由事件流收尾
+  }
+}
+
+onUnmounted(() => {
+  // 离开向导页时若仍在合成：终止子进程 —— 否则它会占着互斥闸门，
+  // 让下次合成报"已有合成任务正在进行"
+  if (synthesizing.value) {
+    void cancelSynthTts();
+  }
+  if (synthTimer) clearInterval(synthTimer);
+});
 
 /** 试听是否满意（决定是否允许进入下一步） */
 const previewAccepted = ref(false);
@@ -1000,9 +1090,43 @@ void loadEngineCode();
               <div class="space-y-3">
                 <div class="flex items-center justify-between gap-2">
                   <div class="text-sm font-semibold text-foreground">试听预览（IndexTTS 本地合成）</div>
-                  <Badge :variant="previewReady ? 'success' : 'secondary'">
-                    {{ previewReady ? "可试听" : "试听暂不可用" }}
-                  </Badge>
+                  <div class="flex items-center gap-1.5">
+                    <!-- 实际使用的 PyTorch 构建：GPU/CPU 一眼可见（本次运行实测优先） -->
+                    <Badge
+                      v-if="activeTorch"
+                      :variant="activeTorch.cuda ? 'success' : 'warning'"
+                      :title="
+                        activeTorch.cuda
+                          ? `PyTorch ${activeTorch.version}（CUDA ${activeTorch.cuda} 构建，推理走独立显卡）`
+                          : `PyTorch ${activeTorch.version}（CPU 构建：有独显的机器上推理慢数倍）`
+                      "
+                    >
+                      {{
+                        activeTorch.cuda
+                          ? `GPU · CUDA ${activeTorch.cuda}`
+                          : "CPU 模式（慢）"
+                      }}
+                    </Badge>
+                    <Badge :variant="previewReady ? 'success' : 'secondary'">
+                      {{ previewReady ? "可试听" : "试听暂不可用" }}
+                    </Badge>
+                  </div>
+                </div>
+
+                <!-- 有独立显卡但装的是 CPU 版 torch：这是"试听特别慢"的根因，给出直达修复 -->
+                <div
+                  v-if="previewReady && activeTorch && !activeTorch.cuda && hasNvidiaGpu"
+                  class="space-y-2 rounded-[var(--radius-control)] border border-warning-line bg-warning-soft px-3 py-2"
+                >
+                  <p class="text-2xs text-warning">
+                    当前 PyTorch 是 <strong>CPU 构建（{{ activeTorch.version }}）</strong>：
+                    合成不会用到你的独立显卡，速度慢数倍。
+                    到设置页对「PyTorch TTS 环境」点「补齐 / 重新安装」换 GPU 版（约 3.2GB），
+                    装完回来重试，徽标会变成 GPU · CUDA。
+                  </p>
+                  <Button size="sm" variant="outline" @click="router.push('/settings')">
+                    <Download class="size-3.5" /> 去补齐 GPU 版
+                  </Button>
                 </div>
 
                 <!-- 试听环境未就绪：如实说明，并且**不阻断**后续步骤 -->
@@ -1067,12 +1191,27 @@ void loadEngineCode();
                   <Button size="sm" :disabled="!canSynth" @click="runSynth">
                     <Play class="size-3.5" /> {{ synthesizing ? "合成中…" : "开始试听" }}
                   </Button>
-                  <span v-if="synthesizing" class="text-2xs text-muted-foreground">
+                  <!-- 合成期间可取消：IndexTTS 没有百分比进度，死等不可接受 -->
+                  <Button v-if="synthesizing" size="sm" variant="outline" @click="cancelSynth">
+                    <X class="size-3.5" /> 取消
+                  </Button>
+                  <!-- 读秒 + 阶段状态：合成期间唯一的"活着"信号 -->
+                  <span
+                    v-if="synthesizing"
+                    class="flex items-center gap-2 text-2xs text-muted-foreground"
+                  >
+                    <span class="font-mono text-foreground">{{ synthElapsedText }}</span>
+                    <span>{{ synthPhase }}</span>
+                  </span>
+                  <span v-else class="text-2xs text-muted-foreground">
                     首次合成要加载模型（约 10~60 秒）
                   </span>
                 </div>
 
                 <p v-if="synthError" class="text-2xs text-destructive">{{ synthError }}</p>
+                <p v-if="synthCancelled" class="text-2xs text-muted-foreground">
+                  已取消本次合成。
+                </p>
 
                 <!--
                   完整日志（可滚动、自动跟随底部）。
