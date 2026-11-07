@@ -21,7 +21,7 @@ import { LineChart, Activity, Cpu, HardDrive, PlayCircle } from "lucide-vue-next
 
 /** §4.3 训练监控页（v2.0）
  *
- * **诚实原则**：训练尚未实现（依赖 aggregator_svc，见完成度评估 P0-B）。
+ * **诚实原则**：训练尚未实现（GSV 训练链路接入计划见 docs/开发文档-未实现功能与开发计划.md §3）。
  * 因此本页不伪造训练进度/loss 曲线，而是在无训练时展示真实前置条件
  * （引擎是否已安装），并把右栏资源占用改为**真实** CPU/内存/磁盘采样。 */
 const store = useAppStore();
@@ -110,7 +110,7 @@ const stages = ref<{ name: string; progress: number; status: string; eta: string
           </div>
 
           <p class="text-xs text-muted-foreground">
-            训练功能依赖推理引擎与聚合网关（尚在开发中，见《完成度评估》P0-B）。当前可先完成前置准备。
+            训练功能（GSV 少样本微调链路）尚在开发中（计划见 docs/开发文档）。当前可先完成前置准备。
           </p>
 
           <!-- 真实前置条件清单 -->
@@ -141,7 +141,7 @@ const stages = ref<{ name: string; progress: number; status: string; eta: string
           </dl>
 
           <div class="flex gap-2 border-t border-border-subtle pt-3">
-            <Button size="sm" @click="router.push('/wizard/offline')">
+            <Button size="sm" @click="router.push('/wizard/index')">
               <PlayCircle class="size-3.5" /> 去走制作向导
             </Button>
             <Button size="sm" variant="outline" @click="router.push('/settings')">

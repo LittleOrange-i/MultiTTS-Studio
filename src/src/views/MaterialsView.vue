@@ -11,9 +11,10 @@ defineOptions({ name: "materials" });
 
 import { computed, ref, watch, onMounted, nextTick } from "vue";
 import { toast } from "vue-sonner";
-import { Search, FolderOpen, FileAudio2, RefreshCw } from "lucide-vue-next";
+import { Search, FolderOpen, FileAudio2, RefreshCw, Upload } from "lucide-vue-next";
 import { useAppStore } from "@/stores/app";
-import { formatBytes, formatDuration, type MaterialItem } from "@/api";
+import { formatBytes, formatDuration, isTauri, type MaterialItem } from "@/api";
+import { MEDIA_EXTENSIONS, pickFiles } from "@/api/dialog";
 import Input from "@/components/ui/Input.vue";
 import Button from "@/components/ui/Button.vue";
 import Badge from "@/components/ui/Badge.vue";
@@ -62,15 +63,61 @@ const filtered = computed(() => {
   );
 });
 
-/** 状态元数据（基于真实体检结论） */
-const healthMeta: Record<string, { label: string; variant: "success" | "warning" | "destructive" }> = {
+/** 状态元数据（基于真实体检结论；unknown = 工具缺失/元数据缺失，**不是文件坏了**） */
+const healthMeta: Record<
+  string,
+  { label: string; variant: "success" | "warning" | "destructive" | "secondary" }
+> = {
   ok: { label: "可读取", variant: "success" },
   long: { label: "时长偏长", variant: "warning" },
   unreadable: { label: "无法解析", variant: "destructive" },
+  unknown: { label: "未检测", variant: "secondary" },
 };
 
 function healthOf(h: string) {
   return healthMeta[h] ?? { label: h, variant: "secondary" as const };
+}
+
+/**
+ * 添加素材（真实复制落盘）。
+ *
+ * ## 为什么要有这个按钮
+ *
+ * 此前素材库页只有「重新扫描」，导入素材只能回向导拖拽 ——
+ * 用户想单独补一段素材却找不到入口。后端 `import_material` 早已实现，
+ * 纯属前端没跟上（2026-11-07 前后端对齐修复）。
+ */
+const importing = ref(false);
+/** 原生对话框弹出前有平台级延迟，`picking` 提供点击瞬间的按钮反馈 */
+const picking = ref(false);
+async function addMaterials() {
+  if (!isTauri()) {
+    toast.error("仅在桌面应用中可添加素材");
+    return;
+  }
+  if (picking.value || importing.value) return;
+  picking.value = true;
+  let picked: string[] = [];
+  try {
+    picked = await pickFiles(MEDIA_EXTENSIONS, "选择音频/视频");
+  } finally {
+    picking.value = false;
+  }
+  if (!picked.length) return;
+  importing.value = true;
+  try {
+    let okCount = 0;
+    const errors: string[] = [];
+    for (const p of picked) {
+      const err = await store.importMaterialToLibrary(p);
+      if (err) errors.push(`${p.split(/[\\/]/).pop() ?? p}：${err}`);
+      else okCount += 1;
+    }
+    if (okCount > 0) toast.success(`已添加 ${okCount} 个素材`);
+    if (errors.length) toast.error(errors.join("；"));
+  } finally {
+    importing.value = false;
+  }
 }
 
 async function rescan() {
@@ -90,9 +137,15 @@ async function rescan() {
               所有平台的素材资产共用一处 · 自动扫描应用数据目录
             </p>
           </div>
-          <Button variant="outline" :loading="loading" @click="rescan">
-            <RefreshCw class="size-4" /> 重新扫描
-          </Button>
+          <div class="flex items-center gap-2">
+            <Button variant="outline" :loading="importing || picking" @click="addMaterials">
+              <Upload class="size-4" />
+              {{ picking ? "等待选择…" : importing ? "导入中…" : "添加素材" }}
+            </Button>
+            <Button variant="outline" :loading="loading" @click="rescan">
+              <RefreshCw class="size-4" /> 重新扫描
+            </Button>
+          </div>
         </header>
 
         <!-- 工具栏 -->

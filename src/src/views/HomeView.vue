@@ -40,11 +40,12 @@ const voicesLoading = computed(() => store.voicesState === "loading");
       </p>
     </header>
 
-    <!-- 四平台卡（响应式：桌面 2 列 / 移动 1 列） -->
+    <!-- 三大模型平台卡（响应式：桌面 2 列 / 移动 1 列）
+         「离线语音包」已下线（creation:false）—— 离线包在各模型向导内克隆后转译导出 -->
     <section aria-label="平台选择">
       <div class="grid gap-3 sm:grid-cols-2 max-sm:grid-cols-1">
         <div
-          v-for="(p, i) in PLATFORMS"
+          v-for="(p, i) in PLATFORMS.filter((x) => x.creation !== false)"
           :key="p.id"
           class="enter-stagger"
           :style="`--stagger-i: ${i + 1}`"
@@ -96,8 +97,8 @@ const voicesLoading = computed(() => store.voicesState === "loading");
               <span class="text-muted-foreground tnum">
                 {{ formatDuration(m.duration_sec) }} · {{ formatBytes(m.size_bytes) }}
               </span>
-              <Badge :variant="m.health === 'ok' ? 'success' : 'warning'">
-                {{ m.health === "ok" ? "可读取" : m.health === "long" ? "时长偏长" : "无法解析" }}
+              <Badge :variant="m.health === 'ok' ? 'success' : m.health === 'unknown' ? 'secondary' : 'warning'">
+                {{ m.health === "ok" ? "可读取" : m.health === "long" ? "时长偏长" : m.health === "unknown" ? "未检测" : "无法解析" }}
               </Badge>
             </div>
           </button>
@@ -148,7 +149,7 @@ const voicesLoading = computed(() => store.voicesState === "loading");
       >
         <Mic class="size-5 text-faint-foreground" />
         <p class="text-sm text-muted-foreground">还没有音色 —— 走一次向导就能创建</p>
-        <Button variant="outline" size="sm" @click="router.push('/wizard/offline')">
+        <Button variant="outline" size="sm" @click="router.push('/wizard/index')">
           开始创建
         </Button>
       </div>

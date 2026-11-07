@@ -44,7 +44,7 @@ const byPlatform = computed(() =>
       </div>
       <div class="flex items-center gap-2">
         <Badge v-if="!loading" variant="secondary">共 {{ store.voices.length }} 个</Badge>
-        <Button variant="outline" @click="router.push('/wizard/offline')">
+        <Button variant="outline" @click="router.push('/wizard/index')">
           <Plus class="size-3.5" /> 新建
         </Button>
       </div>
@@ -74,7 +74,7 @@ const byPlatform = computed(() =>
       <!-- 新建卡 -->
       <button
         class="flex min-h-[80px] flex-col items-center justify-center gap-1.5 rounded-[var(--radius-card)] border-[1.5px] border-dashed border-border-strong bg-transparent text-muted-foreground transi-feedback hover:border-primary hover:bg-primary-soft hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
-        @click="router.push('/wizard/offline')"
+        @click="router.push('/wizard/index')"
       >
         <Plus class="size-4" />
         <span class="text-xs">新建音色</span>
@@ -94,9 +94,9 @@ const byPlatform = computed(() =>
       </div>
       <p class="text-sm text-muted-foreground">还没有音色资产</p>
       <p class="max-w-sm text-center text-2xs text-faint-foreground">
-        走一次离线语音包向导，或在音色设计平台用一段参考音频/文字描述创建音色。
+        到 GSV / IndexTTS / BreezeTTS 向导里，用一段参考音频（或文字描述）克隆并保存音色。
       </p>
-      <Button size="sm" @click="router.push('/wizard/offline')">
+      <Button size="sm" @click="router.push('/wizard/index')">
         <Plus class="size-3.5" /> 开始创建音色
       </Button>
     </div>

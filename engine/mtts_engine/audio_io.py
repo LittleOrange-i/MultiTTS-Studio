@@ -1,0 +1,155 @@
+"""音频解码、重采样、质检与 VAD 切片。
+
+设计要点：
+- 统一用 ffmpeg 解成 f32le / 单声道，避免引入 pydub 的隐式依赖；
+- 参考音频可能是 48kHz 立体声、VITS 底模是 8kHz，两端必须**同带宽比较**，
+  否则声纹相似度会被高频能量差主导（见 speaker.bandlimit_to）。
+"""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+from .util import find_ffmpeg, run
+
+
+def decode(path: str | Path, sr: int = 16000) -> np.ndarray:
+    """解码任意音频为 float32 单声道波形。"""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"音频不存在：{p}")
+    ffmpeg = find_ffmpeg()
+    out = run([
+        ffmpeg, "-v", "error", "-nostdin", "-i", str(p),
+        "-map", "0:a:0", "-ac", "1", "-ar", str(sr),
+        "-f", "f32le", "-acodec", "pcm_f32le", "-",
+    ], capture=True)
+    wav = np.frombuffer(out.stdout, dtype="<f4").astype(np.float32)
+    if wav.size == 0:
+        raise RuntimeError(f"ffmpeg 未能解码音频：{p}")
+    return wav
+
+
+def resample(wav: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    if src_sr == dst_sr:
+        return np.asarray(wav, dtype=np.float32)
+    from scipy.signal import resample_poly
+    g = math.gcd(int(src_sr), int(dst_sr))
+    return resample_poly(np.asarray(wav, np.float32), dst_sr // g, src_sr // g).astype(np.float32)
+
+
+def bandlimit(wav: np.ndarray, src_sr: int, cutoff_sr: int = 8000, work_sr: int = 16000) -> np.ndarray:
+    """把参考音频降到模型带宽（8k）再升到声纹编码器工作采样率（16k）。
+
+    这样参考音频与 8k 合成语音在频带上可比，声纹余弦相似度才有意义。
+    """
+    if src_sr == work_sr and cutoff_sr >= work_sr / 2:
+        return np.asarray(wav, np.float32)
+    low = resample(np.asarray(wav, np.float32), src_sr, cutoff_sr)
+    return resample(low, cutoff_sr, work_sr)
+
+
+def save_wav(path: str | Path, wav: np.ndarray, sr: int) -> str:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    w = np.asarray(wav, dtype=np.float32).reshape(-1)
+    peak = float(np.max(np.abs(w))) if w.size else 0.0
+    if peak > 0.999:
+        w = w / peak * 0.98
+    sf.write(str(p), w, sr, subtype="FLOAT")
+    return str(p)
+
+
+def energy_vad(
+    wav: np.ndarray,
+    sr: int,
+    *,
+    frame_ms: int = 30,
+    min_seg_s: float = 1.2,
+    max_seg_s: float = 9.0,
+    pad_s: float = 0.12,
+    silence_db: float = -38.0,
+) -> list[tuple[float, float]]:
+    """基于短时能量的轻量 VAD：返回 [(start_sec, end_sec), ...]。
+
+    不依赖 silero/onnx 模型，保证离线可用；够用于「切出可用参考片段 / 语料质检」。
+    """
+    w = np.asarray(wav, np.float32)
+    if w.size < sr * 0.3:
+        return []
+    hop = max(1, int(sr * frame_ms / 1000))
+    n = w.size // hop
+    frames = w[: n * hop].reshape(n, hop)
+    rms = np.sqrt((frames * frames).mean(axis=1) + 1e-12)
+    db = 20 * np.log10(rms + 1e-9)
+    # 自适应阈值：以本段最响 10% 的均值为基准，向下取 silence_db
+    ref = float(np.percentile(db, 90))
+    thr = ref + silence_db
+    voiced = db > thr
+    # 3 帧闭运算填小空隙
+    k = 3
+    ext = np.convolve(voiced.astype(np.int8), np.ones(k, np.int8), mode="same") > 0
+    segs: list[tuple[float, float]] = []
+    start = None
+    for i, v in enumerate(list(ext) + [False]):
+        if v and start is None:
+            start = i
+        elif not v and start is not None:
+            a = start * hop / sr
+            b = i * hop / sr
+            start = None
+            a = max(0.0, a - pad_s)
+            b = min(w.size / sr, b + pad_s)
+            if b - a >= min_seg_s:
+                # 过长片段按 max_seg_s 切开
+                while b - a > max_seg_s:
+                    segs.append((a, a + max_seg_s))
+                    a += max_seg_s
+                if b - a >= 0.6:
+                    segs.append((a, b))
+    return segs
+
+
+def quality_report(wav: np.ndarray, sr: int) -> dict:
+    """给出可解释的客观质检结果（不臆造 MOS 分）。"""
+    w = np.asarray(wav, np.float32)
+    dur = w.size / max(1, sr)
+    rms = float(np.sqrt((w * w).mean())) if w.size else 0.0
+    peak = float(np.max(np.abs(w))) if w.size else 0.0
+    clipping = float(np.mean(np.abs(w) > 0.99)) if w.size else 0.0
+    silence = float(np.mean(np.abs(w) < 10 ** (-38 / 20))) if w.size else 1.0
+    segs = energy_vad(w, sr)
+    voiced = sum(b - a for a, b in segs)
+    return {
+        "duration_s": round(dur, 2),
+        "sample_rate": int(sr),
+        "rms": round(rms, 6),
+        "peak": round(peak, 4),
+        "clipping_ratio": round(clipping, 5),
+        "silence_ratio": round(silence, 4),
+        "voiced_s": round(voiced, 2),
+        "voiced_segments": len(segs),
+        "usable": bool(dur >= 3.0 and voiced >= 2.0 and clipping < 0.02),
+        "hint": (
+            "素材可用" if dur >= 3.0 and voiced >= 2.0 and clipping < 0.02
+            else "有效人声偏少或削波过多：建议换一段 10 秒以上、无背景音乐的清晰人声"
+        ),
+    }
+
+
+def slice_reference(path: str | Path, sr: int = 16000, max_segments: int = 12):
+    """解码并按 VAD 切成若干片段，返回 (片段波形列表, 质检报告)。"""
+    wav = decode(path, sr)
+    report = quality_report(wav, sr)
+    segs = energy_vad(wav, sr)
+    clips = []
+    for a, b in segs[:max_segments]:
+        seg = wav[int(a * sr): int(b * sr)]
+        if seg.size >= sr * 0.8:
+            clips.append(seg)
+    if not clips:
+        clips = [wav]
+    return clips, report

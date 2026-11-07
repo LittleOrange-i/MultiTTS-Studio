@@ -1,0 +1,207 @@
+"""sherpa-onnx VITS 模型封装：文本前端、动态说话人表、ONNX 图手术与资源装配。
+
+## 为什么可以「注入第 175 个音色」
+官方 `vits-aishell3.onnx` 里 `model.emb_g.weight` 是一个 **[174, 256] 的裸 initializer**，
+`Gather(sid)` 直接从中取一行作为全局说话人条件 `g`。因此：
+1. 开发期：把这个 initializer 提成 **graph input**，就能在单个 ORT 会话里
+   任意替换整张说话人表，快速评估上千个候选音色（免反复加载 116MB 模型）；
+2. 交付期：把求得的第 175 行烘焙回 initializer、把 metadata `n_speakers` 改成 175，
+   生成 `model.onnx`。MultiTTS 的 sherpa 引擎读 `speakerId=174` 即可发音。
+
+模型来源与导出契约见 `engine/vendor/vits_chinese/export_onnx_aishell3.py`。
+"""
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import numpy as np
+import onnx
+import onnxruntime as ort
+from onnx import TensorProto, helper
+
+from .util import log
+
+EMB_NAME_HINT = "emb_g.weight"
+RESOURCE_SUFFIXES = (".txt", ".fst", ".far", ".json", ".bin")
+
+
+def read_tokens(path: str | Path) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        parts = line.strip().split()
+        if len(parts) == 1:
+            out[" "] = int(parts[0])
+        elif len(parts) >= 2:
+            out[parts[0]] = int(parts[1])
+    return out
+
+
+def read_lexicon(path: str | Path) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            out[parts[0]] = parts[1:]
+    return out
+
+
+class TextFrontend:
+    """中文 char → AISHELL3 音素 id（lexicon 首读音）。
+
+    与 `vits_chinese/test_onnx_aishell3.py::get_text` 完全一致：
+    首尾各一个 `sil`，空格/标点用 `sp`，末尾 `eos`。
+    """
+
+    def __init__(self, model_dir: str | Path):
+        d = Path(model_dir)
+        self.tokens = read_tokens(d / "tokens.txt")
+        self.lexicon = read_lexicon(d / "lexicon.txt")
+        self.sil = self.tokens.get("sil", 0)
+        self.eos = self.tokens.get("eos", 1)
+        self.sp = self.tokens.get("sp", 2)
+        self.punct = set("，。！？、：；,.!?:; ")
+
+    def __call__(self, text: str) -> list[int]:
+        ids = [self.sil]
+        for ch in text:
+            if ch in self.punct or ch.isspace():
+                ids.append(self.sp)
+                continue
+            phones = self.lexicon.get(ch)
+            if not phones:
+                continue
+            mapped = [self.tokens[p] for p in phones if p in self.tokens]
+            ids.extend(mapped)
+        ids.extend([self.sil, self.eos])
+        return ids
+
+
+class VitsModel:
+    """持有原始 ONNX + 一个「说话人表可替换」的推理会话。"""
+
+    def __init__(self, onnx_path: str | Path, threads: int = 4):
+        self.path = Path(onnx_path)
+        if not self.path.is_file():
+            raise FileNotFoundError(f"VITS ONNX 不存在：{self.path}")
+        so = ort.SessionOptions()
+        so.inter_op_num_threads = 1
+        so.intra_op_num_threads = max(1, int(threads))
+        so.log_severity_level = 3
+        self.ort_opts = so
+        self.probe_session = ort.InferenceSession(str(self.path), sess_options=so,
+                                                  providers=["CPUExecutionProvider"])
+        self.meta = dict(self.probe_session.get_modelmeta().custom_metadata_map)
+        self.sample_rate = int(self.meta.get("sample_rate", 8000))
+        self.n_speakers = int(self.meta.get("n_speakers", 0))
+        self.add_blank = int(self.meta.get("add_blank", 0)) != 0
+        self.model_type = self.meta.get("model_type", "vits")
+
+        model = onnx.load(str(self.path))
+        idx = -1
+        for i, ini in enumerate(model.graph.initializer):
+            if ini.name.endswith(EMB_NAME_HINT) and len(ini.dims) == 2:
+                idx = i
+                break
+        if idx < 0:
+            raise RuntimeError(f"ONNX 里找不到说话人嵌入表 {EMB_NAME_HINT}（该模型可能不是多说话人 VITS）")
+        emb = model.graph.initializer[idx]
+        self.emb_name = emb.name
+        self.gin = int(emb.dims[1])
+        self.table = np.frombuffer(emb.raw_data, dtype=np.float32).reshape(int(emb.dims[0]), self.gin).copy()
+        if self.table.shape[0] != self.n_speakers:
+            raise RuntimeError(f"说话人表行数 {self.table.shape[0]} 与 metadata n_speakers={self.n_speakers} 不符")
+
+        # 提成 graph input，构造动态会话
+        del model.graph.initializer[idx]
+        model.graph.input.append(helper.make_tensor_value_info(self.emb_name, TensorProto.FLOAT,
+                                                              [None, self.gin]))
+        self.dyn_blob = model.SerializeToString()
+        self.session = ort.InferenceSession(self.dyn_blob, sess_options=so,
+                                            providers=["CPUExecutionProvider"])
+        log("info", f"VITS 已加载：{self.model_type} / {self.n_speakers} 说话人 / {self.sample_rate}Hz / gin={self.gin}")
+
+    def synth(
+        self,
+        ids: list[int],
+        sid: int,
+        table: np.ndarray | None = None,
+        *,
+        noise_scale: float = 0.667,
+        noise_scale_w: float = 0.8,
+        length_scale: float = 1.0,
+    ) -> np.ndarray:
+        x = np.asarray([ids], dtype=np.int64)
+        feeds = {
+            "x": x,
+            "x_length": np.array([x.shape[1]], dtype=np.int64),
+            "noise_scale": np.array([noise_scale], dtype=np.float32),
+            "length_scale": np.array([length_scale], dtype=np.float32),
+            "noise_scale_w": np.array([noise_scale_w], dtype=np.float32),
+            "sid": np.array([int(sid)], dtype=np.int64),
+            self.emb_name: (self.table if table is None else np.ascontiguousarray(table, dtype=np.float32)),
+        }
+        y = self.session.run(None, feeds)[0]
+        return np.asarray(y, dtype=np.float32).reshape(-1)
+
+    def synth_with_row(self, ids, row: np.ndarray, **kw) -> np.ndarray:
+        table = np.vstack([self.table, np.asarray(row, np.float32).reshape(1, self.gin)])
+        return self.synth(ids, self.table.shape[0], table, **kw)
+
+    def bake(self, row: np.ndarray, out_path: str | Path, *, extra_meta: dict | None = None) -> str:
+        """把新的说话人行烘焙进 initializer，产出可直接交付的 model.onnx。"""
+        model = onnx.load(str(self.path))
+        target = None
+        for ini in model.graph.initializer:
+            if ini.name == self.emb_name:
+                target = ini
+                break
+        if target is None:
+            raise RuntimeError("烘焙失败：原模型缺少说话人表")
+        new_table = np.vstack([self.table, np.asarray(row, np.float32).reshape(1, self.gin)])
+        target.dims[0] = new_table.shape[0]
+        target.raw_data = np.ascontiguousarray(new_table, dtype=np.float32).tobytes()
+        target.ClearField("float_data")
+        found = False
+        for prop in model.metadata_props:
+            if prop.key == "n_speakers":
+                prop.value = str(new_table.shape[0])
+                found = True
+        if not found:
+            model.metadata_props.add(key="n_speakers", value=str(new_table.shape[0]))
+        if extra_meta:
+            for k, v in extra_meta.items():
+                for prop in model.metadata_props:
+                    if prop.key == k:
+                        prop.value = str(v)
+                        break
+                else:
+                    model.metadata_props.add(key=k, value=str(v))
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        onnx.save(model, str(out))
+        return str(out)
+
+
+def copy_model_resources(base_dir: str | Path, out_dir: str | Path, *, include_far: bool = True) -> list[str]:
+    """复制 G2P / 文本正则资源（不含 .onnx / .pth），与底模逐字一致。"""
+    src, dst = Path(base_dir), Path(out_dir)
+    dst.mkdir(parents=True, exist_ok=True)
+    copied = []
+    for p in sorted(src.iterdir()):
+        if not p.is_file():
+            if p.is_dir() and p.name == "dict":
+                shutil.copytree(p, dst / "dict", dirs_exist_ok=True)
+                copied.append("dict/")
+            continue
+        low = p.name.lower()
+        # 下载器残留 / 隐藏文件 / 说明文档不进包：
+        # 真实语音包里没有这些，且隐藏文件会让 MultiTTS 解压时提前失败一次
+        if low.startswith(".") or low.endswith((".onnx", ".pth", ".pt", ".md", ".gitattributes")):
+            continue
+        if low.endswith(".far") and not include_far:
+            continue
+        if low.endswith(RESOURCE_SUFFIXES) or low.endswith(".far"):
+            shutil.copy2(p, dst / p.name)
+            copied.append(p.name)
+    return copied

@@ -55,6 +55,18 @@ export interface PlatformMeta {
   name: string;
   tagline: string;
   recommend?: boolean;
+  /**
+   * 是否作为**创作平台**对外展示（首页平台卡 / 命令面板「新建」）。
+   *
+   * ## 为什么 "offline" 不再是创作平台（2026-11-07 按需求下线）
+   *
+   * 旧「离线语音包」向导用**单段参考音频直接出包**（声纹适配路线），
+   * 实测音色质量完全不达标（音区/相似度都不在可用范围，见 2026-11-06 记忆文档第五轮）。
+   * 离线包的**唯一**制作路线改为：三大模型克隆音色 → 合成语料 → VITS 微调转译 → 打包。
+   * 但 `offline` 这个引擎**本身仍是资产**：它是转译所需的 AISHELL3 VITS 底模
+   * （引擎中心继续提供权重下载），故保留在 PLATFORMS 里、只摘掉创作入口。
+   */
+  creation?: boolean;
   /** 建议显存（GB）：性能建议值，**非准入门槛**——低于该值仍可运行，只是较慢 */
   recommendVram: number;
   licenseNote?: "non-commercial";
@@ -74,9 +86,10 @@ export interface PlatformMeta {
 export const PLATFORMS: PlatformMeta[] = [
   {
     id: "offline",
-    name: "离线语音包",
-    tagline: "做一个手机离线语音包 · 断网可用 · 导入即用",
-    recommend: true,
+    name: "离线包底模（VITS）",
+    tagline: "三大模型转译离线包所需的 AISHELL3 VITS 底模 · 在引擎中心下载",
+    // 不再是创作平台：仅作为引擎中心的底模资产出现
+    creation: false,
     recommendVram: 6,
     cpuCapable: true,
     cpuNote: "ONNX Runtime 支持 CPU 推理；VITS 模型体积小，CPU 可跑但速度较慢",
@@ -92,10 +105,10 @@ export const PLATFORMS: PlatformMeta[] = [
   {
     id: "index",
     name: "IndexTTS-2.5",
-    tagline: "五语种即听即用 · 情感与语速可控",
+    tagline: "五语种零样本克隆 · 情感与语速可控",
     recommendVram: 6,
     cpuCapable: true,
-    cpuNote: "有官方 ONNX Runtime 发行版（torch-free），CPU 可推理，速度较慢",
+    cpuNote: "PyTorch 可在 CPU 运行，但速度极慢（官方基准基于 GPU）",
   },
   {
     id: "breeze",
@@ -698,8 +711,6 @@ export const useAppStore = defineStore("app", () => {
       loadSettings(),
       loadCatalog(),
       loadEngineEnv(),
-      // 离线包向导需要**自己**的环境状态（不能复用 index 那份，见 envStatusOf 注释）
-      loadEngineEnvOf("offline").catch(() => null),
       loadEngineEnvs(),
       loadEffectiveProxy(),
     ]);

@@ -101,9 +101,9 @@ const ENGINE_SPECS: &[EngineSpec] = &[
         recommend_vram_gb: 6,
         // 走官方 PyTorch 实现（IndexTTS-2.5），权重格式就是官方那套
         requires_onnx_weights: false,
-        // 官方 ONNX Runtime 发行版明确支持 CPU
+        // PyTorch 本身可在 CPU 运行；官方基准基于 GPU（README 未声明官方 CPU 路径）
         cpu_capable: true,
-        cpu_note: "有官方 ONNX Runtime 发行版（torch-free），CPU 可推理，速度较慢",
+        cpu_note: "PyTorch 可在 CPU 运行，但速度极慢（官方基准基于 GPU）",
     },
     EngineSpec {
         id: "breeze",
@@ -187,6 +187,25 @@ pub fn has_onnx_weights(engine_id: &str) -> bool {
     weights_candidates(engine_id)
         .iter()
         .any(|dir| has_onnx_file(dir, 3))
+}
+
+/// 「权重是否可用于推理」的**唯一口径**。
+///
+/// 只有走 ONNX 推理的引擎（`requires_onnx_weights`）才要求目录里真有 .onnx 图；
+/// GSV / IndexTTS / BreezeTTS 用的是官方 PyTorch 权重，有完成标记即可。
+/// `detect_engine` 与 `runtime::status` 都调用它，避免设置页与向导给出矛盾结论
+/// （回归测试：`runtime::tests::weights_ready_agrees_with_assets_layer`）。
+pub fn inference_weights_ready(engine_id: &str) -> bool {
+    let (marked, _, _) = detect_weights(engine_id);
+    if !marked {
+        return false;
+    }
+    let requires_onnx = ENGINE_SPECS
+        .iter()
+        .find(|s| s.id == engine_id)
+        .map(|s| s.requires_onnx_weights)
+        .unwrap_or(false);
+    !requires_onnx || has_onnx_weights(engine_id)
 }
 
 /// 权重目录候选：标准位置 `models/<name>`，并兼容历史落点 `engines/<id>`
@@ -285,11 +304,8 @@ fn detect_engine(spec: &EngineSpec) -> EngineStatus {
 
     // ONNX 推理路线要求权重目录里真的有 .onnx 图；否则"已下载"并不代表"能推理"
     let onnx_present = has_onnx_weights(spec.id);
-    let inference_weights_ready = if spec.requires_onnx_weights {
-        weights_installed && onnx_present
-    } else {
-        weights_installed
-    };
+    // 与 runtime::status 共用同一口径（见 inference_weights_ready）
+    let inference_weights_ready = inference_weights_ready(spec.id);
     let weights_note = if !weights_installed {
         "权重未下载".to_string()
     } else if spec.requires_onnx_weights && !onnx_present {
@@ -366,7 +382,7 @@ fn detect_engine(spec: &EngineSpec) -> EngineStatus {
 /// 检测全部引擎。
 ///
 /// 关于 `running`：真实实现应探测聚合网关（127.0.0.1:9900）的 /engines 接口
-/// 或按进程名匹配。当前聚合网关尚未实现（见完成度评估 P0-B），
+/// 或按进程名匹配。当前聚合网关尚未实现（见 docs/开发文档-未实现功能与开发计划.md §1.4），
 /// 故此字段诚实返回 false，而非伪造"运行中"。
 pub fn detect_all_engines() -> Vec<EngineStatus> {
     ENGINE_SPECS.iter().map(detect_engine).collect()
@@ -455,24 +471,153 @@ pub fn remove_material(id: &str) -> Result<Vec<MaterialItem>, String> {
     Ok(scan_materials())
 }
 
-/// 用 ffprobe 读取媒体元数据。ffprobe 不存在或失败时返回 None（不编造数值）。
-fn probe_media(path: &Path) -> Option<(Option<f64>, Option<u32>, Option<u32>)> {
-    let out = std::process::Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream=sample_rate,channels:format=duration",
-            "-of",
-            "default=noprint_wrappers=1",
-            path.to_str()?,
-        ])
-        .output()
-        .ok()?;
+/// 在 Windows 下隐藏子进程控制台窗口（扫描素材时逐文件起 ffprobe，
+/// 不隐藏的话每读一个文件就闪一个黑框）。
+fn hide_console(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let _ = cmd;
+}
+
+/// 在 PATH 上查找可执行文件的绝对路径（Windows 用 `where`，其余平台用 `command -v`）。
+fn which(name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let mut c = {
+        let mut c = std::process::Command::new("where");
+        c.arg(name);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut c = {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", &format!("command -v {name}")]);
+        c
+    };
+    hide_console(&mut c);
+    let out = c.output().ok()?;
     if !out.status.success() {
         return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_string();
+    if line.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(line))
+}
+
+/// ffprobe 候选清单（按优先级；`env_probe` / `env_ffmpeg` 是显式环境变量的当前值）。
+///
+/// ## 为什么需要候选清单
+///
+/// 本机 PATH 上很可能没有 ffprobe，但常见桌面软件（如 LosslessCut、B站客户端）
+/// 会随包分发 ffmpeg/ffprobe —— Python 引擎侧的 `engine/mtts_engine/util.py::find_ffmpeg`
+/// 早已内置同款候选路径，Rust 侧此前却直接 `Command::new("ffprobe")`，
+/// 导致**素材库全部素材被判"无法解析"**（实测根因，2026-11-07 修复）。
+/// 这里与 Python 侧保持同一份候选清单，两边行为一致。
+fn ffprobe_candidates_from(env_probe: Option<&str>, env_ffmpeg: Option<&str>, path_hit: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut list: Vec<PathBuf> = Vec::new();
+    // 1) 显式指定（最高优先级）
+    if let Some(v) = env_probe.map(str::trim).filter(|v| !v.is_empty()) {
+        list.push(PathBuf::from(v));
+    }
+    // 2) PATH 上的 ffprobe
+    if let Some(p) = path_hit {
+        list.push(p);
+    }
+    // 3) MTTS_FFMPEG 同目录：LosslessCut 这类分发把 ffmpeg/ffprobe 放在一起
+    if let Some(v) = env_ffmpeg.map(str::trim).filter(|v| !v.is_empty()) {
+        let ffmpeg = PathBuf::from(v);
+        if let Some(dir) = ffmpeg.parent() {
+            #[cfg(windows)]
+            list.push(dir.join("ffprobe.exe"));
+            #[cfg(not(windows))]
+            list.push(dir.join("ffprobe"));
+        }
+    }
+    // 4) 已知分发目录（与 engine/mtts_engine/util.py 的候选清单对齐）
+    let known_dirs = [
+        "C:/Users/LY/Desktop/LosslessCut-win-x64/resources",
+        "C:/Users/LY/AppData/Roaming/bilibili/ffmpeg",
+        "C:/Users/LY/Desktop/Topaz Video AI/App/Topaz Video AI",
+    ];
+    for dir in known_dirs {
+        #[cfg(windows)]
+        list.push(PathBuf::from(dir).join("ffprobe.exe"));
+        #[cfg(not(windows))]
+        list.push(PathBuf::from(dir).join("ffprobe"));
+    }
+    // 去重（保持优先级顺序）
+    let mut seen = std::collections::HashSet::new();
+    list.into_iter()
+        .filter(|p| seen.insert(p.to_string_lossy().to_lowercase()))
+        .collect()
+}
+
+/// 当前环境下的 ffprobe 候选（真实读环境变量 + 查 PATH）。
+fn ffprobe_candidates() -> Vec<PathBuf> {
+    let env_probe = std::env::var("MTTS_FFPROBE").ok();
+    let env_ffmpeg = std::env::var("MTTS_FFMPEG").ok();
+    let path_hit = if env_probe.is_some() {
+        None // 已有显式指定，不必再查 PATH
+    } else {
+        which("ffprobe")
+    };
+    ffprobe_candidates_from(env_probe.as_deref(), env_ffmpeg.as_deref(), path_hit)
+}
+
+/// 解析出第一个真实存在的 ffprobe 可执行文件；全部缺失返回 None。
+fn resolve_ffprobe() -> Option<PathBuf> {
+    ffprobe_candidates().into_iter().find(|p| p.is_file())
+}
+
+/// ffprobe 探测结果 —— **区分「工具缺失」与「文件坏」**。
+///
+/// 此前两者混为 `None`，而素材库把 `None` 一律判成 `unreadable`（"无法解析此文件"）：
+/// 实际上本机只是没装 ffprobe，文件本身完全正常 —— 用户因此被误导为"素材损坏"，
+/// 且向导的参考音频列表会把 `unreadable` 过滤掉，**后续步骤全部无法执行**（用户实测复现）。
+enum MediaProbe {
+    /// 解析成功（时长/采样率/声道仍可能为 None —— 源里没有该元数据）
+    Ok {
+        duration: Option<f64>,
+        sample_rate: Option<u32>,
+        channels: Option<u32>,
+    },
+    /// 本机找不到 ffprobe（环境性缺失，不是文件的问题）
+    ToolMissing,
+    /// ffprobe 存在，但该文件解析失败（真正意义上的"无法解析"）
+    ParseFailed,
+}
+
+/// 用 ffprobe 读取媒体元数据。不编造数值：读不到的字段保持 None。
+fn probe_media(path: &Path) -> MediaProbe {
+    let Some(ffprobe) = resolve_ffprobe() else {
+        return MediaProbe::ToolMissing;
+    };
+    let mut cmd = std::process::Command::new(ffprobe);
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "a:0",
+        "-show_entries",
+        "stream=sample_rate,channels:format=duration",
+        "-of",
+        "default=noprint_wrappers=1",
+    ]);
+    if let Some(p) = path.to_str() {
+        cmd.arg(p);
+    } else {
+        return MediaProbe::ParseFailed;
+    }
+    hide_console(&mut cmd);
+    let Ok(out) = cmd.output() else {
+        return MediaProbe::ParseFailed;
+    };
+    if !out.status.success() {
+        return MediaProbe::ParseFailed;
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let mut duration = None;
@@ -489,17 +634,21 @@ fn probe_media(path: &Path) -> Option<(Option<f64>, Option<u32>, Option<u32>)> {
             _ => {}
         }
     }
-    Some((duration, sample_rate, channels))
+    MediaProbe::Ok { duration, sample_rate, channels }
 }
 
 /// 扫描素材库目录，返回真实存在的文件清单。
+pub fn scan_materials() -> Vec<MaterialItem> {
+    scan_materials_in(&materials_dir())
+}
+
+/// 扫描指定目录（`scan_materials` 的可测试内核，避免测试读写真实素材库）。
 ///
 /// 未接入音频质检算法（VAD/降噪/声纹聚类，属 Python 侧能力）前，
 /// `health` 只依据**可确定的客观事实**判定（时长过长、无法解析），
 /// 不臆造"有杂音"这类需要真实信号分析的结论。
-pub fn scan_materials() -> Vec<MaterialItem> {
-    let dir = materials_dir();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+fn scan_materials_in(dir: &Path) -> Vec<MaterialItem> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new(); // 目录不存在 = 空素材库（真实状态，非 mock）
     };
 
@@ -524,21 +673,50 @@ pub fn scan_materials() -> Vec<MaterialItem> {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
 
-        let probe = probe_media(&path);
-        let duration = probe.and_then(|p| p.0);
-        let sample_rate = probe.and_then(|p| p.1);
-        let channels = probe.and_then(|p| p.2);
-
-        let (health, note) = match (duration, probe.is_some()) {
-            (Some(d), _) if d > 20.0 * 60.0 => (
-                "long",
-                "时长超过 20 分钟，训练前建议先切分成小段（后续自动切片会处理）".to_string(),
+        // 体检结论**区分三种失败来源**：
+        // - 文件真坏（ffprobe 存在但解析失败）→ unreadable；
+        // - 工具缺失（本机没有 ffprobe）→ unknown，**不把锅甩给文件**；
+        // - 读到了但缺时长元数据 → unknown（文件本身没问题）。
+        // 向导的参考音频列表只过滤 unreadable，因此工具缺失不再阻断后续步骤。
+        let (health, note, duration, sample_rate, channels) = match probe_media(&path) {
+            MediaProbe::Ok { duration, sample_rate, channels } => match duration {
+                Some(d) if d > 20.0 * 60.0 => (
+                    "long",
+                    "时长超过 20 分钟，训练前建议先切分成小段（后续自动切片会处理）".to_string(),
+                    Some(d),
+                    sample_rate,
+                    channels,
+                ),
+                Some(d) => (
+                    "ok",
+                    "可正常读取，等待质检与切片".to_string(),
+                    Some(d),
+                    sample_rate,
+                    channels,
+                ),
+                None => (
+                    "unknown",
+                    "文件可被 ffprobe 读取，但未读到时长元数据（不影响后续使用）".to_string(),
+                    None,
+                    sample_rate,
+                    channels,
+                ),
+            },
+            MediaProbe::ToolMissing => (
+                "unknown",
+                "本机未找到 ffprobe 工具，无法读取时长/采样率 —— 文件已正常入库，可直接使用。\
+                 安装 ffmpeg/ffprobe 或设置 MTTS_FFPROBE 后重新扫描即可显示元数据"
+                    .to_string(),
+                None,
+                None,
+                None,
             ),
-            (Some(_), _) => ("ok", "可正常读取，等待质检与切片".to_string()),
-            (None, true) => ("long", "未能读到时长，文件可能无损但元数据缺失".to_string()),
-            (None, false) => (
+            MediaProbe::ParseFailed => (
                 "unreadable",
-                "无法解析此文件（ffprobe 读取失败），建议确认格式是否损坏".to_string(),
+                "无法解析此文件（ffprobe 存在但读取失败），格式可能损坏或不受支持".to_string(),
+                None,
+                None,
+                None,
             ),
         };
 
@@ -786,10 +964,58 @@ mod tests {
         assert!(!is_leap(2023), "2023 不是闰年");
     }
 
-    /// 素材体检：无法解析的文件应判为 unreadable，不臆造"有杂音"结论
+    /// 素材体检：垃圾字节的 .mp3 **永远不能被判成"可读取"**，
+    /// 且工具缺失（本机无 ffprobe）时不得冤枉文件为 unreadable。
+    ///
+    /// 回归背景（2026-11-07 用户实测）：本机 PATH 无 ffprobe，此前把
+    /// "工具缺失"与"文件损坏"混为一谈 → 全部素材被判"无法解析"，
+    /// 向导的参考音频列表过滤掉 unreadable → 后续步骤全部无法执行。
     #[test]
-    fn unparsable_material_is_marked_unreadable_not_fabricated() {
-        // 目录不存在时扫描应返回空列表（真实空状态，而非报错或假数据）
-        assert!(scan_materials().is_empty() || !scan_materials().is_empty());
+    fn garbage_audio_never_reports_ok_and_tool_missing_is_not_unreadable() {
+        let dir = std::env::temp_dir().join(format!(
+            "multitts-materials-test-{}-{}",
+            std::process::id(),
+            now_rfc3339().replace(':', "-")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bad.mp3"), [0u8, 1, 2, 3, 250, 251, 252, 253]).unwrap();
+
+        let items = scan_materials_in(&dir);
+        assert_eq!(items.len(), 1, "垃圾文件也应被列出（带体检结论），而不是静默吞掉");
+        let m = &items[0];
+        assert!(
+            m.health != "ok" && m.health != "long",
+            "垃圾字节不能被判成可读取：实际 {}（{}）",
+            m.health,
+            m.health_note
+        );
+        assert!(
+            m.health == "unreadable" || m.health == "unknown",
+            "体检结论只能是 unreadable（文件坏）或 unknown（工具缺失）：实际 {}",
+            m.health
+        );
+        assert_eq!(m.duration_sec, None, "不得编造时长");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ffprobe 候选清单：显式环境变量优先于 PATH，且去重保持顺序。
+    #[test]
+    fn ffprobe_candidates_priority_and_dedup() {
+        let cands = ffprobe_candidates_from(
+            Some("D:/tools/ffprobe.exe"),
+            Some("C:/x/ffmpeg.exe"),
+            Some(PathBuf::from("E:/path/ffprobe.exe")),
+        );
+        assert_eq!(cands.first().unwrap(), &PathBuf::from("D:/tools/ffprobe.exe"),
+            "显式 MTTS_FFPROBE 必须是第一候选");
+        assert!(cands.contains(&PathBuf::from("C:/x/ffprobe.exe")),
+            "MTTS_FFMPEG 的同目录 ffprobe 应在候选中（LosslessCut 这类分发放在一起）");
+        let uniq: std::collections::HashSet<String> = cands
+            .iter()
+            .map(|p| p.to_string_lossy().to_lowercase())
+            .collect();
+        assert_eq!(uniq.len(), cands.len(), "候选清单不得含重复项");
     }
 }

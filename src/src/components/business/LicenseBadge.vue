@@ -4,9 +4,9 @@ import { ShieldCheck, ShieldAlert } from "lucide-vue-next";
 import { cn } from "@/lib/utils";
 
 /**
- * L3 业务层 · LicenseBadge（v2.0 §6.2 P0 新增）
+ * L3 业务层 · LicenseBadge
  * 合规硬要求统一出口：BreezeTTS 非商用徽标此前散落为各处 Badge 变体，无单一可审计来源
- * 依据《三引擎集成方案》许可证矩阵 + v1.0 §8「Breeze 相关页面/产物均带非商用琥珀徽标」
+ * 许可证矩阵依据 docs/三大模型完整功能与接入方案-2026-11-07联网核实.md（逐家核实）
  * 非商用态带 tooltip 文案，用于资产卡/设置页/状态栏/交付产物清单
  */
 const props = withDefaults(

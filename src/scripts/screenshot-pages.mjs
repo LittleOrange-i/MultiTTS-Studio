@@ -17,10 +17,11 @@ const allSizes = args.includes("--all-sizes");
 const outDir = resolve(process.cwd(), args.find((a) => !a.startsWith("--")) ?? ".screenshots/audit");
 mkdirSync(outDir, { recursive: true });
 
-// 待截图页面清单（路由路径 -> 文件名）
+// 待截图页面清单（路由路径 -> 文件名）。
+// 旧「离线语音包」向导已下线（2026-11-07），向导页以 /wizard/gsv 为代表。
 const pages = [
   { path: "/", name: "home" },
-  { path: "/wizard/offline", name: "wizard" },
+  { path: "/wizard/gsv", name: "wizard" },
   { path: "/training", name: "training" },
   { path: "/materials", name: "materials" },
   { path: "/voices", name: "voices" },

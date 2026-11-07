@@ -45,6 +45,20 @@ pub struct EnvSpec {
     pub engines: &'static [&'static str],
     /// 判定"依赖已装好"的 CLI 入口名（仅无源码仓库时使用）
     pub cli: &'static str,
+    /// **必须补装的附加依赖**（源码安装之后追加）。
+    ///
+    /// ## 为什么需要它（2026-11-07 实测踩坑）
+    ///
+    /// IndexTTS-2.5 的 `infer_v2_5.py` 在 `__init__` 里**无条件**构造
+    /// `JapaneseG2PProcessor`（日语 G2P，即使只合成中文也要），而它依赖
+    /// `fugashi + unidic-lite`。早期环境安装时用的旧版 pyproject 未声明这两个包，
+    /// 后来上游补进了 pyproject，但"入口脚本已存在 = 依赖已装好"的判据
+    /// **短路了补装步骤** —— 旧环境永远缺这两个包，一进 `IndexTTS2(...)`
+    /// 就抛 ImportError（用户试听实测复现）。
+    ///
+    /// 因此附加依赖单独用**内容校验的标记文件**跟踪（见 [`extra_deps_ready`]），
+    /// 清单变化或文件缺失都会触发重装，不再被入口脚本短路。
+    pub extra_packages: &'static [&'static str],
 }
 
 /// 全部环境规格（新增引擎只需在这里加一条）
@@ -53,11 +67,13 @@ pub const ENV_SPECS: &[EnvSpec] = &[EnvSpec {
     label: "PyTorch TTS 环境（IndexTTS-2.5）",
     python: "3.10",
     packages: &[],
-    // 官方实现：推理代码在仓库里。锁定发布 tag（比 main 分支稳定，避免上游改动导致依赖漂移）
+    // 官方实现：源码安装（推理代码在仓库里）。锁定发布 tag（比 main 分支稳定，避免上游改动导致依赖漂移）
     source_repo: Some("https://github.com/index-tts/index-tts/archive/refs/tags/v2.5.0.zip"),
     entry_script: Some("mt_synth.py"),
     engines: &["index"],
     cli: "",
+    // 日语 G2P：IndexTTS-2.5 构造时无条件初始化，缺了连中文都合成不了（见字段注释）
+    extra_packages: &["fugashi>=1.2.0", "unidic-lite>=1.0.0"],
 }];
 
 /// 查找某引擎使用的环境规格
@@ -291,14 +307,68 @@ fn venv_ready(spec: &EnvSpec) -> bool {
     env_python(spec).is_file()
 }
 
+/// 附加依赖的就绪标记文件（内容 = 当前清单；清单变了会触发重装）
+fn extra_deps_marker(spec: &EnvSpec) -> PathBuf {
+    env_dir(spec).join(".mtts_extra_deps.txt")
+}
+
+/// 附加依赖是否已装：标记存在且内容与当前清单一致。
+///
+/// 刻意**不看入口脚本** —— 旧环境曾因"入口脚本已存在 = 依赖已装好"的判据
+/// 短路了补装步骤，缺 fugashi/unidic-lite 导致 IndexTTS 一构造就 ImportError
+/// （2026-11-07 用户试听实测复现）。
+fn extra_deps_ready(spec: &EnvSpec) -> bool {
+    if spec.extra_packages.is_empty() {
+        return true;
+    }
+    let want = spec.extra_packages.join("\n");
+    std::fs::read_to_string(extra_deps_marker(spec))
+        .map(|s| s.trim_end() == want)
+        .unwrap_or(false)
+}
+
+fn write_extra_deps_marker(spec: &EnvSpec) -> Result<(), String> {
+    if spec.extra_packages.is_empty() {
+        return Ok(());
+    }
+    std::fs::write(extra_deps_marker(spec), spec.extra_packages.join("\n"))
+        .map_err(|e| format!("写入附加依赖标记失败：{e}"))
+}
+
+/// 补装附加依赖（幂等：标记与清单一致时跳过）。
+fn install_extra_packages(
+    spec: &EnvSpec,
+    cancel: &AtomicBool,
+    on_event: &Channel<RuntimeEvent>,
+) -> Result<(), String> {
+    if spec.extra_packages.is_empty() || extra_deps_ready(spec) {
+        return Ok(());
+    }
+    let _ = on_event.send(RuntimeEvent::Stage {
+        stage: "deps".into(),
+        message: format!(
+            "正在补装附加依赖（{}）…",
+            spec.extra_packages.join(" + ")
+        ),
+    });
+    let python_arg = env_python(spec).to_string_lossy().to_string();
+    let mut args: Vec<&str> = vec!["pip", "install", "--python", &python_arg];
+    args.extend_from_slice(spec.extra_packages);
+    run_uv(&args, cancel, on_event)?;
+    write_extra_deps_marker(spec)
+}
+
 /// 推理依赖是否已装：
 /// - 有源码仓库的环境：以"入口脚本已生成"为判据（脚本在依赖装完后写入）；
-/// - 其余环境：以 CLI 入口存在为判据。
+/// - 其余环境：以 CLI 入口存在为判据；
+/// - **且**附加依赖清单已补齐（见 [`extra_deps_ready`]，旧环境会因缺附加包而回到未就绪，
+///   点「补齐 / 重新安装」即可增量补装，已装的包不会重复下载）。
 fn deps_ready(spec: &EnvSpec) -> bool {
-    match entry_script_path(spec) {
+    let entry = match entry_script_path(spec) {
         Some(path) => path.is_file(),
         None => env_cli(spec).is_file(),
-    }
+    };
+    entry && extra_deps_ready(spec)
 }
 
 /// 组装某引擎的运行时状态（纯文件检测，不联网）
@@ -309,9 +379,9 @@ pub fn status(engine_id: &str) -> EngineEnvStatus {
     // 尚未接入推理链路的引擎：如实说明，不假装就绪
     let Some(spec) = spec_for_engine(engine_id) else {
         let (weights_marked, weights_path, _) = crate::assets::detect_weights(engine_id);
-        // 与 `assets::detect_engine` 保持**同一口径**：ONNX 路线还要真有 .onnx 图
-        let onnx_present = crate::assets::has_onnx_weights(engine_id);
-        let weights = weights_marked && onnx_present;
+        // 与 `assets::detect_engine` 共用**同一函数**，避免两层口径漂移：
+        // 只有走 ONNX 推理的引擎才额外要求 .onnx 图。
+        let weights = crate::assets::inference_weights_ready(engine_id);
         return EngineEnvStatus {
             engine_id: engine_id.to_string(),
             // 「推理链路未接入」所以整体不就绪，但**这不代表权重没装** ——
@@ -360,9 +430,8 @@ pub fn status(engine_id: &str) -> EngineEnvStatus {
     let venv = venv_ready(spec);
     let deps = deps_ready(spec);
     let (weights_marked, weights_path, _) = crate::assets::detect_weights(engine_id);
-    // ONNX 推理包需要的是 ONNX 图；只有完成标记而目录里没有 .onnx 视为不可用
-    let onnx_present = crate::assets::has_onnx_weights(engine_id);
-    let weights = weights_marked && onnx_present;
+    // 统一口径：ONNX 引擎要真有 .onnx 图，PyTorch 引擎只需完成标记
+    let weights = crate::assets::inference_weights_ready(engine_id);
     let weights_dir = crate::assets::weights_dir(engine_id);
     let env_path = env_dir(spec);
 
@@ -390,8 +459,9 @@ pub fn status(engine_id: &str) -> EngineEnvStatus {
         }
     } else if !weights_marked {
         "运行时就绪；还缺模型权重（到「引擎中心」下载 ONNX 权重）".to_string()
-    } else if !onnx_present {
-        "运行时就绪；但权重目录里没有 ONNX 图（可能是旧的 PyTorch 权重），请重新下载 ONNX 权重"
+    } else if !weights {
+        // 只有走 ONNX 的引擎会走到这里；PyTorch 权重引擎不应被要求有 .onnx 图
+        "运行时就绪；但权重不可用（ONNX 引擎需要目录里真有 .onnx 图），请重新下载权重"
             .to_string()
     } else {
         "引擎已就绪，可以开始合成试听".to_string()
@@ -1111,6 +1181,9 @@ fn setup_env(
             args.extend_from_slice(spec.packages);
             run_uv(&args, cancel, on_event)?;
         }
+
+        // 附加依赖（如 IndexTTS-2.5 的日语 G2P 组件）—— 两个安装分支之后统一补齐
+        install_extra_packages(spec, cancel, on_event)?;
     }
 
     Ok(())
@@ -1338,8 +1411,11 @@ pub async fn synthesize(
     }
     // 用实际找到权重的目录（可能是规范位置，也可能是历史落点）
     let (weights_ready, weights_path, _) = crate::assets::detect_weights(engine_id);
-    if !weights_ready || !crate::assets::has_onnx_weights(engine_id) {
-        return Err("ONNX 权重尚未就绪，请先在「引擎中心」下载对应权重".into());
+    // 与 assets::detect_engine / status() 保持同一口径：
+    // ONNX 引擎要真有 .onnx 图，PyTorch 引擎（IndexTTS）只需完成标记。
+    // 旧代码无条件强求 .onnx，会让官方 .pth 权重的 IndexTTS 永远无法合成。
+    if !weights_ready || !crate::assets::inference_weights_ready(engine_id) {
+        return Err("模型权重尚未就绪，请先在「引擎中心」下载对应权重".into());
     }
     let model_dir = weights_path
         .map(PathBuf::from)
@@ -1711,7 +1787,7 @@ mod tests {
     #[test]
     fn status_note_never_has_empty_parentheses() {
         for spec in ENV_SPECS {
-            let s = status(&spec.engines[0]);
+            let s = status(spec.engines[0]);
             assert!(
                 !s.note.contains("（）"),
                 "引擎 {} 的状态说明出现空括号：{}",

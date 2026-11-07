@@ -1,4 +1,4 @@
-//! 探针：离线包组包链路端到端自证（《离线语音包制作指导》§3.3 / §3.4）
+//! 探针：离线包组包链路端到端自证（格式依据见 docs/深度逆向报告）
 //!
 //! ## 为什么要这个探针
 //!
@@ -124,6 +124,7 @@ fn main() {
         model_dir: model_dir.to_string_lossy().to_string(),
         avatar_path: None,
         sample_rate: 44100,
+        speaker_id: None,
         gender: 1,
         desc: Some("探针生成的示例音色".to_string()),
         out_dir: out_dir.to_string_lossy().to_string(),

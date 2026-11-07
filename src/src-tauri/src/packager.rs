@@ -2,8 +2,8 @@
 //!
 //! ## 模块定位
 //!
-//! 《离线语音包制作指导-全流程可视化方案》§3.3「ONNX 导出 + 组包」与 §3.4「校验器」
-//! 的 Rust 落地。**全部格式规则来自 `fixtures/` 的 4 个真实语音包样本**
+//! 组包与校验器的 Rust 落地（格式依据见 `docs/深度逆向报告-MultiTTS离线语音包构造与加载机制.md`）。
+//! **全部格式规则来自 `fixtures/` 的 4 个真实语音包样本**
 //! （bdet7s / bdetts_doubao / bdetts_star / larktts）—— 它们是金标准，
 //! 本模块的每一处输出都能被它们验证（见 `parses_real_fixtures` 测试）。
 //!
@@ -36,42 +36,75 @@ pub const ENGINE_CONFIG_TAG: &str = "!!org.nobody.multitts.tts.engine.EngineConf
 pub const PACKAGE_COMPLETE_MARKER: &str = ".package_complete.json";
 
 // ============================================================
-// 引擎代号（PoC-0 待实测项）
+// 引擎代号（PoC-0 已结案：2026-11-06 IDA + Unicorn 静态实证）
 // ============================================================
 
-/// sherpa-onnx 路线在 MultiTTS 里的引擎代号（config.yaml 顶层键）。
+/// sherpa-onnx 路线在 MultiTTS 里的引擎代号（config.yaml 顶层键）= **`sherpa`**。
 ///
-/// ## 为什么这是"待确认"而不是"已确定"
+/// ## 证据（不再是推断）
 ///
-/// 该字符串存在于 MultiTTS 的 **native .so** 里，被 oxorany 混淆保护
-/// （密钥运行时派生，静态不可还原）——《逆向实证报告》§结论 3 已详述。
-/// 文档给出三条获取途径（社区语音包读 config.yaml / 真机「引擎管理→导出数据」/
-/// Frida hook）。**在拿到真值之前，本模块不编造一个看起来像的字符串**。
+/// `libspeexdsp.so` 的 `Java_..._SpeexBridge_code2id`（0x8FF4C）是对全局
+/// `std::map<std::string,int> codeMap` 的查找；该 map 由 `initCodeMap`（0x7C9FC）
+/// 用 36 次 `_lxy_oxor_any_1::X()/Y()` 运行时解密后逐个 insert 填充。
+/// 用 IDA MCP 定位解密块、Unicorn 逐块模拟到 `strlen` 调用点截获明文，
+/// 还原出完整 36 个代号（见 `analysis/re2026/engine_codes_final.txt`）：
 ///
-/// ## 因此的设计
+/// ```text
+/// 1 azure · 2 microsoft · 3 sougou · 4 clipchamp · 5 vcstts · 6 bdotts
+/// 7 msspeech · 8 larktts · 9 xiaomi · 10 huoshan · 11 bdetts · 12 msctts
+/// 13 bytedance · 14 xfpeiyin · 15 mstrans · 16 guagua · 17 edgetts
+/// 18 peiyinya · 19 readspk · 20 weread · **21 sherpa** · 22 isstts
+/// 23 vivo · 24 acapela · 25 samsung · 26 vocalizer · 27 ggtrans
+/// 28 cereproc · 29 gemini · 30 filmora · 31 espeak · 32 google
+/// 33 namiai · 34 doubao · 35 audio · 36 system
+/// ```
 ///
-/// - 默认值取逆向报告中最可能的形态（`sherpa` 后缀式命名，与已知代号
-///   `bdetts` / `larktts` 的构词一致），但**明确标注为待确认**；
-/// - 允许通过**用户设置**覆盖（真机测出真值后一次改正，无需改代码）；
-/// - 校验器会把"代号未经真机确认"作为**警告**如实告知，而不是假装通过。
+/// 与 Java 层四处独立交叉吻合：`O6.i.load` 工厂 **case 21 = `t4.d`**（sherpa 引擎）、
+/// `K6.d.g()` 8 个内置引擎、`K6.d.h()` 12 个 UI 白名单、`Config` 6 个遗留字段、
+/// 以及 5 个真实包的顶层键，全部落在这 36 个之内。
 ///
-/// 这与项目「诚实原则」一致：宁可显示"待确认"，也不给一个可能错误的确定值。
-pub const ENGINE_CODE_SHERPA_DEFAULT: &str = "sherpaonnx";
+/// 仍保留"用户可覆盖"设计（换版本/换分支包时无需改代码），但不再标为待确认。
+pub const ENGINE_CODE_SHERPA_DEFAULT: &str = "sherpa";
 
-/// 已知的引擎代号（来自 4 个 fixtures 样本的顶层键 + 反编译解出的 40+ 代号体系）。
-/// 用于校验器判断"代号是否像合法代号"。
+/// MultiTTS 1.8.3 的全部 36 个引擎代号（IDA + Unicorn 静态实证，见上）。
+/// 校验器据此提示"代号是否会被 code2id 认识"，但**不阻断**未知代号。
 const KNOWN_ENGINE_CODES: &[&str] = &[
-    // fixtures 实测样本
-    "bdetts",
-    "larktts",
-    // 逆向报告 §2.1 提到的其他闭源引擎（case 1~20 体系）
-    "sougou",
-    "msctts",
+    "azure",
     "microsoft",
+    "sougou",
+    "clipchamp",
     "vcstts",
     "bdotts",
-    // 本项目的 sherpa 路线
-    ENGINE_CODE_SHERPA_DEFAULT,
+    "msspeech",
+    "larktts",
+    "xiaomi",
+    "huoshan",
+    "bdetts",
+    "msctts",
+    "bytedance",
+    "xfpeiyin",
+    "mstrans",
+    "guagua",
+    "edgetts",
+    "peiyinya",
+    "readspk",
+    "weread",
+    ENGINE_CODE_SHERPA_DEFAULT, // 21 sherpa
+    "isstts",
+    "vivo",
+    "acapela",
+    "samsung",
+    "vocalizer",
+    "ggtrans",
+    "cereproc",
+    "gemini",
+    "filmora",
+    "espeak",
+    "google",
+    "namiai",
+    "doubao",
+    "audio",
+    "system",
 ];
 
 /// 代号形态是否合法（MultiTTS 限制：字母数字与下划线）
@@ -82,8 +115,11 @@ pub fn is_valid_engine_code(code: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// 已知代号（用于校验器给"未知代号"提示，但**不阻断** —— code2id 未匹配返回 64，
-/// 走 default 分支不崩溃，是开放式体系，见逆向报告）
+/// 已知代号（用于校验器给"未知代号"提示，但**不阻断**）。
+///
+/// 1.8.3 实证：`code2id` 未匹配时会把该字符串以 value=0 **插入 codeMap 并返回 0**，
+/// 工厂走 `default` 分支（`R6.b`），不崩溃。旧文档写的"返回 64"实际是
+/// `operator new(0x40)` 的分配大小被误读成了返回值。
 pub fn is_known_engine_code(code: &str) -> bool {
     KNOWN_ENGINE_CODES.contains(&code)
 }
@@ -363,6 +399,18 @@ pub fn generate_config_yaml(group: &SpeakerGroup) -> String {
         }
     }
     out
+}
+
+/// 引擎显示名：与 5 个真实语音包的 `engines.yaml` 逐字一致。
+/// 未知代号回退为代号本身（不编造名字）。
+pub fn engine_display_name(code: &str) -> &str {
+    match code {
+        "bdetts" => "BDeTTS",
+        "xiaomi" => "小米语音",
+        "sougou" => "搜狗TTS",
+        "sherpa" => "Sherpa ONNX",
+        _ => code, // 未实证的代号如实回退，不编造名字
+    }
 }
 
 /// 生成 engines.yaml（可选文件，MultiTTS 缺省包含所有引擎）。
@@ -742,18 +790,28 @@ pub fn validate_package_dir(package_dir: &Path, engine_code: &str) -> Validation
     }
 
     // ── 规则 3：模型目录存在且含可加载特征文件 ──
-    // 支持两种布局：`<pkg>/<code>/` 与 `<pkg>/voice/<code>/`
+    // 支持三种布局：
+    //   `<pkg>/<engine_code>/<modelDir>/` ← sherpa 包实证布局（t4.b.a 拼 voice/sherpa/<modelDir>）
+    //   `<pkg>/<code>/`                    ← 旧版组包器 / 部分第三方包
+    //   `<pkg>/voice/<code>/`              ← 手工摆放
     let voice_sub = package_dir.join("voice");
+    let engine_sub = package_dir.join(engine_code);
     let mut any_model_ok = false;
     for md in &model_dirs {
-        let cands = [package_dir.join(md), voice_sub.join(md)];
+        let cands = [
+            engine_sub.join(md),
+            package_dir.join(md),
+            voice_sub.join(md),
+        ];
         let found = cands.iter().find(|p| p.is_dir());
         match found {
             None => {
                 items.push(CheckItem {
                     id: format!("model.dir.{md}"),
                     severity: Severity::Error,
-                    message: format!("找不到模型目录「{md}」（期望在包内 `<包>/` 或 `<包>/voice/` 下）"),
+                    message: format!(
+                        "找不到模型目录「{md}」（期望 `<包>/{engine_code}/{md}/`、`<包>/{md}/` 或 `<包>/voice/{md}/`）"
+                    ),
                     passed: false,
                 });
             }
@@ -832,19 +890,20 @@ pub fn validate_package_dir(package_dir: &Path, engine_code: &str) -> Validation
         passed: code_ok,
     });
 
-    // ── 规则 5（警告）：代号是否经真机确认 ──
-    // 这是本模块**唯一**无法自行验证的项，诚实标注而非假装通过。
+    // ── 规则 5（警告）：代号是否在 1.8.3 实证的 36 个代号表内 ──
+    // 该表由 IDA + Unicorn 静态还原（见 ENGINE_CODE_SHERPA_DEFAULT 注释）。
+    // 不在此表通常意味着用户手填了别的代号，或目标机是其它 MultiTTS 版本。
     let known = is_known_engine_code(engine_code);
     items.push(CheckItem {
         id: "engine.code.confirmed".into(),
         severity: Severity::Warning,
         message: if known {
-            format!("引擎代号「{engine_code}」在已知代号表中")
+            format!("引擎代号「{engine_code}」在 MultiTTS 1.8.3 实证代号表内")
         } else {
             format!(
-                "引擎代号「{engine_code}」未在已知代号表中 —— \
-                 MultiTTS 对未知代号走兜底分支（不崩溃），但可能不出声。\
-                 建议真机「引擎管理 → 导出数据」读出实际代号后在设置中改正"
+                "引擎代号「{engine_code}」不在 1.8.3 实证的 36 个代号中 —— \
+                 code2id 会把它记为 0 走兜底分支（不崩溃），但不会出声。\
+                 若目标机是其它版本，请在引擎代号输入框中覆盖"
             )
         },
         passed: known,
@@ -868,13 +927,28 @@ pub fn validate_package_zip(zip_path: &Path) -> Result<ValidationReport, String>
     let mut has_nested_config = false;
     let mut onnx_in_zip = 0usize;
     let mut tokens_in_zip = false;
+    let mut dir_entries: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut missing_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut first_entry: Option<String> = None;
 
     for i in 0..archive.len() {
         let Ok(entry) = archive.by_index(i) else {
             continue;
         };
         let name = entry.name().to_string();
+        if i == 0 {
+            first_entry = Some(name.clone());
+        }
         let norm = name.replace('\\', "/");
+        if entry.is_dir() {
+            let d = norm.trim_end_matches('/');
+            let mut prefix = String::new();
+            for part in d.split('/').filter(|s| !s.is_empty()) {
+                prefix.push_str(part);
+                prefix.push('/');
+                dir_entries.insert(prefix.clone());
+            }
+        }
         let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
         if let Some(top) = parts.first() {
             top_level.insert((*top).to_string(), ());
@@ -890,6 +964,16 @@ pub fn validate_package_zip(zip_path: &Path) -> Result<ValidationReport, String>
         }
         if norm.to_ascii_lowercase().ends_with("tokens.txt") {
             tokens_in_zip = true;
+        }
+        if !entry.is_dir() {
+            let mut prefix = String::new();
+            for part in &parts[..parts.len().saturating_sub(1)] {
+                prefix.push_str(part);
+                prefix.push('/');
+                if !dir_entries.contains(&prefix) {
+                    missing_dirs.insert(prefix.clone());
+                }
+            }
         }
     }
 
@@ -931,6 +1015,51 @@ pub fn validate_package_zip(zip_path: &Path) -> Result<ValidationReport, String>
             "包内没找到 tokens.txt —— 中文模型缺它会读不出字".into()
         },
         passed: tokens_in_zip,
+    });
+
+    // 规则：条目顺序（真机导入的硬性要求，2026-11-06 真机失败后补上）
+    //
+    // `h7.d.p()` 用 ZipInputStream **顺序扫描**条目名来判定包类型，
+    // 命中 config.yaml/engines.yaml/... 之一即 close() 返回。
+    // 5 个真实包一律 config.yaml 第 0 条、engines.yaml 第 1 条。
+    items.push(CheckItem {
+        id: "zip.entry.order".into(),
+        severity: Severity::Error,
+        message: if first_entry.as_deref() == Some("config.yaml") {
+            "config.yaml 位于压缩包第 0 条（与真实包一致）✓".into()
+        } else {
+            format!(
+                "config.yaml 不在第 0 条（当前第 0 条是「{}」）—— \
+                 MultiTTS 顺序扫描条目判定包类型，位置不对会导致导入失败或解压 0.00M",
+                first_entry.as_deref().unwrap_or("空包")
+            )
+        },
+        passed: first_entry.as_deref() == Some("config.yaml"),
+    });
+
+    // 规则：**显式目录条目**（真机导入的硬性要求，2026-11-06 真机失败后补上）
+    //
+    // `h7.d.a()` 只对目录条目调 mkdirs()，对文件条目直接 createNewFile() 且
+    // 不创建父目录。缺目录条目 → `IOException: No such file or directory`。
+    // 5 个真实可导入包全部满足此规则，故这里设为 Error 级阻断交付。
+    let mut missing: Vec<String> = missing_dirs.iter().cloned().collect();
+    missing.sort();
+    items.push(CheckItem {
+        id: "zip.dir.entries".into(),
+        severity: Severity::Error,
+        message: if missing.is_empty() && !dir_entries.is_empty() {
+            format!("包内 {} 个目录条目齐全，每一级父目录都有显式目录项 ✓", dir_entries.len())
+        } else if dir_entries.is_empty() {
+            "包内没有任何目录条目 —— MultiTTS 解压时不会创建子目录，\
+             导入必然报 IOException: No such file or directory（请用本项目组包器重新打包）"
+                .into()
+        } else {
+            format!(
+                "这些父目录缺少显式目录条目，真机解压会失败：{}",
+                missing.join("、")
+            )
+        },
+        passed: missing.is_empty() && !dir_entries.is_empty(),
     });
 
     Ok(ValidationReport::new(
@@ -987,14 +1116,141 @@ pub struct PackRequest {
     pub model_dir: String,
     /// 头像文件（绝对路径，可选）
     pub avatar_path: Option<String>,
-    /// 采样率（跟随模型）
+    /// 采样率（跟随模型）。传 0 时从 model.onnx 的 metadata `sample_rate` 自动读取。
+    #[serde(default)]
     pub sample_rate: u32,
+    /// 多说话人模型里的 sid。省略时从 ONNX metadata 自动推断（见 `resolve_speaker_id`）。
+    ///
+    /// 本项目的声纹适配流程会把新音色烘焙成第 175 个说话人，必须显式传 "174"；
+    /// 旧版硬编码 "0" 会让手机端永远播底模第 0 号音色。
+    #[serde(default)]
+    pub speaker_id: Option<String>,
     /// 性别 0 女 / 1 男
     pub gender: u8,
     /// 描述（可选）
     pub desc: Option<String>,
     /// 输出目录（zip 落在这里）
     pub out_dir: String,
+}
+
+/// 极简 ONNX protobuf 解析：只取 `ModelProto.metadata_props`（field 14，
+/// 嵌套 `StringStringEntryProto{key=1,value=2}`）。
+///
+/// 不引入 protobuf 依赖即可读出 sherpa-onnx 写入的 `sample_rate` / `n_speakers` /
+/// `model_type` —— 这三个值决定 config.yaml 的 `sampleRate` 与 `speakerId` 是否合法。
+pub fn onnx_metadata(path: &std::path::Path) -> std::collections::HashMap<String, String> {
+    use std::collections::HashMap;
+    let mut out = HashMap::new();
+    let Ok(bytes) = std::fs::read(path) else {
+        return out;
+    };
+    let mut p = 0usize;
+
+    fn varint(b: &[u8], p: &mut usize) -> Option<u64> {
+        let mut v = 0u64;
+        for s in (0..70).step_by(7) {
+            if *p >= b.len() {
+                return None;
+            }
+            let c = b[*p];
+            *p += 1;
+            v |= ((c & 0x7f) as u64) << s;
+            if c & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    }
+    fn field(b: &[u8], p: &mut usize) -> Option<(u32, u8)> {
+        let tag = varint(b, p)?;
+        Some(((tag >> 3) as u32, (tag & 7) as u8))
+    }
+    fn skip(b: &[u8], p: &mut usize, wire: u8) -> Option<()> {
+        match wire {
+            0 => { varint(b, p)?; }
+            1 => *p += 8,
+            2 => {
+                let n = varint(b, p)? as usize;
+                *p += n;
+            }
+            5 => *p += 4,
+            _ => return None,
+        }
+        Some(())
+    }
+    fn read_bytes<'a>(b: &'a [u8], p: &mut usize) -> Option<&'a [u8]> {
+        let n = varint(b, p)? as usize;
+        if *p + n > b.len() {
+            return None;
+        }
+        let s = &b[*p..*p + n];
+        *p += n;
+        Some(s)
+    }
+
+    while p < bytes.len() {
+        let Ok(_) = (|| -> Result<(), ()> {
+            let (num, wire) = field(&bytes, &mut p).ok_or(())?;
+            if num == 14 && wire == 2 {
+                let sub = read_bytes(&bytes, &mut p).ok_or(())?;
+                let mut q = 0usize;
+                let mut key = String::new();
+                let mut val = String::new();
+                while q < sub.len() {
+                    let (n2, w2) = field(sub, &mut q).ok_or(())?;
+                    if w2 != 2 {
+                        break;
+                    }
+                    let s = read_bytes(sub, &mut q).ok_or(())?;
+                    if n2 == 1 {
+                        key = String::from_utf8_lossy(s).into_owned();
+                    } else if n2 == 2 {
+                        val = String::from_utf8_lossy(s).into_owned();
+                    }
+                }
+                if !key.is_empty() {
+                    out.insert(key, val);
+                }
+            } else {
+                skip(&bytes, &mut p, wire).ok_or(())?;
+            }
+            Ok(())
+        })() else {
+            break;
+        };
+    }
+    out
+}
+
+/// 解析本次打包应写入的实际参数：sample_rate、speaker_id、n_speakers。
+fn resolve_speaker_params(req: &PackRequest, model_root: &std::path::Path) -> (u32, String, Option<u32>) {
+    let mut sample_rate = req.sample_rate;
+    let mut n_speakers: Option<u32> = None;
+    let mut speaker_id = req.speaker_id.clone().unwrap_or_else(|| "0".to_string());
+
+    if let Some(onnx) = std::fs::read_dir(model_root)
+        .ok()
+        .and_then(|it| {
+            it.flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().map(|x| x.eq_ignore_ascii_case("onnx")).unwrap_or(false))
+        })
+    {
+        let meta = onnx_metadata(&onnx);
+        if sample_rate == 0 {
+            sample_rate = meta.get("sample_rate").and_then(|v| v.parse().ok()).unwrap_or(0);
+        }
+        n_speakers = meta.get("n_speakers").and_then(|v| v.parse().ok());
+        if req.speaker_id.is_none() {
+            // 声纹适配包把新音色烘焙在最后一行；检测到 n_speakers>1 且目录带
+            // model_meta 标记时，调用方应显式传 speaker_id（此处保持缺省 0）。
+            speaker_id = "0".to_string();
+        }
+    }
+    if sample_rate == 0 {
+        sample_rate = 8000;
+    }
+    (sample_rate, speaker_id, n_speakers)
 }
 
 /// README.txt 内容 —— 手机端三步图文（文档 §5 Step 5 要求"自动附一份"）
@@ -1021,7 +1277,29 @@ fn readme_text(voice_name: &str) -> String {
     )
 }
 
-/// 递归收集目录下所有文件（相对路径, 绝对路径, 大小）
+/// 该文件是否属于「下载器残留 / macOS 隔离属性 / 说明文档」，不应进包。
+///
+/// 依据 5 个真实语音包逐条对账：包内只有 `config.yaml`、`engines.yaml`、
+/// `<引擎>/...` 下的模型与头像资源，没有 `.download_complete.json`、
+/// `__MACOSX/._*`（AppleDouble）、`.gitattributes`、`README.md`。
+/// 尤其 `t4.b.a` 会用 README 里的关键字判定 Kokoro/Kitten/Matcha 分支，
+/// 混入一个无关的 README.md 可能让分支判定走错。
+fn is_packaging_noise(rel: &Path) -> bool {
+    rel.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        s.starts_with('.') || s == "__MACOSX"
+    }) || rel
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("md"))
+        .unwrap_or(false)
+        // 试听产物（preview-*.wav / preview_*.wav）不应进包
+        || rel
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase().starts_with("preview"))
+            .unwrap_or(false)
+}
+
+/// 递归收集目录下所有文件（相对路径, 绝对路径, 大小），过滤非资源文件。
 fn collect_files(root: &Path) -> Result<Vec<(PathBuf, PathBuf, u64)>, String> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -1038,6 +1316,9 @@ fn collect_files(root: &Path) -> Result<Vec<(PathBuf, PathBuf, u64)>, String> {
                     .strip_prefix(root)
                     .map_err(|_| "计算相对路径失败".to_string())?
                     .to_path_buf();
+                if is_packaging_noise(&rel) {
+                    continue;
+                }
                 out.push((rel, p, meta.len()));
             }
         }
@@ -1109,9 +1390,19 @@ pub fn pack_offline_package(
 
     // ── 阶段 2：生成 config.yaml ──
     send_stage("config", "正在生成 config.yaml…");
+    let (sample_rate, speaker_id, n_speakers) = resolve_speaker_params(req, &model_root);
+    if let Some(n) = n_speakers {
+        let sid: u32 = speaker_id.parse().unwrap_or(u32::MAX);
+        if sid >= n {
+            return Err(format!(
+                "speakerId「{speaker_id}」越界：模型只有 {n} 个说话人（合法范围 0..{}）",
+                n - 1
+            ));
+        }
+    }
     let mut sp = SpeakerEntry::new(&req.voice_code, &req.voice_name);
     sp.gender = req.gender;
-    sp.sample_rate = req.sample_rate;
+    sp.sample_rate = sample_rate;
     sp.desc = req.desc.clone();
     // 头像文件名 = <code>.<ext>，写进 config.yaml 的 avatar 字段
     // （用 `if let` 而非 `is_some() + unwrap()`：后者在 clippy 里是冗余且易错的写法）
@@ -1122,11 +1413,19 @@ pub fn pack_offline_package(
             .unwrap_or_else(|| "png".to_string());
         sp.avatar = Some(format!("{}.{}", req.voice_code, ext));
     }
-    sp.param = Some(ParamJson::for_model(&req.voice_code).to_json()?);
+    let mut param = ParamJson::for_model(&req.voice_code);
+    param.speaker_id = speaker_id.clone();
+    sp.param = Some(param.to_json()?);
     let config_yaml = generate_config_yaml(&SpeakerGroup {
         engine_code: req.engine_code.clone(),
         speakers: vec![sp],
     });
+    // engines.yaml 一旦存在就会**整体替换** MultiTTS 的引擎表（K6.d.i/m：
+    // 先 DELETE ALL 再 INSERT），不是"可选补充"。显式写出可保证声明与包一致。
+    // engines.yaml 的 name 是**引擎显示名**，不是音色名。
+    // 5 个真实包逐字实证：bdetts→"BDeTTS"、xiaomi→"小米语音"、sougou→"搜狗TTS"。
+    // 旧代码把 voice_name 写在这里，导入后引擎列表会显示成音色名，语义错误。
+    let engines_yaml = generate_engines_yaml(&req.engine_code, engine_display_name(&req.engine_code));
 
     // ── 阶段 3：写 zip（流式 + 字节进度）──
     let out_dir = PathBuf::from(&req.out_dir);
@@ -1148,6 +1447,7 @@ pub fn pack_offline_package(
         .unwrap_or(0);
     let total: u64 = files.iter().map(|(_, _, s)| *s).sum::<u64>()
         + config_yaml.len() as u64
+        + engines_yaml.len() as u64
         + readme_text(&req.voice_name).len() as u64
         + avatar_len;
 
@@ -1156,6 +1456,53 @@ pub fn pack_offline_package(
     let mut zw = zip::ZipWriter::new(file);
     let opt: zip::write::FileOptions<'_, ()> =
         zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    // ── 显式目录条目（真机导入的硬性要求，缺了必失败）──
+    //
+    // 反编译 `h7.d.a()`（MultiTTS 1.8.3 的解压函数）：
+    //   ZipInputStream 逐条遍历；
+    //   if (entry.isDirectory()) new File(dest, name).mkdirs();
+    //   else new File(dest, name).createNewFile();   ← **不创建父目录**
+    //
+    // 也就是说，只要 zip 里没有 `<engine>/`、`sherpa/shala/` 这样的目录条目，
+    // 写到第一个带路径的文件时 `createNewFile()` 就会抛
+    // `IOException: No such file or directory`，解压中断。
+    // 5 个真实可导入包逐条核对：每个文件的**每一级**父目录都有显式目录条目，
+    // 且都放在文件条目之前。这里完全照做。
+    let mut inner_files: Vec<String> = files
+        .iter()
+        .map(|(rel, _, _)| {
+            format!(
+                "{}/{}/{}",
+                req.engine_code,
+                req.voice_code,
+                rel.to_string_lossy().replace('\\', "/")
+            )
+        })
+        .collect();
+    if let Some(ap) = &req.avatar_path {
+        let p = PathBuf::from(ap);
+        if p.is_file() {
+            let ext = p
+                .extension()
+                .map(|e| e.to_string_lossy().to_string())
+                .unwrap_or_else(|| "png".to_string());
+            let name = format!("{}.{}", req.voice_code, ext);
+            inner_files.push(format!("{}/avatar/{}", req.engine_code, name));
+            inner_files.push(name);
+        }
+    }
+    let mut dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for inner in &inner_files {
+        let parts: Vec<&str> = inner.split('/').collect();
+        for k in 1..parts.len() {
+            dirs.insert(format!("{}/", parts[..k].join("/")));
+        }
+    }
+    // 真实包无论有没有头像都带 `<engine>/avatar/`；保持一致，避免某些版本取图失败
+    dirs.insert(format!("{}/avatar/", req.engine_code));
+    let mut dir_list: Vec<String> = dirs.into_iter().collect();
+    dir_list.sort_by_key(|d| (d.matches('/').count(), d.clone()));
 
     let mut done: u64 = 0;
     let mut count: u32 = 0;
@@ -1173,7 +1520,13 @@ pub fn pack_offline_package(
         });
     };
 
-    // ① config.yaml（必须首层）
+    // ① config.yaml —— **必须是 zip 的第一个条目**
+    //
+    // 反编译 `h7.d.p()`：它用 ZipInputStream **顺序扫描**条目名，
+    // 命中 `config.yaml / engines.yaml / roles.yaml / voice_pool.yaml / hanlp.properties`
+    // 之一就立刻 close() 并据此判定包类型。5 个真实包一律把 config.yaml 放第 0 条、
+    // engines.yaml 放第 1 条 —— 顺序不是习惯，是导入器判定逻辑依赖的。
+    // 旧实现把目录条目排在最前，config.yaml 落到第 4 条，属于**偏离真实包结构**。
     zw.start_file("config.yaml", opt)
         .map_err(|e| format!("写入 config.yaml 失败：{e}"))?;
     zw.write_all(config_yaml.as_bytes())
@@ -1182,7 +1535,32 @@ pub fn pack_offline_package(
     count += 1;
     emit(done, "config.yaml");
 
-    // ② 模型目录内所有文件 → zip 内 `<code>/<相对路径>`
+    // ①-b engines.yaml（同为根层声明文件，真实包固定在第 1 条）
+    zw.start_file("engines.yaml", opt)
+        .map_err(|e| format!("写入 engines.yaml 失败：{e}"))?;
+    zw.write_all(engines_yaml.as_bytes())
+        .map_err(|e| format!("写入 engines.yaml 失败：{e}"))?;
+    done += engines_yaml.len() as u64;
+    count += 1;
+    emit(done, "engines.yaml");
+
+    // ①-c 目录条目（必须在所有带路径的文件之前）
+    //
+    // `h7.d.a()` 只对 isDirectory 条目调 mkdirs()，文件条目直接 createNewFile()。
+    // 所以目录条目必须**先于**其下的文件出现，否则真机抛
+    // `IOException: No such file or directory`（2026-11-06 真机实证）。
+    for d in &dir_list {
+        zw.add_directory(d.clone(), opt)
+            .map_err(|e| format!("写入目录条目 {d} 失败：{e}"))?;
+    }
+
+    // ② 模型目录内所有文件 → zip 内 `<引擎代号>/<code>/<相对路径>`
+    //
+    // 依据 REA 反编译 t4.b.a：模型根目录 =
+    //   context.getExternalFilesDir("voice") + "/sherpa/" + <modelDir>
+    // 而导入时 zip 解压目标就是 getExternalFilesDir("voice")（h7.r.i），
+    // 因此 zip 内必须带 `<引擎代号>/` 这一层，否则 App 在 voice/<modelDir>/
+    // 找不到模型，报 "Model directory [...] can not be empty."。
     for (rel, abs, size) in &files {
         if cancel.load(Ordering::Relaxed) {
             drop(zw);
@@ -1191,7 +1569,8 @@ pub fn pack_offline_package(
         }
         // zip 内路径统一用正斜杠（zip 规范）
         let inner = format!(
-            "{}/{}",
+            "{}/{}/{}",
+            req.engine_code,
             req.voice_code,
             rel.to_string_lossy().replace('\\', "/")
         );
@@ -1219,6 +1598,10 @@ pub fn pack_offline_package(
     }
 
     // ③ 头像（若有）
+    //
+    // 5 个真实包一律把头像放在 `<引擎代号>/avatar/`，故主路径写这里；
+    // 同时在根层再放一份同名文件，兼容旧版实现/其它取图路径（成本仅数 KB）。
+    // config.yaml 的 avatar 字段仍只写文件名 `<code>.<ext>`。
     if let Some(ap) = &req.avatar_path {
         let p = PathBuf::from(ap);
         if p.is_file() {
@@ -1226,15 +1609,20 @@ pub fn pack_offline_package(
                 .extension()
                 .map(|e| e.to_string_lossy().to_string())
                 .unwrap_or_else(|| "png".to_string());
-            let inner = format!("{}.{}", req.voice_code, ext);
-            zw.start_file(&inner, opt)
-                .map_err(|e| format!("写入头像失败：{e}"))?;
+            let file_name = format!("{}.{}", req.voice_code, ext);
             let bytes = std::fs::read(&p).map_err(|e| format!("读取头像失败：{e}"))?;
-            zw.write_all(&bytes)
-                .map_err(|e| format!("写入头像失败：{e}"))?;
+            for inner in [
+                format!("{}/avatar/{}", req.engine_code, file_name),
+                file_name.clone(),
+            ] {
+                zw.start_file(&inner, opt)
+                    .map_err(|e| format!("写入头像失败：{e}"))?;
+                zw.write_all(&bytes)
+                    .map_err(|e| format!("写入头像失败：{e}"))?;
+            }
             done += bytes.len() as u64;
             count += 1;
-            emit(done, &inner);
+            emit(done, &file_name);
         }
     }
 
@@ -1408,7 +1796,11 @@ fn parse_voices_from_dir(dir: &Path) -> (Vec<ImportedVoice>, String) {
                 .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
                 .and_then(|v| v.get("modelDir").and_then(|x| x.as_str()).map(String::from))
                 .unwrap_or_else(|| sp.code.clone());
-            let cands = [dir.join(&md_name), dir.join("voice").join(&md_name)];
+            let cands = [
+                dir.join(&g.engine_code).join(&md_name),
+                dir.join(&md_name),
+                dir.join("voice").join(&md_name),
+            ];
             let model_dir = cands
                 .iter()
                 .find(|p| p.is_dir())
@@ -1696,7 +2088,7 @@ mod tests {
     /// 引擎代号形态校验（MultiTTS 限制字母数字下划线）
     #[test]
     fn engine_code_validation() {
-        assert!(is_valid_engine_code("sherpaonnx"));
+        assert!(is_valid_engine_code("sherpa"));
         assert!(is_valid_engine_code("bdetts"));
         assert!(is_valid_engine_code("my_engine_1"));
         assert!(!is_valid_engine_code(""));
@@ -1770,7 +2162,7 @@ mod tests {
         let cfg = "sherpaonnx:\n- !!org.nobody.multitts.tts.speaker.Speaker\n  code: m\n  name: M\n  param: '{\"modelDir\":\"m\"}'\n";
         std::fs::write(base.join("config.yaml"), cfg).unwrap();
 
-        let report = validate_package_dir(&base, "sherpaonnx");
+        let report = validate_package_dir(&base, "sherpa");
         let branch = report
             .items
             .iter()
@@ -1798,9 +2190,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// **诚实性**：未确认的代号应产生 Warning（而非假装通过）
+    /// **诚实性**：不在实证代号表内的代号应产生 Warning（而非假装通过）
     #[test]
     fn unconfirmed_engine_code_produces_warning_not_pass() {
+        // 2026-11-06 实证结论：sherpa-onnx 的代号是 `sherpa`（case 21），必须被识别
+        assert!(is_known_engine_code("sherpa"), "sherpa 必须在 36 代号表内");
+        assert_eq!(ENGINE_CODE_SHERPA_DEFAULT, "sherpa");
         let dir = fixtures_dir();
         let text = std::fs::read_to_string(dir.join("bdet7s.config.yaml"))
             .expect("fixtures/bdet7s.config.yaml 必须可读（金标准样本）");
@@ -1887,8 +2282,10 @@ mod tests {
             let mut zw = zip::ZipWriter::new(f);
             let opt: zip::write::FileOptions<'_, ()> =
                 zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            // 顺序对齐真实包：config.yaml 必须第 0 条
             zw.start_file("config.yaml", opt).unwrap();
             zw.write_all(b"bdetts:\n").unwrap();
+            zw.add_directory("m/", opt).unwrap();
             zw.start_file("m/model.onnx", opt).unwrap();
             zw.write_all(b"fake-onnx").unwrap();
             zw.start_file("m/tokens.txt", opt).unwrap();
@@ -1898,7 +2295,8 @@ mod tests {
         let r = validate_package_zip(&good).expect("应能解析");
         let top = r.items.iter().find(|i| i.id == "zip.top.config").unwrap();
         assert!(top.passed, "首层 config.yaml 应通过：{}", top.message);
-        assert!(r.ok, "结构正确的包应判定可交付");
+        // 缺 tokens.txt 时该条为 Warning，但仍应可交付
+        assert!(r.ok, "结构正确的包应判定可交付：{:?}", r.items);
 
         // ② 错误布局：config.yaml 被包在子目录（最常见的用户错误）
         let nested = std::env::temp_dir().join("mts-zip-nested.zip");
@@ -1927,12 +2325,71 @@ mod tests {
         let _ = std::fs::remove_file(&nested);
     }
 
+    /// 真机回归：没有显式目录条目的包必须被判为不可交付
+    /// （2026-11-06 真机报 `IOException: No such file or directory` 的根因）
+    #[test]
+    fn zip_without_directory_entries_is_rejected() {
+        use std::io::Write;
+        let p = std::env::temp_dir().join("mts-zip-nodirs.zip");
+        {
+            let f = std::fs::File::create(&p).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opt: zip::write::FileOptions<'_, ()> =
+                zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("config.yaml", opt).unwrap();
+            zw.write_all(b"sherpa:\n").unwrap();
+            zw.start_file("sherpa/abc/model.onnx", opt).unwrap();
+            zw.write_all(b"x").unwrap();
+            zw.finish().unwrap();
+        }
+        let r = validate_package_zip(&p).expect("应能解析");
+        let item = r.items.iter().find(|i| i.id == "zip.dir.entries").unwrap();
+        assert!(!item.passed, "无目录条目必须判失败：{}", item.message);
+        assert_eq!(item.severity, Severity::Error);
+        assert!(item.message.contains("No such file or directory"));
+        assert!(!r.ok);
+
+        // 补上两级目录条目后应通过
+        let p2 = std::env::temp_dir().join("mts-zip-withdirs.zip");
+        {
+            let f = std::fs::File::create(&p2).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opt: zip::write::FileOptions<'_, ()> =
+                zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.add_directory("sherpa/", opt).unwrap();
+            zw.add_directory("sherpa/abc/", opt).unwrap();
+            zw.start_file("config.yaml", opt).unwrap();
+            zw.write_all(b"sherpa:\n").unwrap();
+            zw.start_file("sherpa/abc/model.onnx", opt).unwrap();
+            zw.write_all(b"x").unwrap();
+            zw.start_file("sherpa/abc/tokens.txt", opt).unwrap();
+            zw.write_all(b"tok").unwrap();
+            zw.finish().unwrap();
+        }
+        let r2 = validate_package_zip(&p2).expect("应能解析");
+        let item2 = r2.items.iter().find(|i| i.id == "zip.dir.entries").unwrap();
+        assert!(item2.passed, "两级目录条目齐全应通过：{}", item2.message);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&p2);
+    }
+
     /// engines.yaml 生成形态（对照 fixtures 样本）
     #[test]
     fn engines_yaml_shape_matches_sample() {
         let y = generate_engines_yaml("bdetts", "BDeTTS");
         assert!(y.starts_with(&format!("{ENGINE_CONFIG_TAG}\n")), "应以标签开头");
         assert!(y.contains("\nengines:\n- code: bdetts\n  name: BDeTTS\n  note: null\n"));
+    }
+
+    /// engines.yaml 里必须是引擎显示名，不能把音色名写进去（真实样本逐字实证）
+    #[test]
+    fn engines_yaml_uses_engine_display_name() {
+        let y = generate_engines_yaml("sherpa", engine_display_name("sherpa"));
+        assert!(y.contains("name: Sherpa ONNX"), "引擎名应来自实证映射：{y}");
+        assert_eq!(engine_display_name("bdetts"), "BDeTTS");
+        assert_eq!(engine_display_name("xiaomi"), "小米语音");
+        assert_eq!(engine_display_name("sougou"), "搜狗TTS");
+        assert_eq!(engine_display_name("some_future_engine"), "some_future_engine");
     }
 
     /// 解析器应容忍未知字段与注释（第三方包可能带额外内容）
@@ -2008,10 +2465,11 @@ engineB:
         let req = PackRequest {
             voice_name: "小明的声音".into(),
             voice_code: "xiaoming".into(),
-            engine_code: "sherpaonnx".into(),
+            engine_code: "sherpa".into(),
             model_dir: model_dir.to_string_lossy().to_string(),
             avatar_path: None,
             sample_rate: 44100,
+            speaker_id: None,
             gender: 1,
             desc: Some("test voice".into()),
             out_dir: out_dir.to_string_lossy().to_string(),
@@ -2034,7 +2492,7 @@ engineB:
         assert_eq!(report.voices.len(), 1, "should read back exactly 1 voice");
         let v = &report.voices[0];
         assert_eq!(v.code, "xiaoming");
-        assert_eq!(v.engine_code, "sherpaonnx");
+        assert_eq!(v.engine_code, "sherpa");
         assert_eq!(v.gender, 1, "gender must be preserved");
         assert_eq!(v.sample_rate, 44100, "sample rate must be preserved");
         assert_eq!(v.desc.as_deref(), Some("test voice"));
@@ -2064,10 +2522,11 @@ engineB:
         let req = PackRequest {
             voice_name: "avatar-voice".into(),
             voice_code: "withface".into(),
-            engine_code: "sherpaonnx".into(),
+            engine_code: "sherpa".into(),
             model_dir: model_dir.to_string_lossy().to_string(),
             avatar_path: Some(avatar.to_string_lossy().to_string()),
             sample_rate: 44100,
+            speaker_id: None,
             gender: 0,
             desc: None,
             out_dir: out_dir.to_string_lossy().to_string(),
@@ -2080,12 +2539,22 @@ engineB:
         let names: Vec<String> = (0..ar.len())
             .filter_map(|i| ar.by_index(i).ok().map(|e| e.name().to_string()))
             .collect();
-        assert!(names.iter().any(|n| n == "withface.png"), "avatar in zip: {names:?}");
+        assert!(names.iter().any(|n| n == "withface.png"), "legacy root avatar: {names:?}");
+        assert!(
+            names.iter().any(|n| n == "sherpa/avatar/withface.png"),
+            "avatar under <engine>/avatar/: {names:?}"
+        );
         assert!(names.iter().any(|n| n == "README.txt"), "README in zip: {names:?}");
         assert!(names.iter().any(|n| n == "config.yaml"), "top-level config: {names:?}");
+        assert!(names.iter().any(|n| n == "engines.yaml"), "engines.yaml: {names:?}");
+        // 实证布局：模型必须带 <引擎代号>/ 这一层，否则 App 找不到模型目录
         assert!(
-            names.iter().any(|n| n.starts_with("withface/")),
-            "model files under <code>/ : {names:?}"
+            names.iter().any(|n| n.starts_with("sherpa/withface/")),
+            "model files under <engine>/<code>/ : {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.starts_with("withface/")),
+            "model files must NOT be at zip root: {names:?}"
         );
 
         // config.yaml 的 avatar 字段须与实际文件名一致
@@ -2114,10 +2583,11 @@ engineB:
         let req = PackRequest {
             voice_name: "bad".into(),
             voice_code: "bad".into(),
-            engine_code: "sherpaonnx".into(),
+            engine_code: "sherpa".into(),
             model_dir: d.to_string_lossy().to_string(),
             avatar_path: None,
             sample_rate: 44100,
+            speaker_id: None,
             gender: 0,
             desc: None,
             out_dir: std::env::temp_dir().join("mts-pack-bad-out").to_string_lossy().to_string(),
@@ -2139,10 +2609,11 @@ engineB:
         let req = PackRequest {
             voice_name: "cancelme".into(),
             voice_code: "cancelme".into(),
-            engine_code: "sherpaonnx".into(),
+            engine_code: "sherpa".into(),
             model_dir: model_dir.to_string_lossy().to_string(),
             avatar_path: None,
             sample_rate: 44100,
+            speaker_id: None,
             gender: 0,
             desc: None,
             out_dir: out_dir.to_string_lossy().to_string(),
@@ -2198,10 +2669,11 @@ engineB:
         let req = PackRequest {
             voice_name: "prog".into(),
             voice_code: "prog".into(),
-            engine_code: "sherpaonnx".into(),
+            engine_code: "sherpa".into(),
             model_dir: model_dir.to_string_lossy().to_string(),
             avatar_path: None,
             sample_rate: 44100,
+            speaker_id: None,
             gender: 0,
             desc: None,
             out_dir: out_dir.to_string_lossy().to_string(),
@@ -2242,5 +2714,84 @@ engineB:
 
         let _ = std::fs::remove_file(&zip);
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    /// **真实交付验证**：用 Python 引擎生成的模型目录打出一个可导入 zip。
+    ///
+    /// 由环境变量触发（`MTTS_REAL_MODEL_DIR` 必填），CI 未设置时静默跳过。
+    /// 这条测试同时守住本轮补上的两个关键契约：`sample_rate` 从 ONNX metadata
+    /// 自动读取（8000，而非旧版写死的 44100），`speakerId` 指向烘焙出的新音色。
+    #[test]
+    fn real_voice_package_from_build_output() {
+        let Ok(model_dir) = std::env::var("MTTS_REAL_MODEL_DIR") else {
+            return;
+        };
+        assert!(Path::new(&model_dir).is_dir(), "模型目录不存在：{model_dir}");
+        let out_dir = std::env::var("MTTS_REAL_OUT_DIR").unwrap_or_else(|_| {
+            std::env::temp_dir().join("mts-real-package").to_string_lossy().into_owned()
+        });
+        let speaker_id = std::env::var("MTTS_REAL_SPEAKER_ID").unwrap_or_else(|_| "174".into());
+        let voice_name = std::env::var("MTTS_REAL_VOICE_NAME").unwrap_or_else(|_| "沙拉".into());
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let req = PackRequest {
+            voice_name: voice_name.clone(),
+            voice_code: "shala".into(),
+            engine_code: "sherpa".into(),
+            model_dir: model_dir.clone(),
+            avatar_path: None,
+            sample_rate: 0, // 强制走 ONNX metadata 自动读取
+            speaker_id: Some(speaker_id.clone()),
+            gender: 0,
+            desc: Some("由参考音频经声纹适配生成的专属离线音色".into()),
+            out_dir: out_dir.clone(),
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let zip_path = pack_offline_package(&req, &cancel, &make_channel())
+            .expect("真实模型应能成功打包");
+
+        let report = validate_package_zip(Path::new(&zip_path)).expect("应能读取产出 zip");
+        assert!(report.ok, "产出包必须通过结构校验：{:?}", report.items);
+
+        let f = std::fs::File::open(&zip_path).unwrap();
+        let mut z = zip::ZipArchive::new(f).unwrap();
+        let cfg = {
+            let mut buf = String::new();
+            use std::io::Read;
+            z.by_name("config.yaml").unwrap().read_to_string(&mut buf).unwrap();
+            buf
+        };
+        assert!(cfg.starts_with("sherpa:\n"), "顶层键应为 sherpa：{cfg}");
+        assert!(cfg.contains(&format!("\"speakerId\":\"{speaker_id}\"")),
+                "config.yaml 必须写入正确的 speakerId：{cfg}");
+        assert!(cfg.contains("sampleRate: 8000"),
+                "sampleRate 必须来自 ONNX metadata（8000），而非写死 44100：{cfg}");
+        assert!(z.by_name("sherpa/shala/model.onnx").is_ok(), "模型应在 sherpa/<code>/ 下");
+        assert!(z.by_name("engines.yaml").is_ok(), "应写出 engines.yaml");
+        let names: Vec<String> = (0..z.len())
+            .map(|i| z.by_index(i).unwrap().name().to_string())
+            .collect();
+        // 真机回归①：条目顺序必须与真实包一致
+        //   h7.d.p() 顺序扫描条目名判定包类型，真实包固定 config 在第 0 条
+        assert_eq!(names.first().map(|s| s.as_str()), Some("config.yaml"),
+                   "config.yaml 必须是第 0 条：{names:?}");
+        assert_eq!(names.get(1).map(|s| s.as_str()), Some("engines.yaml"),
+                   "engines.yaml 必须是第 1 条：{names:?}");
+        // 真机回归②：目录条目必须在带路径的文件之前出现
+        let first_file_with_dir = names.iter().position(|n| n.contains('/') && !n.ends_with('/'));
+        let last_dir = names.iter().rposition(|n| n.ends_with('/'));
+        if let (Some(ff), Some(ld)) = (first_file_with_dir, last_dir) {
+            assert!(ld < ff, "所有目录条目必须早于带路径的文件：{names:?}");
+        }
+        // 真机回归③：每一级父目录都要有显式目录条目
+        for d in ["sherpa/", "sherpa/shala/", "sherpa/avatar/"] {
+            assert!(names.iter().any(|n| n == d), "缺少显式目录条目 {d}：{names:?}");
+        }
+        assert!(!names.iter().any(|n| n.contains(".download_complete.json")),
+                "下载器残留文件不应进包：{names:?}");
+        let dir_item = report.items.iter().find(|i| i.id == "zip.dir.entries").unwrap();
+        assert!(dir_item.passed, "目录条目校验必须通过：{}", dir_item.message);
+
+        println!("REAL_PACKAGE_ZIP={zip_path}");
     }
 }

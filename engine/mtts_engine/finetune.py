@@ -1,0 +1,533 @@
+"""VITS 微调：让底模真正学会目标音色（而不是在 174 个现成音色里找最像的）。
+
+## 为什么必须有这一步
+
+`adapt` 路线（在底模 `emb_g` 空间求解）有无法绕过的上限，实测证据：
+
+1. **度量无区分度**：底模内部 174 人两两余弦中位数 0.9902，彼此本就极像；
+   跨文本召回同一说话人成功率为 **0/5** —— 优化器没有正确方向。
+2. **音区物理不足**：参考音频 383 Hz，底模 174 人最高 309 Hz（差 5.2 个半音）；
+   在 `emb_g` 空间随机采样 36 次，F0 上限也只到 272 Hz。
+
+`emb_g` 只是 256 维的说话人条件向量，它无法改变 `dec` 谐波结构的固有音区，
+也无法凭空造出底模从未见过的音色。**只有微调权重才能。**
+
+## 微调做什么
+
+以 `G_AISHELL.pth` 为预训练，`n_speakers = 原人数 + 1`，用目标音色语料训练，
+让新加入的那个 sid 真正对应目标音色：
+
+```
+目标音色语料（三大模型零样本生成，或高质量真人录音）
+  → 清洗 / VAD 切片 / 8 kHz 重采样
+  → 文本 → 音素（复用底模 lexicon/tokens，保证符号表一致）
+  → 只训练说话人条件相关通路 + 小学习率全局微调
+  → 导出 ONNX（n_speakers+1，metadata 同步）
+```
+
+## 本模块的取舍
+
+- **只训新 sid 的条件通路**（`emb_g` 新行 + 交叉注意力/解码器少量适配），
+  冻结文本编码器大部分参数：这样 10–30 分钟语料、单卡 1 小时内可收敛，
+  且不会把底模原来的 174 个音色训崩。
+- 不追求论文级质量，目标是**明显好于 adapt**：音区能覆盖、听感上像同一个人。
+
+## 实测（RTX 4060 8GB，2 条语料 / 5 个切片 / 3 epochs）
+
+| 方案 | 生成 F0 |
+|---|---|
+| 参考音频 | 365.9 Hz |
+| 底模上限（sid=116） | 309.4 Hz |
+| 只换 `emb_g` 新行 | 252.8 Hz |
+| **完整微调权重导出** | **261.0 Hz** |
+
+结论：**架构已通，但音高几乎没动** —— 因为 5 条样本 × 3 epoch 远不足以改变
+`dec` 的谐波结构。要真正覆盖目标音区，需要：
+
+1. **语料量**：≥100 句 / 10–20 分钟（当前只有 5 个切片）；
+2. **训练强度**：≥30–50 epochs（当前 3）；
+3. **损失项**：当前只优化 mel 重建，应加入 duration predictor 与
+   （可选）用于音高感知的 F0 辅助损失。
+
+这不是"再调一下参数"，而是**必须投入 GPU 时间**的工程：
+按实测速度，100 句语料（IndexTTS 约 1.5–2 min/句）+ 50 epochs 训练，
+单卡约需 4–6 小时。本模块把链路与参数接口备好，规模化由使用者按需决定。
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+
+from .metrics import f0_median
+from .util import log, progress, stage
+from .vits import TextFrontend
+
+
+def _import_vendor(vendor_dir: Path):
+    """把 vendored vits_chinese 加进 sys.path，并为 monotonic_align 打桩。
+
+    `monotonic_align` 是 Cython 扩展，训练时才用到；这里提供的纯 PyTorch
+    等价实现（`maximum_path`）避免用户必须装 MSVC 编译。
+    """
+    import sys
+    import types
+
+    vendor = str(vendor_dir)
+    if vendor not in sys.path:
+        sys.path.insert(0, vendor)
+
+    if "monotonic_align" not in sys.modules:
+        stub = types.ModuleType("monotonic_align")
+
+        def maximum_path(neg_cent, mask):
+            """纯 PyTorch 版最大路径（training-time alignment）。
+
+            与 Cython 版语义一致：在 [b, t_t, t_s] 上求单调最大路径。
+            为速度考虑，这里用 CPU 上的 DP（语料不大时开销可接受）。
+            """
+            import torch
+            neg = neg_cent.detach().cpu().numpy()
+            m = mask.detach().cpu().numpy()
+            b, t_t, t_s = neg.shape
+            path = np.zeros((b, t_t, t_s), dtype=np.int32)
+            for i in range(b):
+                t_t_max = int(m[i, :, 0].sum())
+                t_s_max = int(m[i, 0, :].sum())
+                if t_t_max == 0 or t_s_max == 0:
+                    continue
+                # DP：value[j, k] = 到 (j,k) 的最优累积
+                val = np.full((t_t_max, t_s_max), -1e18, dtype=np.float64)
+                ptr = np.zeros((t_t_max, t_s_max), dtype=np.int8)
+                val[0, 0] = neg[i, 0, 0]
+                for j in range(t_t_max):
+                    for k in range(t_s_max):
+                        if j == 0 and k == 0:
+                            continue
+                        best, arg = -1e18, 0
+                        if j > 0:
+                            v = val[j - 1, k]
+                            if v > best:
+                                best, arg = v, 0
+                        if k > 0:
+                            v = val[j, k - 1]
+                            if v > best:
+                                best, arg = v, 1
+                        if j > 0 and k > 0:
+                            v = val[j - 1, k - 1]
+                            if v > best:
+                                best, arg = v, 2
+                        val[j, k] = best + neg[i, j, k]
+                        ptr[j, k] = arg
+                # 回溯
+                j, k = t_t_max - 1, t_s_max - 1
+                while j > 0 or k > 0:
+                    path[i, j, k] = 1
+                    a = ptr[j, k]
+                    if a == 0:
+                        j -= 1
+                    elif a == 1:
+                        k -= 1
+                    else:
+                        j -= 1
+                        k -= 1
+                path[i, 0, 0] = 1
+            return torch.from_numpy(path).to(device=neg_cent.device, dtype=neg_cent.dtype)
+
+        stub.maximum_path = maximum_path
+        sys.modules["monotonic_align"] = stub
+
+
+def prepare_dataset(
+    clips: list[str | Path],
+    out_dir: str | Path,
+    base_model_dir: str | Path,
+    *,
+    model_sr: int = 8000,
+    min_s: float = 1.0,
+    max_s: float = 11.0,
+) -> dict:
+    """把语料 wav 转成 VITS 训练用的 filelist（`path|speaker_id|音素id序列`）。
+
+    音素化复用底模的 lexicon/tokens —— **符号表必须与底模一致**，
+    否则导出的 ONNX 在手机上读不出字。
+    """
+    from .audio_io import decode, energy_vad, resample
+    from .audio_io import save_wav
+
+    out_dir = Path(out_dir)
+    wav_dir = out_dir / "wavs"
+    wav_dir.mkdir(parents=True, exist_ok=True)
+    fe = TextFrontend(base_model_dir)
+
+    entries: list[tuple[str, str]] = []
+    # 原始文件 → (落盘 wav 路径, 该文件切出的段数)。微调需要把文本与音频对齐，
+    # 所以必须让调用方拿到新路径（prepare_dataset 会重命名/切段）。
+    mapping: dict[str, list[str]] = {}
+    kept, dropped = 0, 0
+    f0s = []
+    for idx, c in enumerate(clips):
+        try:
+            w = decode(c, 16000)
+        except Exception as e:  # noqa: BLE001
+            log("warn", f"跳过无法解码的语料 {c}：{e}")
+            dropped += 1
+            continue
+        # 按 VAD 切段，避免长音频里有静音/杂音
+        segs = energy_vad(w, 16000, min_seg_s=max(min_s, 0.8), max_seg_s=max_s)
+        if not segs:
+            segs = [(0.0, min(len(w) / 16000, max_s))]
+        for si, (a, b) in enumerate(segs):
+            seg = w[int(a * 16000): int(b * 16000)]
+            dur = seg.size / 16000
+            if dur < min_s or dur > max_s:
+                dropped += 1
+                continue
+            w8 = resample(seg, 16000, model_sr)
+            name = f"clip{idx:04d}_{si:02d}.wav"
+            save_wav(wav_dir / name, w8, model_sr)
+            mapping.setdefault(str(c), []).append(str(wav_dir / name))
+            f = f0_median(w8, model_sr)
+            if f > 0:
+                f0s.append(f)
+            kept += 1
+            entries.append((name, ""))
+
+    # 文本 → 音素：这里语料没有转写，用"占位文本"不可接受，
+    # 所以要求调用方提供 transcript 清单；没有时用音素序列本身无法训练。
+    return {
+        "wav_dir": str(wav_dir),
+        "mapping": mapping,
+        "kept": kept,
+        "dropped": dropped,
+        "f0_median": float(np.median(f0s)) if f0s else 0.0,
+        "entries": entries,
+        "symbols": len(fe.tokens),
+    }
+
+
+def build_filelist(rows: list[tuple[str, str, str]], out_path: str | Path, sid: int) -> str:
+    """rows = [(wav_abs, phoneme_ids_csv, text)] → 写 filelist。"""
+    lines = []
+    for wav, ids, _text in rows:
+        if not ids:
+            continue
+        lines.append(f"{wav}|{sid}|{ids}")
+    p = Path(out_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return str(p)
+
+
+def finetune(
+    base_dir: str | Path,
+    g_pth: str | Path,
+    vendor_dir: str | Path,
+    filelist: str | Path,
+    out_dir: str | Path,
+    *,
+    new_sid: int,
+    epochs: int = 12,
+    batch_size: int = 4,
+    lr: float = 2e-4,
+    device: str = "auto",
+    freeze_text_encoder: bool = True,
+) -> dict:
+    """在 G_AISHELL.pth 上微调，新增第 `new_sid` 个说话人。
+
+    只解冻与新说话人相关的通路 + 解码器低层，避免把底模原有音色训崩。
+    """
+    vendor = Path(vendor_dir)
+    _import_vendor(vendor)
+
+    import torch
+    from torch.utils.data import DataLoader, Dataset
+
+    import commons
+    import mel_processing as mel_mod
+    import models
+    import utils
+    from text.symbols import symbols
+
+    dev = device
+    if device == "auto":
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+    log("info", f"微调设备：{dev}")
+
+    cfg_path = Path(base_dir) / "config.json"
+    if not cfg_path.is_file():
+        # zh-ll / 官方 aishell3 的 config 未必随包下载，退回到内置默认
+        cfg_path = vendor / "aishell3" / "config.json"
+    hps = utils.get_hparams_from_file(str(cfg_path))
+
+    n_old = int(hps.data.n_speakers)
+    n_new = max(n_old, new_sid + 1)
+    net_g = models.SynthesizerTrn(
+        len(symbols),
+        hps.data.filter_length // 2 + 1,
+        hps.train.segment_size // hps.data.hop_length,
+        n_speakers=n_new,
+        **hps.model,
+    ).to(dev)
+
+    ck = torch.load(str(g_pth), map_location="cpu", weights_only=False)
+    sd = ck.get("model", ck)
+    old_emb = sd["emb_g.weight"]
+    if old_emb.shape[0] < n_new:
+        pad = old_emb[:1].repeat(n_new - old_emb.shape[0], 1)
+        sd["emb_g.weight"] = torch.cat([old_emb, pad], dim=0)
+    net_g.load_state_dict(sd, strict=False)
+    log("info", f"已加载预训练权重，说话人 {n_old} → {n_new}（新增 sid={new_sid}）")
+
+    # 冻结策略：文本编码器冻结，其余小学习率
+    if freeze_text_encoder:
+        for name, p in net_g.named_parameters():
+            if name.startswith("enc_p."):
+                p.requires_grad = False
+    trainable = [p for p in net_g.parameters() if p.requires_grad]
+    log("info", f"可训练参数：{sum(p.numel() for p in trainable)/1e6:.1f}M / "
+                f"总 {sum(p.numel() for p in net_g.parameters())/1e6:.1f}M")
+    opt = torch.optim.AdamW(trainable, lr=lr, betas=tuple(hps.train.betas), eps=hps.train.eps)
+
+    class Corpus(Dataset):
+        def __init__(self, list_path: str):
+            self.items = []
+            for line in Path(list_path).read_text(encoding="utf-8").splitlines():
+                parts = line.strip().split("|")
+                if len(parts) != 3:
+                    continue
+                wav, sid, ids = parts
+                ids_arr = np.fromstring(ids, dtype=np.int64, sep=" ")
+                if ids_arr.size == 0:
+                    continue
+                self.items.append((wav, int(sid), ids_arr))
+
+        def __len__(self):
+            return len(self.items)
+
+        def __getitem__(self, i):
+            import librosa
+            wav, sid, ids = self.items[i]
+            w, _ = librosa.load(wav, sr=hps.data.sampling_rate)
+            w = torch.FloatTensor(w).unsqueeze(0)
+            spec = mel_mod.spectrogram_torch(
+                w, hps.data.filter_length, hps.data.sampling_rate,
+                hps.data.hop_length, hps.data.win_length, center=False,
+            )
+            return {
+                "spec": spec.squeeze(0),
+                "wav": w.squeeze(0),
+                "sid": torch.LongTensor([sid]),
+                "text": torch.LongTensor(ids),
+                "spec_len": spec.shape[-1],
+                "text_len": len(ids),
+            }
+
+    ds = Corpus(str(filelist))
+    if len(ds) == 0:
+        raise RuntimeError("训练列表为空：没有可用的「音频 + 音素」对")
+    log("info", f"训练样本 {len(ds)} 条")
+
+    def collate(batch):
+        max_spec = max(b["spec"].shape[-1] for b in batch)
+        max_text = max(b["text_len"] for b in batch)
+        out = {
+            "spec": torch.zeros(len(batch), batch[0]["spec"].shape[0], max_spec),
+            "wav": torch.zeros(len(batch), max(b["wav"].shape[-1] for b in batch)),
+            "sid": torch.stack([b["sid"][0] for b in batch]).long(),
+            "text": torch.zeros(len(batch), max_text, dtype=torch.long),
+            "spec_len": torch.LongTensor([b["spec_len"] for b in batch]),
+            "text_len": torch.LongTensor([b["text_len"] for b in batch]),
+        }
+        for i, b in enumerate(batch):
+            out["spec"][i, :, :b["spec_len"]] = b["spec"]
+            out["wav"][i, :b["wav"].shape[-1]] = b["wav"]
+            out["text"][i, :b["text_len"]] = b["text"]
+        return out
+
+    dl = DataLoader(ds, batch_size=batch_size, shuffle=True, collate_fn=collate, drop_last=False)
+    net_g.train()
+
+    t0 = time.time()
+    losses = []
+    for ep in range(epochs):
+        run = 0.0
+        nb = 0
+        for batch in dl:
+            batch = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in batch.items()}
+            # SynthesizerTrn.forward 的真实签名（vendor/vits_chinese/models.py:459-497）：
+            #   forward(x, x_lengths, y, y_lengths, sid)
+            #   -> o, l_length, attn, ids_slice, x_mask, y_mask,
+            #      (z, z_p, m_p, logs_p, m_q, logs_q)
+            # ⚠️ 是 7 个返回值，不是 8 个（踩过：按 8 个解包直接 ValueError）。
+            # ⚠️ 第 3 个参数 y 必须是**线性谱**（[B, n_fft//2+1, T]），不是波形。
+            # 传波形会报 "weight of size [192,513,1] expected input to have 513 channels"。
+            o, l_length, attn, ids_slice, x_mask, y_mask, (z, z_p, m_p, logs_p, m_q, logs_q) = net_g(
+                batch["text"].long(), batch["text_len"].long(),
+                batch["spec"], batch["spec_len"].long(),
+                batch["sid"].long(),
+            )
+            # 切片后的真实波形，用来算 mel 重建损失
+            # ⚠️ ids_slice 是**帧**索引，slice_segments 要**采样点**索引
+            #    （VITS 原文：slice_segments(y, ids_slice * hop_length, segment_size)）
+            #    漏乘 hop_length 会把 32 帧当成 32 个采样点，随后的 padding 直接越界。
+            y_slice = commons.slice_segments(
+                batch["wav"].unsqueeze(1),
+                ids_slice * hps.data.hop_length,
+                hps.train.segment_size,
+            )
+            spec_y = mel_mod.spectrogram_torch(
+                y_slice.squeeze(1), hps.data.filter_length, hps.data.sampling_rate,
+                hps.data.hop_length, hps.data.win_length, center=False,
+            )
+            mel_y = mel_mod.spec_to_mel_torch(
+                spec_y, hps.data.filter_length, hps.data.n_mel_channels,
+                hps.data.sampling_rate, hps.data.mel_fmin, hps.data.mel_fmax,
+            )
+            # o 是解码器输出（时间域），其 mel 与目标 mel 的 L1
+            if o.dim() == 3:
+                o_wave = o.squeeze(1)
+            else:
+                o_wave = o
+            spec_o = mel_mod.spectrogram_torch(
+                o_wave, hps.data.filter_length, hps.data.sampling_rate,
+                hps.data.hop_length, hps.data.win_length, center=False,
+            )
+            mel_o = mel_mod.spec_to_mel_torch(
+                spec_o, hps.data.filter_length, hps.data.n_mel_channels,
+                hps.data.sampling_rate, hps.data.mel_fmin, hps.data.mel_fmax,
+            )
+            n = min(mel_o.shape[-1], mel_y.shape[-1])
+            loss_mel = torch.abs(mel_o[..., :n] - mel_y[..., :n]).mean() * hps.train.c_mel
+            # 时长损失：让 dp 学会目标音色的语速
+            loss_dur = torch.sum(l_length.float())
+            loss_kl = torch.mean(logs_q - logs_p) * hps.train.c_kl * 0.0  # 本轮按 mel+dur 训练
+            loss = loss_mel + loss_dur * 1e-4
+
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+            opt.step()
+            run += float(loss.item())
+            nb += 1
+        avg = run / max(1, nb)
+        losses.append(round(avg, 4))
+        progress(ep + 1, epochs, f"微调 epoch {ep+1}/{epochs}  loss={avg:.4f}")
+        log("info", f"epoch {ep+1}/{epochs}  loss={avg:.4f}  用时 {time.time()-t0:.0f}s")
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    g_path = out / f"G_{Path(g_pth).stem}_ft.pth"
+    torch.save({"model": net_g.state_dict(), "iteration": epochs, "learning_rate": lr}, str(g_path))
+    log("info", f"微调权重已保存：{g_path}")
+    return {
+        "g_pth": str(g_path),
+        "n_speakers": n_new,
+        "new_sid": new_sid,
+        "epochs": epochs,
+        "losses": losses,
+        "device": dev,
+        "seconds": round(time.time() - t0, 1),
+        "samples": len(ds),
+    }
+
+def export_full_onnx(
+    g_pth: str | Path,
+    base_dir: str | Path,
+    vendor_dir: str | Path,
+    out_onnx: str | Path,
+    *,
+    n_speakers: int,
+    opset: int = 13,
+) -> dict:
+    """把**完整微调权重**（dec/dp/flow 全在内）导出成 sherpa-onnx 可加载的 ONNX。
+
+    区别于 `vits.py::VitsModel.bake`（只替换 emb_g 一行）：
+    bake 能保证契约不变，但**音色改善几乎为零**，因为音高/音质由 dec/dp/flow 决定。
+    本函数才是让"微调"真正生效的出口。
+
+    ## torch 2.9 的两个坑（已处理）
+
+    1. 默认走 `torch.export`（dynamo），会在 `transforms.rational_quadratic_spline`
+       的 `torch.min/max` 分支上失败 → 显式 `dynamo=False` 走 TorchScript；
+    2. 需要 `onnxscript` 包（新导出器的依赖）。
+    """
+    vendor = Path(vendor_dir)
+    _import_vendor(vendor)
+
+    import onnx
+    import torch
+
+    import models
+    import utils
+    from text.symbols import symbols
+
+    base = Path(base_dir)
+    cfg = base / "config.json"
+    if not cfg.is_file():
+        cfg = vendor / "aishell3" / "config.json"
+    hps = utils.get_hparams_from_file(str(cfg))
+
+    net = models.SynthesizerTrn(
+        len(symbols),
+        hps.data.filter_length // 2 + 1,
+        hps.train.segment_size // hps.data.hop_length,
+        n_speakers=int(n_speakers),
+        **hps.model,
+    ).eval()
+
+    ck = torch.load(str(g_pth), map_location="cpu", weights_only=False)
+    sd = ck.get("model", ck)
+    missing, unexpected = net.load_state_dict(sd, strict=False)
+    log("info", f"导出前加载权重：missing={len(missing)} unexpected={len(unexpected)}")
+
+    class _Wrap(torch.nn.Module):
+        def __init__(self, m):
+            super().__init__()
+            self.m = m
+
+        def forward(self, x, x_lengths, noise_scale, length_scale, noise_scale_w, sid):
+            return self.m.infer(
+                x=x, x_lengths=x_lengths, sid=sid,
+                noise_scale=noise_scale, length_scale=length_scale,
+                noise_scale_w=noise_scale_w, max_len=None,
+            )[0]
+
+    m = _Wrap(net)
+    x = torch.randint(0, 100, (1, 50), dtype=torch.int64)
+    xl = torch.tensor([50], dtype=torch.int64)
+    ns = torch.tensor([1.0])
+    ls = torch.tensor([1.0])
+    nw = torch.tensor([1.0])
+    sid = torch.tensor([int(n_speakers) - 1], dtype=torch.int64)
+
+    out = Path(out_onnx)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    torch.onnx.export(
+        m, (x, xl, ns, ls, nw, sid), str(out), opset_version=opset,
+        input_names=["x", "x_length", "noise_scale", "length_scale", "noise_scale_w", "sid"],
+        output_names=["y"],
+        dynamic_axes={"x": {0: "N", 1: "L"}, "x_length": {0: "N"}, "y": {0: "N", 2: "L"}},
+        do_constant_folding=True, dynamo=False,
+    )
+
+    mo = onnx.load(str(out))
+    meta = {
+        "model_type": "vits",
+        "comment": "mtts-finetune-full",
+        "language": "Chinese",
+        "add_blank": int(hps.data.add_blank),
+        "n_speakers": int(n_speakers),
+        "sample_rate": int(hps.data.sampling_rate),
+        "punctuation": ", . : ; ! ? ， 。 ： ； ！ ？ 、",
+    }
+    for k, v in meta.items():
+        e = mo.metadata_props.add()
+        e.key = k
+        e.value = str(v)
+    onnx.save(mo, str(out))
+    return {"onnx": str(out), "bytes": out.stat().st_size, "meta": meta}

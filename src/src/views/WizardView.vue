@@ -9,7 +9,7 @@
  */
 defineOptions({ name: "wizard" });
 
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { toast } from "vue-sonner";
 import {
@@ -25,30 +25,35 @@ import {
   Package,
   Play,
   RefreshCw,
-  Smartphone,
-  Upload,
   X,
   XCircle,
 } from "lucide-vue-next";
 import { PLATFORMS, useAppStore, type Platform } from "@/stores/app";
 import {
+  buildVoiceModel,
   cancelOfflinePack,
+  cancelVoiceBuild,
   fetchDataFileBytes,
   fetchSherpaEngineCode,
   formatBytes,
-  importOfflinePackage,
   isTauri,
+  listVoiceSources,
   packOfflinePackage,
+  probeVoiceEngine,
   synthesizeTts,
   validateOfflinePackage,
+  type BuildEvent,
+  type BuildResult,
   type CheckItem,
-  type ImportReport,
   type ValidationReport,
+  type VoiceBuildMode,
+  type VoiceEngineProbe,
+  type VoiceSourceKind,
+  type VoiceSourceOption,
 } from "@/api";
 import {
   AUDIO_EXTENSIONS,
   IMAGE_EXTENSIONS,
-  PACKAGE_EXTENSIONS,
   onFileDrop,
   type FileDropEvent,
   pickDirectory,
@@ -61,20 +66,23 @@ import Card from "@/components/ui/Card.vue";
 import Progress from "@/components/ui/Progress.vue";
 import { cn } from "@/lib/utils";
 
-/** §4.2 向导页（四平台共用壳，适配器驱动）· v1.2 §5.2
+/**
+ * §4.2 向导页（三平台共用壳，适配器驱动）· v1.2 §5.2
  * 吸顶步骤条 z-20 + 内容区滚动 + 吸底操作栏。
  *
- * v4.7：**离线包五步全部接入真实能力**（此前 Step 2–5 是占位说明）。
- * 对照《离线语音包制作指导-全流程可视化方案》§2 的五步规格：
- *   ① 上传素材（已有）
- *   ② 试听验收 → 真实本地合成（复用引擎环境）
- *   ③ 命名与头像 → 落盘为音色资产（voices.json）
- *   ④ 生成离线包 → 真实组包（config.yaml + 模型目录 + zip，带字节进度）
- *   ⑤ 传到手机 → 导出 zip + 三步图文说明（附在包内 README.txt）
+ * ## v5.0 架构调整（2026-11-07，按需求执行）
  *
- * 「诚实原则」的落点：引擎代号（config.yaml 顶层键）受 MultiTTS 侧混淆保护，
- * 是**尚未经真机确认**的参数值 —— UI 明确标注「待确认」并允许用户覆盖，
- * 绝不伪造一个看起来像的确定值（详见 Rust `packager` 模块注释）。
+ * - **「离线语音包」独立向导已下线**：旧五步向导用单段参考音频直接出包
+ *   （AISHELL3 声纹适配，无训练），实测音色质量完全不达标（音区/相似度
+ *   双双超出可用范围，见 2026-11-06 记忆文档第四、五轮的自我更正）。
+ *   离线包的**唯一**制作路线改为：**三大模型克隆音色 → 合成语料 →
+ *   VITS 微调转译 → ONNX → 打包 zip**（后端 packager / mtts_engine 全部复用）。
+ * - 因此三平台向导统一为四步：音色来源 → 试听预览 → 命名与头像 →
+ *   **导出离线包（转译）**。第 4 步用 `build_voice_model(mode="finetune",
+ *   source.kind=<本平台模型>)`：由该模型按语料文本合成带转写的语料，
+ *   微调进离线 VITS 底模，最后组包 —— "克隆完成的音色转译成离线包给手机"。
+ * - 试听预览当前仅 IndexTTS 有本地推理链路；GSV / Breeze 的服务接入前，
+ *   该步如实标注"暂不可用、可跳过"，不影响导出。
  */
 const route = useRoute();
 const router = useRouter();
@@ -83,71 +91,36 @@ const store = useAppStore();
 const platform = computed(() => route.params.platform as Platform);
 const meta = computed(() => PLATFORMS.find((p) => p.id === platform.value));
 
-/**
- * 该平台的模型是否已就绪：`installed` 自 v4.6 起语义即"有可用资产"
- * （引擎代码目录存在 或 权重已下载），故只需判它一个。
- */
-const modelReady = computed(() => !!store.engineOf(platform.value)?.installed);
-
-/** 不能上传时的人话原因（诚实告知，不静默禁用） */
-const blockedReason = computed(() => {
-  if (modelReady.value) return "";
-  if (store.enginesState === "ready") {
-    return `${meta.value?.name ?? "该平台"}的引擎与模型权重都还没安装，先在「设置 → 引擎中心」下载后再回来上传素材。`;
-  }
-  if (store.enginesState === "unavailable") {
-    return "未能检测到本机引擎状态（在浏览器中预览属正常现象）—— 请通过桌面应用操作。";
-  }
-  return "正在检测引擎状态…";
-});
+/** 是否三大模型平台（路由兜底已保证不会出现 offline，这里仍显式判一次） */
+const isModelPlatform = computed(() =>
+  platform.value === "gsv" || platform.value === "index" || platform.value === "breeze",
+);
 
 /** 向导步骤元数据（各平台差异化） */
 const wizards: Record<string, { steps: string[]; uploadHint: string }> = {
-  offline: {
-    steps: ["上传素材", "试听预览", "命名与头像", "生成离线包", "传到手机"],
-    uploadHint: "拖入音频/视频文件 —— 10 条 2~20 秒的干净人声就够了",
-  },
   gsv: {
-    steps: ["上传素材", "清洗校对", "训练设置", "训练与试听", "验收导出"],
-    uploadHint: "追求最像：建议 3~10 分钟的干净人声素材",
+    steps: ["上传参考音频", "试听预览", "命名与头像", "导出离线包"],
+    uploadHint: "上传 3~10 秒干净人声 + 对应文字 —— GSV 零样本克隆需要参考文本",
   },
   index: {
-    steps: ["上传参考音频", "试听调节", "保存音色"],
-    uploadHint: "3~10 秒的参考音频即可开始零样本合成",
+    steps: ["上传参考音频", "试听预览", "命名与头像", "导出离线包"],
+    uploadHint: "3~10 秒的参考音频即可开始零样本克隆",
   },
   breeze: {
-    steps: ["描述声音", "试听调节", "保存音色"],
-    uploadHint: "无需任何录音 —— 用一句话描述你想要的声音",
+    steps: ["描述声音", "试听预览", "命名与头像", "导出离线包"],
+    uploadHint: "用一句话描述你想要的声音；当前转译链路还需要一段参考音频作为音色样本",
   },
 };
 
-const wiz = computed(() => wizards[platform.value] ?? wizards.offline);
+const wiz = computed(() => wizards[platform.value] ?? wizards.gsv);
 const step = ref(0);
 
 /**
- * 换平台时**完整重置**向导状态（v4.10）。
+ * 换平台时**完整重置**向导状态。
  *
- * ## 为什么不能只重置 `step`
- *
- * 此前只有 `step.value = 0`。页面被 `<KeepAlive>` 缓存后，
- * 同一组件实例会**跨平台复用**（`<component :key="route.name">` 的 key 相同），
- * 于是换平台时会出现"步骤回到第 1 步，但上次填的名称/上传的素材还在"的错乱 ——
- * 上一个平台的数据泄漏到下一个平台，属真实的数据串台。
- *
- * ## 为什么换平台必须清空
- *
- * 各平台是**独立的产线**（离线包走 VITS，GSV/Index/Breeze 各有各的流程），
- * 素材与音色档案并不通用。清空是正确语义，不是"丢功能"。
- *
- * ## ⚠️ 只在"真的换了平台"时重置（实测踩到的坑）
- *
- * 最初写成 `watch(platform, resetWizardState)` —— **错的**。
- * 离开向导时 `route.params.platform` 变为 `undefined`（当前路由已不是向导），
- * 回来时又变回 `"offline"` → watch 触发 → **把刚保住的状态又清掉了**。
- * 现象很迷惑：实例没销毁（KeepAlive 生效），但 `step` 归零。
- *
- * 现改为**只在两个平台之间切换时**重置：用独立变量记住上次的平台，
- * 且忽略 `undefined`/空值（那是"离开向导"，不是"换平台"）。
+ * 页面被 `<KeepAlive>` 缓存后，同一组件实例会**跨平台复用**，
+ * 不清空会把上一个平台的素材/表单泄漏到下一个平台。
+ * ⚠️ 只在"真的换了平台"时重置（离开向导时 platform 变 undefined，不能触发清空）。
  */
 const lastPlatform = ref<Platform | null>(null);
 
@@ -172,8 +145,11 @@ function resetWizardState() {
   // 上传相关
   dragging.value = false;
   uploadingCount.value = 0;
-  // 试听相关
+  // 音色来源
   refAudio.value = "";
+  refText.value = "";
+  voicePrompt.value = "";
+  // 试听相关
   synthText.value = "大家好，这是用我的声音合成的试听样例。";
   synthesizing.value = false;
   synthLogs.value = [];
@@ -187,7 +163,9 @@ function resetWizardState() {
   voiceCode.value = "";
   avatarPath.value = "";
   avatarEmoji.value = "";
-  // 打包相关
+  // 转译导出相关
+  buildMode.value = "finetune";
+  buildTier.value = "standard";
   modelDir.value = "";
   precheck.value = null;
   checking.value = false;
@@ -197,10 +175,8 @@ function resetWizardState() {
   packCurrent.value = "";
   packError.value = "";
   packOutPath.value = "";
-  // 导入相关
-  importing.value = false;
-  importReport.value = null;
-  // 引擎代号回到默认候选值（换平台后应重新按平台取）
+  buildResult.value = null;
+  // 引擎代号回到默认候选值
   engineCodeTouched.value = false;
   void loadEngineCode();
 }
@@ -215,40 +191,21 @@ function revokeAudioUrl() {
 
 const isFirst = computed(() => step.value === 0);
 const isLast = computed(() => step.value === wiz.value.steps.length - 1);
-/** 离线包专线（其余平台仍为部分实现，UI 按平台差异化） */
-const isOffline = computed(() => platform.value === "offline");
 
-// ══════════ Step 1 · 上传素材 ══════════
+// ══════════ Step 1 · 音色来源 ══════════
 //
-// ## v4.8 修正：上传即落盘，切步不丢
-//
-// 此前把上传的文件存在组件局部的 `files` ref 里 —— 问题有两个：
-// 1. **切一步就没了**（组件内 `step` 切换不会卸载，但用户报告的场景是
-//    浏览器 File 对象拿不到路径，落库失败后看起来"消失"）；
-// 2. **更根本**：HTML5 拖拽给的 `File` 没有本地绝对路径，
-//    而"上传素材"的本质是把它复制进素材库（`import_material` 需要路径）。
-//
-// 现改为：**上传 → 真实复制进素材库（落盘） → 从 store.materials 读回来**。
+// 上传即落盘：上传 → 真实复制进素材库（import_material）→ 从 store.materials 读回来。
 // 于是 (a) 切步不丢、(b) 刷新页面不丢、(c) 素材库页也能看到这些文件。
+// 素材库为**全平台共用**，因此上传不再要求"该平台引擎已装"（旧向导曾把
+// gsv/breeze 的上传卡在权重下载上 —— 素材与引擎本就互不依赖）。
 const dragging = ref(false);
 
-/** 正在上传的文件数（真实文件 IO，给个反馈；与 Step5 的「导入语音包」区分开） */
+/** 正在上传的文件数（真实文件 IO，给个反馈） */
 const uploadingCount = ref(0);
 
-/**
- * 已选素材 —— **直接读素材库**（真实落盘的文件），而非组件局部状态。
- *
- * 这就是"切下一步就没了"的修复：数据源从组件内存换成**持久化的素材库**，
- * 无论切步、返回、刷新页面都还在。
- */
+/** 已选素材 —— 直接读素材库（真实落盘的文件），切步/刷新都不丢 */
 const addedMaterials = computed(() => store.materials);
 
-/**
- * 把一批**绝对路径**导入素材库（真实复制落盘）。
- *
- * 所有上传入口（拖拽 / 选择 / 批量选择）都汇聚到这里，
- * 保证"落盘"这一步不会被某个入口漏掉 —— 这正是此前缺陷的教训。
- */
 async function importPaths(paths: string[]) {
   if (!paths.length) return;
   if (!isTauri()) {
@@ -271,48 +228,38 @@ async function importPaths(paths: string[]) {
 /**
  * 原生拖拽事件分发（**唯一**的拖拽入口）。
  *
- * ## 为什么 DOM 上不再绑 `@dragover`/`@drop`
- *
  * Windows 上 Tauri 会撤销 WebView2 的 drop target（见 `onFileDrop` 注释），
- * 于是 `dragover` / `drop` **完全不触发** —— 之前留在模板上的那几个 DOM 处理器
- * 是**死代码**，高亮依赖它们就永远不亮（用户报告的"拖拽是禁用符号"）。
- * 现全部由原生事件驱动，与落盘同源，悬停高亮与放下行为必然一致。
- *
- * 注意 `enter`/`leave` 成对使用：拖拽过程中 `over` 会高频到达，
- * 只处理 `enter` 置亮、`leave` 熄灭即可，无需在 `over` 里重复置位。
+ * DOM 层的 `dragover`/`drop` 完全不触发，故全部由原生事件驱动。
  */
 async function onNativeDrag(e: FileDropEvent) {
   switch (e.type) {
     case "enter":
     case "over":
-      // 模型未就绪时不亮（与"暂不能上传"的提示一致，不误导用户）
-      if (modelReady.value) dragging.value = true;
+      dragging.value = true;
       break;
     case "leave":
       dragging.value = false;
       break;
     case "drop":
       dragging.value = false;
-      await onNativeDrop(e.paths);
+      await importPaths(e.paths);
       break;
   }
 }
 
-/** 原生拖拽的放下：落盘导入（本函数是"拖拽上传"的终点） */
-async function onNativeDrop(paths: string[]) {
-  if (!modelReady.value) {
-    // 明确告知为何被拒，而不是静默吞掉
-    toast.error(blockedReason.value || "当前不可上传素材");
-    return;
-  }
-  await importPaths(paths);
-}
-
-/** 点击选择：用原生对话框（同样拿得到真实路径，且支持多选） */
+/** 点击选择：用原生对话框（拿得到真实路径，且支持多选）。
+ *  `picking` 提供点击瞬间的按钮反馈 —— 原生对话框弹出前有平台级延迟，
+ *  不给状态的话读起来像"点了没反应"。 */
+const picking = ref(false);
 async function onPickNative() {
-  if (!modelReady.value) return;
-  const picked = await pickFiles(AUDIO_EXTENSIONS, "音频");
-  await importPaths(picked);
+  if (picking.value) return;
+  picking.value = true;
+  try {
+    const picked = await pickFiles(AUDIO_EXTENSIONS, "音频");
+    await importPaths(picked);
+  } finally {
+    picking.value = false;
+  }
 }
 
 /** 从素材库移除（真实删除文件） */
@@ -329,19 +276,21 @@ async function removeMaterial(id: string) {
 let unlistenDrop: (() => void) | null = null;
 onMounted(async () => {
   unlistenDrop = await onFileDrop(onNativeDrag);
-  // 刷新**试听引擎**（IndexTTS）的环境状态：用户可能刚在设置页装完回来，
-  // 不刷新就会一直显示旧状态。同时也刷离线包自己的（组包权重）。
-  void store.loadEngineEnvOf(previewEngineId).catch(() => null);
-  void store.loadEngineEnvOf("offline").catch(() => null);
+  // 刷新试听引擎（IndexTTS）的环境状态：用户可能刚在设置页装完回来
+  void store.loadEngineEnvOf("index").catch(() => null);
+  void loadVoiceEngine().catch(() => null);
 });
 onUnmounted(() => {
   unlistenDrop?.();
-  // 释放试听音频的 Blob URL（避免内存泄漏）
   revokeAudioUrl();
 });
 
-// ══════════ Step 2 · 试听验收（真实本地合成）══════════
+// ══════════ Step 2 · 试听预览 ══════════
 const refAudio = ref("");
+/** GSV 零样本克隆需要的参考文本（与参考音频内容一致） */
+const refText = ref("");
+/** Breeze 的文字描述（保存进音色档案） */
+const voicePrompt = ref("");
 const synthText = ref("大家好，这是用我的声音合成的试听样例。");
 const synthesizing = ref(false);
 const synthLogs = ref<string[]>([]);
@@ -352,123 +301,55 @@ const audioUrl = ref("");
 /** 视频类扩展名：不适合直接做参考音（需要先提音轨） */
 const VIDEO_EXT = ["mp4", "mkv", "mov", "avi", "webm"];
 
-/** 可选参考音频：优先本次上传的，其次素材库 */
+/** 可选参考音频：素材库（唯一数据源），且排除视频与解析失败的文件 */
 const refOptions = computed(() =>
-  // 素材库就是唯一数据源（上传即落盘），无需再拼"本次上传"那一路
   store.materials
     .filter((m) => !VIDEO_EXT.includes(m.format) && m.health !== "unreadable")
     .map((m) => ({ id: m.id, name: m.name, path: m.path })),
 );
 
 /**
- * **离线包自己的环境状态**（v4.11 修正）。
+ * 试听当前只对 IndexTTS 开放：它是三家里唯一已接好本地推理链路的引擎。
  *
- * ## 为什么不能读 `store.engineEnvStatus`
- *
- * 那个 ref 装的是 **IndexTTS** 的环境（`WIRED_ENGINE = "index"`）。
- * 离线包走 VITS 路线、有**自己的**权重目录（`models\offline`）与运行环境，
- * 两者是**完全独立的两套**。
- *
- * 此前陷阱：面板读 `engineEnvStatus` → 在"与 IndexTTS 互不依赖"的正上方
- * 显示了 IndexTTS 的体检单（`模型权重未就绪 · 权重目录 ...models\index-2.5`），
- * 用户当场指出"表里不一"。**同屏同时说了两件互相矛盾的事。**
- *
- * 现改为按引擎取（`store.envStatusOf("offline")`）：装的是谁就读谁。
+ * GSV / Breeze 的试听要等各自推理服务接入 runtime 后开放 —— 在那之前
+ * 不渲染"点了必报错"的按钮，而是如实说明"可跳过，不影响导出离线包"。
  */
-const offlineEnv = computed(() => store.envStatusOf("offline"));
+const previewSupported = computed(() => platform.value === "index");
 
-/**
- * 离线包**权重**是否就绪。
- *
- * 判据优先级：
- * 1. 有环境状态 → 用它（`weights_ready`，与设置页同口径）；
- * 2. 没有（尚未加载/浏览器态）→ 回落到 `assets` 层的
- *    `inference_weights_ready`（同一事实的另一处真实检测，不会串台）。
- *
- * 都不撒谎：两者都是**真实检测**的结果，只是数据来源不同。
- */
-const offlineWeightsReady = computed(() => {
-  const e = store.engineOf("offline" as Platform);
-  return offlineEnv.value?.weights_ready ?? e?.inference_weights_ready ?? false;
-});
+/** 试听引擎（IndexTTS）的环境状态 */
+const previewEnv = computed(() => store.envStatusOf("index"));
 
-/** 离线包**权重目录**（真实路径，来自离线包自己的检测） */
-const offlineWeightsDir = computed(() => {
-  const fromEnv = offlineEnv.value?.weights_dir;
-  if (fromEnv) return fromEnv;
-  // 回落：从 assets 层的 weights_path 取（同样只针对 offline）
-  return store.engineOf("offline" as Platform)?.weights_path ?? "";
-});
-
-/**
- * **试听**用的是哪个引擎（v4.11 修正了此前一个错误的说法）。
- *
- * ## 事实（读代码与文档得出，不是推测）
- *
- * 文档《离线语音包制作指导》§Step 2 写明：
- *
- * > 预览 = **零样本参考音频拼接方案**（后台用素材最佳一句做参考，快速合成 3 句）
- *
- * 而"零样本"能力在四家里只有 IndexTTS 有
- * （《三平台适配架构设计》§1.1：`IndexTTS：仅参考音频（零样本，无模型文件）`）。
- * VITS 恰恰**不能**零样本 —— 它是"一个音色一个模型"，必须先训练出 `G_latest.pth`
- * 才能合成；而训练（§3.2）尚未接入。
- *
- * ## 所以
- *
- * - **离线包组包**（Step 4）用 VITS/ONNX —— 与三引擎无关 ✅
- * - **试听**（Step 2）用 IndexTTS 的零样本 —— **确实要它** ✅
- *
- * 这两件事用的是**两套完全不同的东西**，此前被混为一谈：
- * 我上一轮甚至写下"试听与三引擎毫无关系"——那是**错的**，
- * 正确说法是"**组包**与三引擎无关，**试听**要靠 IndexTTS"。
- *
- * ## 为什么不能像组包那样绕开
- *
- * 组包能绕开，是因为它只做"打包文件"；试听要**真的合成出声音**，
- * 就必须有个能零样本发声的模型。当前已实现的只有 IndexTTS，
- * 故试听的前置条件 = IndexTTS 环境就绪。
- */
-const previewEngineId = "index" as const;
-
-/** 试听引擎（IndexTTS）的环境状态 —— 与离线包自己的环境分开管理 */
-const previewEnv = computed(() => store.envStatusOf(previewEngineId));
-
-/**
- * **试听**是否可用。
- *
- * 判据：试听引擎（IndexTTS）的运行环境就绪。
- * 未加载时回落到 `engineEnvStatus`（它装的正是 index 的环境，**这里用是对口的**）。
- */
-const offlinePreviewReady = computed(
-  () => (previewEnv.value ?? store.engineEnvStatus).ready,
-);
+/** 试听是否可用（IndexTTS 运行环境就绪） */
+const previewReady = computed(() => previewEnv.value?.ready ?? false);
 
 const canSynth = computed(
   () =>
-    offlinePreviewReady.value &&
+    previewReady.value &&
     !!refAudio.value &&
     synthText.value.trim().length > 0 &&
     !synthesizing.value,
 );
 
-/**
- * 执行试听合成：真实子进程 → 读取产物字节 → Blob 播放（不做假进度）。
- *
- * ⚠️ 引擎用 `previewEngineId`（IndexTTS）而**不是** `platform.value`（"offline"）。
- *
- * 原因：离线包线自己**没有**合成规格（`ENV_SPECS` 无 `offline` 条目），
- * 试听靠的是 IndexTTS 的零样本能力（见 `offlinePreviewReady` 注释）。
- * 此前传 `platform.value` ⇒ 必报「offline 暂未配置运行环境，无法合成」，
- * 一个永远走不通的调用。
- */
+/** 日志框（完整日志可滚动，自动跟随到底部；此前只显示最后 8 行，用户看不到真实报错） */
+const synthLogBox = ref<HTMLElement | null>(null);
+watch(
+  () => synthLogs.value.length,
+  () => {
+    void nextTick(() => {
+      const box = synthLogBox.value;
+      if (box) box.scrollTop = box.scrollHeight;
+    });
+  },
+);
+
+/** 执行试听合成：真实子进程 → 读取产物字节 → Blob 播放（不做假进度） */
 async function runSynth() {
   synthesizing.value = true;
   synthError.value = "";
   synthLogs.value = [];
   synthOutPath.value = "";
   try {
-    const res = await synthesizeTts(previewEngineId, refAudio.value, synthText.value, (e) => {
+    const res = await synthesizeTts("index", refAudio.value, synthText.value, (e) => {
       if (e.kind === "log") {
         synthLogs.value.push(e.line);
         if (synthLogs.value.length > 200) synthLogs.value.shift();
@@ -522,15 +403,22 @@ watch(voiceName, (n) => {
 const codeValid = computed(() => /^[A-Za-z0-9_]+$/.test(voiceCode.value));
 const step3Ready = computed(() => voiceName.value.trim().length > 0 && codeValid.value);
 
+const pickingAvatar = ref(false);
 async function pickAvatar() {
   if (!isTauri()) {
     toast.error("仅在桌面应用中可选择本地图片");
     return;
   }
-  const p = await pickFile(IMAGE_EXTENSIONS, "图片");
-  if (!p) return;
-  avatarPath.value = p;
-  avatarEmoji.value = "";
+  if (pickingAvatar.value) return;
+  pickingAvatar.value = true;
+  try {
+    const p = await pickFile(IMAGE_EXTENSIONS, "选择头像图片");
+    if (!p) return;
+    avatarPath.value = p;
+    avatarEmoji.value = "";
+  } finally {
+    pickingAvatar.value = false;
+  }
 }
 
 /** 保存音色档案到音色库（真实落盘 voices.json） */
@@ -541,13 +429,18 @@ async function saveVoiceProfile() {
     platform: platform.value,
     created_at: new Date().toISOString(),
     ref_audio: refAudio.value || null,
-    description: voiceDesc.value.trim() || null,
+    description: (voicePrompt.value || voiceDesc.value).trim() || null,
     avatar: avatarEmoji.value || avatarPath.value || null,
   });
 }
 
-// ══════════ Step 4 · 生成离线包（真实组包）══════════
-/** 引擎代号：待真机确认项，UI 标注并允许覆盖 */
+// ══════════ Step 4 · 导出离线包（三大模型转译）══════════
+//
+// 链路：本平台模型按语料文本合成带转写的语料 → VITS 微调（学会目标音色）→
+// 完整导出 ONNX → 组包（config.yaml + engines.yaml + sherpa/<code>/model.onnx）。
+// 后端全部复用已验证的 packager / mtts_engine，此处只做编排与如实展示。
+
+/** 引擎代号：已静态实证为 sherpa，仍允许覆盖以兼容其它版本 */
 const engineCode = ref("");
 const engineCodeTouched = ref(false);
 
@@ -564,7 +457,7 @@ const modelDir = ref("");
 const precheck = ref<ValidationReport | null>(null);
 const checking = ref(false);
 
-/** 拉取默认引擎代号（待确认项，浏览器态返回 null） */
+/** 拉取默认引擎代号（浏览器态返回 null，由 UI 回退到占位提示） */
 async function loadEngineCode() {
   const c = await fetchSherpaEngineCode();
   if (c && !engineCodeTouched.value) engineCode.value = c;
@@ -593,8 +486,196 @@ async function runPrecheck() {
   }
 }
 
+// ───────── 音色模型构建（三大模型语料 → VITS 微调 → ONNX）─────────
+const buildMode = ref<VoiceBuildMode>("finetune");
+/** 转译档位：影响微调轮数（时间与质量的取舍，全部如实标注预估耗时） */
+type BuildTier = "fast" | "standard" | "quality";
+const buildTier = ref<BuildTier>("standard");
+const TIERS: Record<BuildTier, { epochs: number; hint: string }> = {
+  fast: { epochs: 3, hint: "快速验证 · 约 20~40 分钟 · 音色初步成形" },
+  standard: { epochs: 12, hint: "标准转译 · 约 1~2 小时 · 日常使用推荐" },
+  quality: { epochs: 40, hint: "高质量 · 约 4~6 小时 · 音区与相似度最接近" },
+};
+const sourceOptions = ref<VoiceSourceOption[]>([]);
+const engineProbe = ref<VoiceEngineProbe | null>(null);
+const building = ref(false);
+const buildPercent = ref(0);
+const buildStage = ref("");
+const buildMessage = ref("");
+const buildError = ref("");
+const buildResult = ref<BuildResult | null>(null);
+const buildTaskId = `voice-${Date.now()}`;
+const showManualDir = ref(false);
+const previewLoading = ref(false);
+const buildPreviewUrl = ref("");
+
+/** 平台 id → 音色来源 kind（绕开 Platform 含 "offline" 导致的直接转型失败） */
+const MODEL_SOURCE_KINDS: Record<string, VoiceSourceKind> = {
+  gsv: "gsv",
+  index: "index",
+  breeze: "breeze",
+};
+
+/** 本平台模型作为音色来源的可用性（服务/权重/运行时，全部来自真实检测） */
+const ownSource = computed(
+  () => sourceOptions.value.find((s) => s.kind === MODEL_SOURCE_KINDS[platform.value]),
+);
+
+const engineReady = computed(() => {
+  const p = engineProbe.value?.probe;
+  const bm = p?.base_model as Record<string, unknown> | undefined;
+  return !!p && !!bm && bm.ok !== false && !String(bm.error || "");
+});
+
+async function loadVoiceEngine() {
+  const [probe, sources] = await Promise.all([
+    probeVoiceEngine(store.appDataDir || undefined),
+    listVoiceSources({
+      source: { kind: MODEL_SOURCE_KINDS[platform.value] },
+      data_dir: store.appDataDir || undefined,
+    }),
+  ]);
+  engineProbe.value = probe;
+  sourceOptions.value = sources;
+}
+
+/**
+ * 转译前置条件是否齐备（底模 + 本平台模型来源可用 + 音色样本）。
+ * Breeze 的 Voice Design 模式只凭文字描述即可生成音色，参考音频非必需。
+ */
+const exportReady = computed(
+  () =>
+    engineReady.value &&
+    (ownSource.value?.available ?? false) &&
+    (!!refAudio.value || (platform.value === "breeze" && !!voicePrompt.value.trim())),
+);
+
+/** 生成音色模型；返回是否成功 */
+async function startBuild(): Promise<boolean> {
+  const ref = refAudio.value;
+  if (!ref && !(platform.value === "breeze" && voicePrompt.value.trim())) {
+    toast.error("请先在「音色来源」里选一段参考音频（Breeze 也可只填声音描述）");
+    return false;
+  }
+  if (!engineReady.value) {
+    toast.error("转译底模（AISHELL3 VITS）未就绪，请在「设置 → 引擎中心」下载离线包底模");
+    return false;
+  }
+  if (!ownSource.value?.available) {
+    toast.error(ownSource.value?.reason || "本平台模型来源当前不可用");
+    return false;
+  }
+  building.value = true;
+  buildError.value = "";
+  buildPercent.value = 0;
+  buildStage.value = "准备中";
+  buildMessage.value = "";
+  buildResult.value = null;
+  try {
+    const source: { kind: VoiceSourceKind; [k: string]: unknown } = {
+      kind: MODEL_SOURCE_KINDS[platform.value],
+    };
+    // GSV 零样本合成需要参考文本；Breeze 的描述一并传给适配器（可用时直接生效）
+    if (platform.value === "gsv" && refText.value.trim()) source.ref_text = refText.value.trim();
+    if (platform.value === "breeze" && voicePrompt.value.trim()) {
+      source.description = voicePrompt.value.trim();
+    }
+    const res = await buildVoiceModel(
+      {
+        mode: buildMode.value,
+        voice_code: voiceCode.value || "voice",
+        data_dir: store.appDataDir || undefined,
+        work_dir: store.appDataDir
+          ? `${store.appDataDir}\\build\\${voiceCode.value || "voice"}`
+          : undefined,
+        ref_audio: ref,
+        source,
+        epochs: TIERS[buildTier.value].epochs,
+        include_rule_far: true,
+      },
+      buildTaskId,
+      (e: BuildEvent) => {
+        if (e.type === "stage") {
+          buildStage.value = e.message;
+        } else if (e.type === "progress") {
+          buildPercent.value = e.percent;
+          buildMessage.value = e.message;
+        } else if (e.type === "error") {
+          buildError.value = e.message;
+        }
+      },
+    );
+    if (!res.model_dir) throw new Error("构建未返回模型目录");
+    buildResult.value = res;
+    modelDir.value = res.model_dir;
+    buildPercent.value = 100;
+    await runPrecheck();
+    // 如实提示：质量不达标时不能让用户以为"转译成功"
+    if (!verdictOk(res.verdict)) {
+      toast.warning(`模型已转译，但质量裁定不达标：${res.verdict || "未知裁定"}`);
+    } else {
+      toast.success(`音色已转译进离线模型（sid=${res.speaker_id}）`);
+    }
+    return true;
+  } catch (err) {
+    buildError.value = err instanceof Error ? err.message : String(err);
+    return false;
+  } finally {
+    building.value = false;
+  }
+}
+
+/**
+ * 裁定是否算成功：旧"声纹适配"路线的成功词是「匹配良好」，
+ * 微调路线是「微调完成，音区已达目标」。其余（音区缺口等）一律视为不达标。
+ */
+function verdictOk(verdict: string | null | undefined): boolean {
+  if (!verdict) return false;
+  return verdict.includes("匹配良好") || verdict.includes("已达目标");
+}
+
+async function cancelBuild() {
+  await cancelVoiceBuild(buildTaskId);
+}
+
+/** 一键闭环：克隆 → 转译 → config.yaml/engines.yaml → zip */
+async function generatePackage() {
+  if (!step3Ready.value) {
+    toast.error("请先完成「命名与头像」，填写合法的音色代号");
+    return;
+  }
+  if (!buildResult.value) {
+    const ok = await startBuild();
+    if (!ok) return;
+  }
+  if (!packReady.value) {
+    toast.error("模型目录或音色代号未就绪，请检查上方预检结果");
+    return;
+  }
+  await startPack();
+}
+
+/** 用交付态 model.onnx 再合成一句，确认手机上会听到什么 */
+async function playBuildPreview() {
+  const r = buildResult.value;
+  if (!r?.preview_wav) return;
+  previewLoading.value = true;
+  try {
+    const bytes = await fetchDataFileBytes(r.preview_wav);
+    if (buildPreviewUrl.value) URL.revokeObjectURL(buildPreviewUrl.value);
+    buildPreviewUrl.value = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "audio/wav" }));
+    const a = new Audio(buildPreviewUrl.value);
+    void a.play();
+  } catch (e) {
+    toast.error(`试听失败：${e instanceof Error ? e.message : String(e)}`);
+  } finally {
+    previewLoading.value = false;
+  }
+}
+
 const packReady = computed(
-  () => !!modelDir.value && codeValid.value && voiceName.value.trim().length > 0 && !packing.value,
+  () => !!modelDir.value && codeValid.value && voiceName.value.trim().length > 0
+    && !packing.value && !building.value,
 );
 
 async function startPack() {
@@ -612,9 +693,12 @@ async function startPack() {
         engine_code: engineCode.value,
         model_dir: modelDir.value,
         avatar_path: avatarPath.value || null,
-        sample_rate: 44100,
+        // 0 = 让后端读 model.onnx 的 metadata；构建产物直接采用实测采样率
+        sample_rate: buildResult.value?.sample_rate ?? 0,
+        // 微调把新音色烘焙成最后一个 sid，不传会退回 0 号（底模音色）
+        speaker_id: buildResult.value ? String(buildResult.value.speaker_id) : null,
         gender: voiceGender.value,
-        desc: voiceDesc.value.trim() || null,
+        desc: (voicePrompt.value || voiceDesc.value).trim() || null,
         out_dir: store.appDataDir ? `${store.appDataDir}\\packages` : ".",
       },
       packTaskId,
@@ -647,8 +731,8 @@ async function cancelPack() {
   await cancelOfflinePack(packTaskId);
 }
 
-// ══════════ Step 5 · 传到手机 ══════════
-/** 打开 zip 所在目录（复用原生对话框的目录能力受限，这里给出路径与复制） */
+// ══════════ 导出完成 · 传到手机指引 ══════════
+/** 打开 zip 所在目录（复制路径到剪贴板，用户用任意方式传到手机） */
 async function copyPath() {
   if (!packOutPath.value) return;
   try {
@@ -659,81 +743,21 @@ async function copyPath() {
   }
 }
 
-// ══════════ 导入已有语音包（§0 进阶入口）══════════
-const importing = ref(false);
-const importReport = ref<ImportReport | null>(null);
-
-async function doImport() {
-  if (!isTauri()) {
-    toast.error("仅在桌面应用中可导入语音包");
-    return;
-  }
-  const p = await pickFile(PACKAGE_EXTENSIONS, "语音包");
-  if (!p) return;
-  importing.value = true;
-  importReport.value = null;
-  try {
-    const r = await importOfflinePackage(p);
-    if (!r) throw new Error("导入未返回结果");
-    importReport.value = r;
-    if (r.voices.length) {
-      // 直接用导入的音色填充后续步骤，走"改名换头像 → 重新打包"轻流程
-      const v0 = r.voices[0];
-      voiceName.value = v0.name;
-      voiceCode.value = v0.code;
-      voiceDesc.value = v0.desc ?? "";
-      voiceGender.value = v0.gender === 1 ? 1 : 0;
-      if (v0.model_dir) modelDir.value = v0.model_dir;
-      if (v0.engine_code) engineCode.value = v0.engine_code;
-      toast.success(`已导入 ${r.voices.length} 个音色，可直接改名后重新打包`);
-    } else {
-      toast.warning("包解析成功，但没读到音色条目");
-    }
-  } catch (err) {
-    toast.error(err instanceof Error ? err.message : String(err));
-  } finally {
-    importing.value = false;
-  }
-}
-
-/** 导入报告里的错误/警告分组（供 UI 如实展示） */
-const importErrors = computed(
-  () => importReport.value?.validation.items.filter((i) => !i.passed) ?? [],
-);
-
-// ══════════ 未实现说明（其余平台）══════════
-const notImplementedWhy = computed(() => {
-  const name = meta.value?.name ?? "该平台";
-  switch (platform.value) {
-    case "gsv":
-      return `${name} 需要「数据预处理 → 特征提取 → 微调训练 → 导出」GPU 训练链路，尚未接入。`;
-    case "breeze":
-      return `${name} 需要文字描述驱动的推理服务（官方仅提供 Linux / WSL2 运行方式），尚未接入。`;
-    default:
-      return "该步骤需要音色资产落盘与推理服务管线，尚未接入。";
-  }
-});
-
-/** 当前步是否可见（离线包专线用五步；Index 第 2 步是真实合成） */
-const showIndexSynth = computed(() => platform.value === "index" && step.value === 1);
-
 function next() {
   if (!isLast.value) {
     step.value++;
     return;
   }
   // 「完成」＝这条产线走完了：回首页**并清空待办状态**，
-  // 否则页面被 KeepAlive 缓存，下次进来还停在第 5 步、还留着上次的素材，
-  // 读起来像"上次没做完"（实际是已完成）。
+  // 否则页面被 KeepAlive 缓存，下次进来还停在上一步、还留着上次的状态。
   resetWizardState();
   router.push("/");
 }
 
-/** 首步继续条件：模型就绪 + 有素材；命名步要求名称与代号合法 */
+/** 首步继续条件：有素材可选；命名步要求名称与代号合法 */
 const canGoNext = computed(() => {
-  if (step.value === 0) return modelReady.value && addedMaterials.value.length > 0;
-  // 离线包专线的命名步：名称必填、代号必须合法（它会当模型目录名用）
-  if (isOffline.value && step.value === 2) return step3Ready.value;
+  if (step.value === 0) return addedMaterials.value.length > 0;
+  if (step.value === 2) return step3Ready.value;
   return true;
 });
 
@@ -809,79 +833,92 @@ void loadEngineCode();
     <!-- 内容区 -->
     <main class="flex flex-1 flex-col overflow-y-auto">
       <Transition name="step" mode="out-in">
-        <!--
-          垂直定位用子元素的 `my-auto` 而非父容器的 `justify-center`：
-          - 内容短时（如首步空素材）→ `my-auto` 生效，同样居中；
-          - 内容长时（如第 4/5 步的多张卡片）→ `my-auto` 退化为 0，
-            内容从顶部开始、靠 main 的 overflow-y-auto 正常滚动。
-          用 `justify-center` 则不行：内容超出时它会**裁掉顶部**（flexbox 已知行为），
-          且内容略短时会在上下留出大片空白，读起来像"页面没加载完"。
-        -->
         <div
+          v-if="!isModelPlatform"
+          :key="'invalid'"
+          class="mx-auto my-auto w-full max-w-3xl p-6"
+        >
+          <div
+            class="flex flex-col items-center gap-2.5 rounded-[var(--radius-card)] border border-dashed border-border-strong bg-card p-14 text-center"
+          >
+            <Info class="size-5 text-faint-foreground" />
+            <p class="text-sm font-medium text-foreground">该平台不存在</p>
+            <p class="text-2xs text-faint-foreground">
+              旧「离线语音包」独立向导已下线：离线包改为三大模型克隆后转译导出。
+            </p>
+            <Button size="sm" variant="outline" @click="router.push('/')">回首页</Button>
+          </div>
+        </div>
+        <div
+          v-else
           :key="step"
           class="mx-auto my-auto flex w-full max-w-3xl flex-col space-y-4 p-6"
         >
-          <!-- ══════ Step 1 · 上传素材 ══════ -->
+          <!-- ══════ Step 1 · 音色来源 ══════ -->
           <template v-if="step === 0">
             <p class="text-sm text-muted-foreground">{{ wiz.uploadHint }}</p>
-
-            <!-- 模型未就绪：明确禁用上传并说明原因 -->
-            <div
-              v-if="!modelReady"
-              class="flex items-start gap-2.5 rounded-[var(--radius-card)] border border-warning-line bg-warning-soft px-3.5 py-3"
-            >
-              <AlertTriangle class="mt-0.5 size-4 shrink-0 text-warning" />
-              <div class="min-w-0 flex-1 space-y-2">
-                <div class="text-xs font-medium text-warning">暂不能上传素材</div>
-                <p class="text-2xs text-warning">{{ blockedReason }}</p>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  :disabled="store.enginesState !== 'ready'"
-                  @click="router.push('/settings')"
-                >
-                  <Download class="size-3.5" /> 去设置下载引擎
-                </Button>
-              </div>
-            </div>
 
             <div
               class="flex flex-col items-center justify-center gap-2.5 rounded-[var(--radius-card)] border-[1.5px] border-dashed p-10 shadow-[var(--shadow-inset-top)] transi-feedback"
               :class="
-                !modelReady
-                  ? 'cursor-not-allowed border-border bg-muted opacity-60'
-                  : dragging
-                    ? 'border-primary bg-primary-soft'
-                    : 'border-border-strong bg-card hover:border-border-hover'
+                dragging
+                  ? 'border-primary bg-primary-soft'
+                  : 'border-border-strong bg-card hover:border-border-hover'
               "
-              :aria-disabled="!modelReady"
             >
               <div
                 class="flex size-11 items-center justify-center rounded-[var(--radius-menu)] border border-border bg-background"
               >
-                <Upload class="size-5 text-faint-foreground" />
+                <FileAudio2 class="size-5 text-faint-foreground" />
               </div>
               <p class="text-sm font-medium text-foreground">拖拽文件到这里，或点击选择</p>
               <p class="text-2xs text-faint-foreground">
                 支持 wav / mp3 / m4a / mp4 / mkv（自动提音轨）
               </p>
-              <!--
-                选择文件用普通按钮 + 原生对话框，**不再用 `<label>`+`<input type=file>`**。
-                原因：那条路拿不到本地绝对路径（HTML5 安全限制），而上传素材必须落盘，
-                落盘必须知道路径 —— 故改为原生对话框（`pickFiles`），可多选且带真实路径。
-                （拖拽则由 Tauri 的 `onDragDropEvent` 提供路径，见 onFileDrop 注释。）
-              -->
               <Button
                 size="sm"
                 variant="outline"
                 class="mt-1"
-                :disabled="!modelReady || uploadingCount > 0"
+                :disabled="uploadingCount > 0 || picking"
                 @click="onPickNative"
               >
                 <FolderOpen class="size-3.5" />
-                {{ uploadingCount > 0 ? `正在导入 ${uploadingCount} 个…` : "选择文件" }}
+                {{ picking
+                  ? "等待选择…"
+                  : uploadingCount > 0
+                    ? `正在导入 ${uploadingCount} 个…`
+                    : "选择文件" }}
               </Button>
             </div>
+
+            <!-- GSV：零样本克隆需要参考文本 -->
+            <Card v-if="platform === 'gsv'" class="space-y-2 p-4">
+              <div class="text-xs font-medium text-foreground">
+                参考文本 <span class="text-faint-foreground">（这段音频逐字说了什么）</span>
+              </div>
+              <textarea
+                v-model="refText"
+                rows="2"
+                class="w-full resize-y rounded-[var(--radius-control)] border border-border bg-card px-2 py-1.5 text-sm text-foreground placeholder:text-faint-foreground focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
+                placeholder="把参考音频里说的话原样写在这里（GSV 合成语料时需要）"
+              />
+            </Card>
+
+            <!-- Breeze：文字描述声音 -->
+            <Card v-if="platform === 'breeze'" class="space-y-2 p-4">
+              <div class="text-xs font-medium text-foreground">
+                用文字描述声音
+              </div>
+              <textarea
+                v-model="voicePrompt"
+                rows="2"
+                class="w-full resize-y rounded-[var(--radius-control)] border border-border bg-card px-2 py-1.5 text-sm text-foreground placeholder:text-faint-foreground focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
+                placeholder="例如：一个温柔的年轻女声，语速偏慢，带一点气声"
+              />
+              <p class="text-2xs text-faint-foreground">
+                描述会保存进音色档案；BreezeTTS 的"描述生成音色"服务接入后可直接用它合成语料。
+              </p>
+            </Card>
 
             <!-- 素材库内容（**读写同一份真实数据**，切步/刷新都不丢） -->
             <div v-if="addedMaterials.length" class="space-y-1.5">
@@ -898,7 +935,7 @@ void loadEngineCode();
                 :key="m.id"
                 class="flex h-10 items-center gap-3 rounded-[var(--radius-card)] border border-border bg-card px-3"
               >
-                <FileAudio2 class="size-4 shrink-0 text-plat-offline" />
+                <FileAudio2 class="size-4 shrink-0" :class="'text-plat-' + platform" />
                 <span class="min-w-0 flex-1 truncate text-sm text-foreground" :title="m.path">
                   {{ m.name }}
                 </span>
@@ -920,191 +957,63 @@ void loadEngineCode();
                   <X class="size-3.5" />
                 </Button>
               </div>
-              <p class="text-2xs text-faint-foreground">
-                音频质检与自动切片（降噪/切片/声纹聚类）依赖后续接入的 Python 管线；
-                当前版本按原样使用，试听环节可先确认效果。
-              </p>
-            </div>
 
-            <!-- 导入已有语音包（进阶入口：跳过 ①②，直接改名重打包） -->
-            <Card class="p-3.5">
-              <div class="flex items-start gap-2.5">
-                <Package class="mt-0.5 size-4 shrink-0 text-faint-foreground" />
-                <div class="min-w-0 flex-1 space-y-2">
-                  <div class="text-xs font-medium text-foreground">
-                    已有别人分享的语音包？
-                  </div>
-                  <p class="text-2xs text-muted-foreground">
-                    直接导入 zip 或含 config.yaml 的文件夹 → 自动读出音色，改名换头像后重新打包。
-                  </p>
-                  <div class="flex items-center gap-2">
-                    <Button size="sm" variant="outline" :disabled="importing" @click="doImport">
-                      <RefreshCw :class="cn('size-3.5', importing && 'animate-spin')" />
-                      {{ importing ? "导入中…" : "导入语音包" }}
-                    </Button>
-                  </div>
-                  <!-- 导入结果：如实展示校验项 -->
-                  <div v-if="importReport" class="space-y-1.5 border-t border-border-subtle pt-2">
-                    <div class="text-2xs text-muted-foreground">
-                      读到 {{ importReport.voices.length }} 个音色
-                      <template v-if="importReport.voices.length">
-                        （{{ importReport.voices.map((v) => v.name).join("、") }}）
-                      </template>
-                    </div>
-                    <div
-                      v-for="item in importErrors"
-                      :key="item.id"
-                      class="flex items-start gap-1.5 text-2xs"
-                    >
-                      <component
-                        :is="checkIcon(item)"
-                        :class="cn('mt-0.5 size-3 shrink-0', checkClass(item))"
-                      />
-                      <span :class="item.severity === 'error' ? 'text-destructive' : 'text-warning'">
-                        {{ item.message }}
-                      </span>
-                    </div>
-                    <div
-                      v-if="!importErrors.length"
-                      class="flex items-center gap-1.5 text-2xs text-success"
-                    >
-                      <CheckCircle2 class="size-3" /> 包结构校验全部通过
-                    </div>
-                  </div>
+              <!-- 选定参考音频：克隆与转译都以它为音色样本（Breeze 纯描述模式可不用） -->
+              <div class="space-y-1.5 border-t border-border-subtle pt-2.5">
+                <div class="text-xs text-muted-foreground">
+                  参考音频
+                  <span v-if="platform === 'breeze'" class="text-faint-foreground">
+                    （只走「文字描述」时可不选）
+                  </span>
                 </div>
+                <div v-if="refOptions.length" class="flex flex-wrap gap-1.5">
+                  <button
+                    v-for="m in refOptions"
+                    :key="m.id"
+                    :class="
+                      cn(
+                        'rounded-[var(--radius-chip)] border px-2 py-1 text-2xs transi-feedback',
+                        refAudio === m.path
+                          ? 'border-primary bg-primary-soft text-primary'
+                          : 'border-border text-muted-foreground hover:border-border-hover',
+                      )
+                    "
+                    @click="refAudio = m.path"
+                  >
+                    {{ m.name }}
+                  </button>
+                </div>
+                <p v-else class="text-2xs text-faint-foreground">
+                  暂无可用音频（视频与解析失败的文件不会出现在这里）。
+                </p>
               </div>
-            </Card>
+            </div>
           </template>
 
-          <!-- ══════ Step 2 · 试听验收（离线包专线，真实本地合成）══════ -->
-          <template v-else-if="isOffline && step === 1">
+          <!-- ══════ Step 2 · 试听预览 ══════ -->
+          <template v-else-if="step === 1">
             <p class="text-sm text-muted-foreground">
-              先听一段用你的素材合成的样例，确认方向对再往下走。
+              这一步是**可选的**：真正决定离线包声音的是第 4 步的「模型转译」。
             </p>
 
-            <Card class="p-4">
+            <Card v-if="previewSupported" class="p-4">
               <div class="space-y-3">
                 <div class="flex items-center justify-between gap-2">
-                  <div class="text-sm font-semibold text-foreground">试听预览</div>
-                  <!--
-                    徽标判"试听环境"（IndexTTS 零样本），不判离线包组包权重 ——
-                    两者是不同的前置条件，见 offlinePreviewReady 注释。
-                  -->
-                  <Badge :variant="offlinePreviewReady ? 'success' : 'secondary'">
-                    {{ offlinePreviewReady ? "可试听" : "试听暂不可用" }}
+                  <div class="text-sm font-semibold text-foreground">试听预览（IndexTTS 本地合成）</div>
+                  <Badge :variant="previewReady ? 'success' : 'secondary'">
+                    {{ previewReady ? "可试听" : "试听暂不可用" }}
                   </Badge>
-                </div>
-
-                <!--
-                  ══════ 本机环境检测结果（v4.11 修正）══════
-
-                  这里有**两件不同的事**，此前被混在一起讲，造成"表里不一"。
-                  现在分行列出、各行读各自的数据源：
-
-                  ① 离线包权重（`offlineWeightsReady` / `offlineWeightsDir`）
-                     = VITS/ONNX 模型文件在不在，供 **Step 4 组包**用；
-                       数据源是**离线包自己**的环境（`models\offline`）。
-                     ⚠️ 曾错误复用 `store.engineEnvStatus`（装的是 IndexTTS 的），
-                        于是在"与 IndexTTS 互不依赖"旁边显示了
-                        `权重未就绪 · models\index-2.5` —— 用户当场指出矛盾。
-
-                  ② 试听运行环境（`offlinePreviewReady`）
-                     = 能否**零样本合成分句**，供 **Step 2 试听**用；
-                       它靠 IndexTTS（当前唯一实现零样本的引擎），
-                       数据源就是这个引擎的环境。
-                -->
-                <div
-                  class="space-y-1 rounded-[var(--radius-control)] border border-border bg-surface-secondary px-3 py-2"
-                >
-                  <div class="text-2xs font-medium text-muted-foreground">本机环境检测结果</div>
-                  <div class="flex flex-wrap gap-x-4 gap-y-1">
-                    <span class="flex items-center gap-1 text-2xs">
-                      <component
-                        :is="offlineWeightsReady ? CheckCircle2 : XCircle"
-                        :class="
-                          cn(
-                            'size-3 shrink-0',
-                            offlineWeightsReady ? 'text-success' : 'text-faint-foreground',
-                          )
-                        "
-                      />
-                      <span :class="offlineWeightsReady ? 'text-success' : 'text-muted-foreground'">
-                        组包所需权重（VITS）{{ offlineWeightsReady ? "已就绪" : "未下载" }}
-                      </span>
-                    </span>
-                    <span class="flex items-center gap-1 text-2xs">
-                      <component
-                        :is="offlinePreviewReady ? CheckCircle2 : XCircle"
-                        :class="
-                          cn(
-                            'size-3 shrink-0',
-                            offlinePreviewReady ? 'text-success' : 'text-faint-foreground',
-                          )
-                        "
-                      />
-                      <span :class="offlinePreviewReady ? 'text-success' : 'text-muted-foreground'">
-                        试听环境{{ offlinePreviewReady ? "已就绪" : "未就绪" }}
-                      </span>
-                    </span>
-                  </div>
-                  <!-- 权重目录：离线包自己的（models\offline），不是 index-2.5 -->
-                  <div
-                    v-if="offlineWeightsDir"
-                    class="break-all font-mono text-2xs text-faint-foreground"
-                    :title="offlineWeightsDir"
-                  >
-                    权重目录：{{ offlineWeightsDir }}
-                  </div>
-                </div>
-
-                <!--
-                  说清"两件事各靠什么"（回答用户"到底需要不需要"的追问）。
-
-                  ⚠️ 演进记录：这里先写过"与三引擎互不依赖，无需安装任何一个"
-                  （对组包成立、对试听不成立），又写过"试听与那三个无关"
-                  （同样不成立）—— 两次都因为**把两件事混成一件**而说错。
-                  用户一眼看出矛盾。现改为逐件分述，各说各的依赖。
-                -->
-                <div
-                  class="flex items-start gap-2 rounded-[var(--radius-control)] border border-border bg-surface-secondary px-3 py-2"
-                >
-                  <Info class="mt-0.5 size-3.5 shrink-0 text-faint-foreground" />
-                  <div class="space-y-1 text-2xs text-muted-foreground">
-                    <p>
-                      <strong class="text-foreground">生成离线包</strong>（第 4 步）用
-                      <span class="font-medium text-foreground">VITS 音色模型</span>，
-                      与 GSV / IndexTTS / BreezeTTS
-                      <strong class="text-foreground">无关</strong> ——
-                      不需要安装其中任何一个。
-                    </p>
-                    <p>
-                      <strong class="text-foreground">试听</strong>（本步）是另一件事：
-                      它要"用你上传的素材当场合成一句"，属于
-                      <span class="font-medium text-foreground">零样本</span>能力。
-                      VITS 做不到零样本（必须先训练出模型），
-                      所以试听需要另找一个零样本引擎 ——
-                      当前项目里<strong class="text-foreground">只有 IndexTTS 接好了运行环境</strong>，
-                      因此要试听就得先装它。
-                    </p>
-                    <p>
-                      离线包线<strong class="text-foreground">自己的</strong>试听方案
-                      （用训练产物 + sherpa-onnx 本地合成，见文档 §3.4）也在计划内，
-                      但依赖尚未接入的训练环节，所以暂时用不了。
-                      不想装 IndexTTS 完全没问题 ——
-                      <strong class="text-foreground">跳过试听即可，不影响出包</strong>。
-                    </p>
-                  </div>
                 </div>
 
                 <!-- 试听环境未就绪：如实说明，并且**不阻断**后续步骤 -->
                 <div
-                  v-if="!offlinePreviewReady"
+                  v-if="!previewReady"
                   class="space-y-2 rounded-[var(--radius-control)] border border-warning-line bg-warning-soft px-3 py-2"
                 >
                   <p class="text-2xs text-warning">
-                    试听环境（IndexTTS 零样本合成）{{ previewEnv ? "未就绪" : "状态未知" }}，
+                    试听环境（IndexTTS 运行时）{{ previewEnv ? "未就绪" : "状态未知" }}，
                     <span class="font-medium">本机暂时无法试听</span>。
-                    <strong>这不影响生成离线包</strong> —— 可以跳过试听直接继续，
+                    <strong>这不影响导出离线包</strong> —— 可以跳过试听直接继续，
                     或到「设置 → 引擎中心」安装 IndexTTS 运行环境后再回来。
                   </p>
                   <div class="flex items-center gap-2">
@@ -1120,7 +1029,7 @@ void loadEngineCode();
                 <!-- 参考音频 -->
                 <div class="space-y-1.5">
                   <div class="text-xs text-muted-foreground">
-                    参考音频（3~10 秒干净人声，取自本次上传或素材库）
+                    参考音频（3~10 秒干净人声，取自素材库）
                   </div>
                   <div v-if="refOptions.length" class="flex flex-wrap gap-1.5">
                     <button
@@ -1165,10 +1074,16 @@ void loadEngineCode();
 
                 <p v-if="synthError" class="text-2xs text-destructive">{{ synthError }}</p>
 
+                <!--
+                  完整日志（可滚动、自动跟随底部）。
+                  排错靠的就是它 —— 此前 slice(-8) 只留尾巴，报错栈上半截全被吃掉，
+                  用户只能看到 "exit code" 而看不到为什么。
+                -->
                 <pre
                   v-if="synthLogs.length"
-                  class="max-h-24 overflow-auto rounded-[var(--radius-control)] border border-border bg-muted p-2 text-2xs text-faint-foreground"
-                  >{{ synthLogs.slice(-8).join("\n") }}</pre
+                  ref="synthLogBox"
+                  class="max-h-48 overflow-y-auto whitespace-pre-wrap break-all rounded-[var(--radius-control)] border border-border bg-muted p-2 text-2xs text-faint-foreground"
+                  >{{ synthLogs.join("\n") }}</pre
                 >
 
                 <div v-if="audioUrl" class="space-y-2 border-t border-border-subtle pt-2.5">
@@ -1189,17 +1104,29 @@ void loadEngineCode();
               </div>
             </Card>
 
-            <!-- 预期管理（文档 §Step 2：降低训练后差评率） -->
-            <div class="flex items-start gap-2 rounded-[var(--radius-card)] border border-border bg-card px-3 py-2.5">
-              <Info class="mt-0.5 size-3.5 shrink-0 text-faint-foreground" />
-              <p class="text-2xs text-muted-foreground">
-                这里只是**快速预览**：素材越多、越干净，最终包里的音色越自然（推荐总时长 3~10 分钟）。
-              </p>
-            </div>
+            <!-- GSV / Breeze：试听链路尚未接入，如实说明（不渲染必报错的按钮） -->
+            <Card v-else class="p-4">
+              <div class="flex items-start gap-2.5">
+                <Info class="mt-0.5 size-4 shrink-0 text-faint-foreground" />
+                <div class="min-w-0 flex-1 space-y-1.5">
+                  <div class="text-xs font-medium text-foreground">
+                    {{ meta?.name }} 的本地试听链路接入中
+                  </div>
+                  <p class="text-2xs text-muted-foreground">
+                    试听要真的"合成出声音"，需要该模型的本地推理服务；接入后这一步会自动可用。
+                    <strong class="text-foreground">跳过试听不影响导出离线包</strong> ——
+                    导出步骤会用真实的服务可用性检测说话。
+                  </p>
+                  <Button size="sm" variant="text" @click="step = 2">
+                    跳过试听，直接继续 <ArrowRight class="size-3.5" />
+                  </Button>
+                </div>
+              </div>
+            </Card>
           </template>
 
           <!-- ══════ Step 3 · 命名与头像 ══════ -->
-          <template v-else-if="isOffline && step === 2">
+          <template v-else-if="step === 2">
             <p class="text-sm text-muted-foreground">
               给这个音色起个名字 —— 它会出现在手机的发音人列表里。
             </p>
@@ -1246,7 +1173,7 @@ void loadEngineCode();
                   v-model="voiceDesc"
                   type="text"
                   maxlength="60"
-                  placeholder="例如：给家人的睡前故事专用"
+                  :placeholder="platform === 'breeze' ? voicePrompt || '例如：给家人的睡前故事专用' : '例如：给家人的睡前故事专用'"
                   class="w-full rounded-[var(--radius-control)] border border-border bg-card px-2 py-1.5 text-sm text-foreground placeholder:text-faint-foreground focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
                 />
               </div>
@@ -1267,11 +1194,11 @@ void loadEngineCode();
                 </div>
               </div>
 
-              <div class="space-y-1.5">
+                <div class="space-y-1.5">
                 <label class="text-xs font-medium text-foreground">头像（可选）</label>
                 <div class="flex items-center gap-2">
-                  <Button size="sm" variant="outline" @click="pickAvatar">
-                    <FolderOpen class="size-3.5" /> 选择图片
+                  <Button size="sm" variant="outline" :disabled="pickingAvatar" @click="pickAvatar">
+                    <FolderOpen class="size-3.5" /> {{ pickingAvatar ? "等待选择…" : "选择图片" }}
                   </Button>
                   <span class="min-w-0 flex-1 truncate text-2xs text-faint-foreground">
                     {{ avatarPath || "未选择（沿用默认头像）" }}
@@ -1311,55 +1238,224 @@ void loadEngineCode();
             </Card>
           </template>
 
-          <!-- ══════ Step 4 · 生成离线包（真实组包）══════ -->
-          <template v-else-if="isOffline && step === 3">
+          <!-- ══════ Step 4 · 导出离线包（三大模型转译）══════ -->
+          <template v-else-if="step === 3">
             <p class="text-sm text-muted-foreground">
-              把音色模型打成手机能直接导入的 zip 包。
+              用 {{ meta?.name }} 克隆音色并**转译**成手机能直接导入的离线包：
+              模型按语料合成带转写的语料 → 微调进离线 VITS 底模 → 打包 zip。
             </p>
 
-            <!-- 引擎代号：诚实标注"待真机确认" -->
+            <!-- 引擎代号：已静态实证，保留覆盖入口 -->
             <div
-              class="flex items-start gap-2.5 rounded-[var(--radius-card)] border border-warning-line bg-warning-soft px-3.5 py-3"
+              class="flex items-start gap-2.5 rounded-[var(--radius-card)] border border-border bg-muted/40 px-3.5 py-3"
             >
-              <AlertTriangle class="mt-0.5 size-4 shrink-0 text-warning" />
+              <AlertTriangle class="mt-0.5 size-4 shrink-0 text-muted-foreground" />
               <div class="min-w-0 flex-1 space-y-2">
-                <div class="text-xs font-medium text-warning">
-                  引擎代号需真机确认（当前为默认候选值）
+                <div class="text-xs font-medium text-foreground">
+                  引擎代号：sherpa（已静态实证，可按需覆盖）
                 </div>
-                <p class="text-2xs text-warning">
-                  它是 config.yaml 的顶层键。MultiTTS 侧该字符串受混淆保护，无法从代码还原 ——
-                  请用手机 MultiTTS「⋮ → 引擎管理 → 导出数据」读出实际值后在此填入。
-                  填错不会损坏包（MultiTTS 对未知代号走兜底分支），但可能不出声。
+                <p class="text-2xs text-muted-foreground">
+                  它是 config.yaml 的顶层键，已通过 IDA 反编译 + Unicorn 模拟
+                  <code>initCodeMap</code> 还原出 MultiTTS 1.8.3 的全部 36 个代号，
+                  sherpa-onnx 引擎对应 <code>sherpa</code>（工厂 case 21）。
+                  若换用其它版本/分支的 MultiTTS，可在此覆盖。
                 </p>
                 <input
                   v-model="engineCode"
                   type="text"
-                  placeholder="sherpaonnx"
+                  placeholder="sherpa"
                   class="w-full max-w-xs rounded-[var(--radius-control)] border border-warning-line bg-card px-2 py-1.5 font-mono text-sm text-foreground focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
                   @input="engineCodeTouched = true"
                 />
               </div>
             </div>
 
-            <!-- 模型目录（打包输入） -->
+            <!-- ① 克隆与转译 -->
             <Card class="space-y-3 p-4">
-              <div class="text-sm font-semibold text-foreground">音色模型</div>
-              <div class="flex items-center gap-2">
-                <Button size="sm" variant="outline" @click="pickModelDir">
-                  <FolderOpen class="size-3.5" /> 选择模型目录
-                </Button>
+              <div class="flex items-center justify-between gap-2">
+                <div class="text-sm font-semibold text-foreground">① 克隆音色并转译为模型</div>
+                <Badge :variant="engineReady ? 'success' : 'warning'">
+                  {{ engineReady ? "转译底模就绪" : "底模待检查" }}
+                </Badge>
+              </div>
+
+              <!-- 前置条件清单（全部真实检测，缺什么亮什么） -->
+              <div
+                class="space-y-1 rounded-[var(--radius-control)] border border-border bg-surface-secondary px-3 py-2"
+              >
+                <div class="text-2xs font-medium text-muted-foreground">转译前置条件</div>
+                <div class="flex flex-wrap gap-x-4 gap-y-1">
+                  <span class="flex items-center gap-1 text-2xs">
+                    <component
+                      :is="engineReady ? CheckCircle2 : XCircle"
+                      :class="cn('size-3 shrink-0', engineReady ? 'text-success' : 'text-warning')"
+                    />
+                    <span :class="engineReady ? 'text-success' : 'text-muted-foreground'">
+                      离线包底模（VITS + G2P 资源）
+                    </span>
+                  </span>
+                  <span class="flex items-center gap-1 text-2xs">
+                    <component
+                      :is="(ownSource?.available ?? false) ? CheckCircle2 : XCircle"
+                      :class="
+                        cn('size-3 shrink-0', ownSource?.available ? 'text-success' : 'text-warning')
+                      "
+                    />
+                    <span :class="ownSource?.available ? 'text-success' : 'text-muted-foreground'">
+                      {{ meta?.name }} 可用（服务/权重/运行时）
+                    </span>
+                  </span>
+                  <span class="flex items-center gap-1 text-2xs">
+                    <component
+                      :is="refAudio ? CheckCircle2 : XCircle"
+                      :class="cn('size-3 shrink-0', refAudio ? 'text-success' : 'text-warning')"
+                    />
+                    <span :class="refAudio ? 'text-success' : 'text-muted-foreground'">
+                      参考音频已选择
+                    </span>
+                  </span>
+                </div>
+                <p v-if="ownSource && !ownSource.available" class="text-2xs text-warning">
+                  {{ ownSource.reason }}
+                  <span v-if="typeof ownSource.details?.fix === 'string'" class="block">
+                    建议：{{ ownSource.details.fix }}
+                  </span>
+                </p>
+              </div>
+
+              <!-- 转译档位 -->
+              <div class="space-y-1.5 border-t border-border-subtle pt-2.5">
+                <div class="text-2xs font-medium text-muted-foreground">转译档位</div>
+                <div class="flex flex-wrap gap-1.5">
+                  <button
+                    v-for="(t, key) in TIERS"
+                    :key="key"
+                    type="button"
+                    :disabled="building"
+                    :class="cn('rounded-[var(--radius-control)] border px-2.5 py-1.5 text-2xs',
+                      buildTier === key ? 'border-primary bg-primary/10 text-primary' : 'border-border text-muted-foreground')"
+                    @click="buildTier = key as BuildTier"
+                  >
+                    {{ t.hint.split(" · ")[0] }}
+                  </button>
+                </div>
+                <p class="text-2xs text-faint-foreground">
+                  {{ TIERS[buildTier].hint }} —— 微调轮数越多音色越准；语料由
+                  {{ meta?.name }} 按内置语料文本合成（首次约 20 句）。
+                </p>
+              </div>
+
+              <div v-if="building" class="space-y-1.5">
+                <Progress :model-value="buildPercent" status="running" />
+                <div class="flex items-center justify-between text-2xs text-faint-foreground">
+                  <span class="truncate">{{ buildStage }} · {{ buildMessage }}</span>
+                  <span class="tnum shrink-0">{{ buildPercent.toFixed(0) }}%</span>
+                </div>
+              </div>
+
+              <p v-if="buildError" class="text-2xs text-destructive">{{ buildError }}</p>
+
+              <div
+                v-if="buildResult"
+                class="space-y-1.5 rounded-[var(--radius-control)] border px-3 py-2.5"
+                :class="
+                  !verdictOk(buildResult.verdict)
+                    ? 'border-warning-line bg-warning-soft'
+                    : 'border-success-line bg-success-soft'
+                "
+              >
+                <div
+                  class="flex items-center gap-1.5 text-xs font-medium"
+                  :class="!verdictOk(buildResult.verdict) ? 'text-warning' : 'text-success'"
+                >
+                  <component
+                    :is="!verdictOk(buildResult.verdict) ? AlertTriangle : CheckCircle2"
+                    class="size-3.5"
+                  />
+                  {{ !verdictOk(buildResult.verdict)
+                    ? "模型已转译，但质量裁定不达标"
+                    : "音色已转译进离线模型并通过独立复验" }}
+                </div>
+
+                <div
+                  v-if="buildResult.verdict"
+                  class="text-2xs"
+                  :class="!verdictOk(buildResult.verdict) ? 'font-medium text-warning' : 'text-success'"
+                >
+                  裁定：{{ buildResult.verdict }}
+                </div>
+
+                <div class="text-2xs text-muted-foreground">
+                  说话人 sid={{ buildResult.speaker_id }} / 共 {{ buildResult.n_speakers }} 个 ·
+                  {{ buildResult.sample_rate }} Hz · 耗时 {{ buildResult.seconds.toFixed(0) }}s
+                </div>
+
+                <!-- 音区诊断：解释"为什么还不够像" -->
+                <div v-if="buildResult.pitch" class="space-y-0.5 text-2xs text-muted-foreground">
+                  <div>
+                    音区：参考 {{ buildResult.pitch.reference_f0 }}Hz ／ 转译后
+                    {{ buildResult.pitch.model_best_f0 }}Hz ／ 底模范围
+                    {{ buildResult.pitch.model_range[0] }}–{{ buildResult.pitch.model_range[1] }}Hz
+                    <span
+                      v-if="!buildResult.pitch.reachable"
+                      class="font-medium text-warning"
+                    >（差 {{ buildResult.pitch.gap_semitones }} 个半音）</span>
+                  </div>
+                </div>
+
+                <div class="break-all font-mono text-2xs text-faint-foreground">
+                  {{ buildResult.model_dir }}
+                </div>
                 <Button
+                  v-if="buildResult.preview_wav"
                   size="sm"
                   variant="text"
-                  :disabled="!modelDir || checking"
-                  @click="runPrecheck"
+                  :disabled="previewLoading"
+                  @click="playBuildPreview"
                 >
+                  <Play class="size-3.5" /> 试听转译后的音色
+                </Button>
+              </div>
+
+              <div class="flex items-center gap-2">
+                <Button size="sm" :disabled="building || !exportReady" @click="startBuild">
+                  <RefreshCw :class="cn('size-3.5', building && 'animate-spin')" />
+                  {{ building ? "转译中…" : buildResult ? "重新转译" : "开始克隆转译" }}
+                </Button>
+                <Button v-if="building" size="sm" variant="outline" @click="cancelBuild">
+                  <X class="size-3.5" /> 取消
+                </Button>
+                <Button size="sm" variant="text" @click="loadVoiceEngine">
+                  <RefreshCw class="size-3.5" /> 刷新环境
+                </Button>
+              </div>
+            </Card>
+
+            <!-- ② 模型目录与预检 -->
+            <Card class="space-y-3 p-4">
+              <div class="flex items-center justify-between gap-2">
+                <div class="text-sm font-semibold text-foreground">② 模型目录与预检</div>
+                <button
+                  type="button"
+                  class="text-2xs text-muted-foreground underline"
+                  @click="showManualDir = !showManualDir"
+                >
+                  {{ showManualDir ? "收起高级选项" : "手动指定模型目录" }}
+                </button>
+              </div>
+              <p class="break-all text-2xs text-faint-foreground">
+                {{ modelDir || "尚未转译（点上方「开始克隆转译」）" }}
+              </p>
+              <div v-if="showManualDir" class="flex items-center gap-2">
+                <Button size="sm" variant="outline" @click="pickModelDir">
+                  <FolderOpen class="size-3.5" /> 选择已有模型目录
+                </Button>
+              </div>
+              <div class="flex items-center gap-2">
+                <Button size="sm" variant="text" :disabled="!modelDir || checking" @click="runPrecheck">
                   <RefreshCw :class="cn('size-3.5', checking && 'animate-spin')" /> 重新检查
                 </Button>
               </div>
-              <p class="break-all text-2xs text-faint-foreground">
-                {{ modelDir || "需含 model.onnx 与 tokens.txt（VITS 导出产物）" }}
-              </p>
 
               <!-- 预检报告：如实展示每一项 -->
               <div v-if="precheck" class="space-y-1.5 border-t border-border-subtle pt-2.5">
@@ -1387,15 +1483,16 @@ void loadEngineCode();
               </div>
             </Card>
 
-            <!-- 打包执行 -->
+            <!-- ③ 打包 -->
             <Card class="space-y-3 p-4">
-              <div class="text-sm font-semibold text-foreground">开始打包</div>
+              <div class="text-sm font-semibold text-foreground">③ 生成离线包</div>
               <div
                 v-if="!packing && !packOutPath"
                 class="text-2xs text-muted-foreground"
               >
-                将把「{{ voiceName || "未命名" }}」的模型目录 + config.yaml + README.txt
-                打成 <span class="font-mono">{{ voiceName || "音色名" }}.zip</span>
+                一键完成「克隆 → 转译 → config.yaml / engines.yaml →
+                <span class="font-mono">{{ voiceName || "音色名" }}.zip</span>」；
+                已经转译过模型时可直接打包。
               </div>
 
               <div v-if="packing" class="space-y-1.5">
@@ -1419,53 +1516,36 @@ void loadEngineCode();
                 <div class="break-all font-mono text-2xs text-muted-foreground">
                   {{ packOutPath }}
                 </div>
+                <Button size="sm" variant="outline" @click="copyPath">复制路径</Button>
               </div>
 
               <div class="flex items-center gap-2">
-                <Button size="sm" :disabled="!packReady" @click="startPack">
-                  <Package class="size-3.5" /> {{ packing ? "打包中…" : "开始打包" }}
+                <Button
+                  size="sm"
+                  :disabled="(!packReady && !buildResult) || building || packing"
+                  @click="generatePackage"
+                >
+                  <Package class="size-3.5" />
+                  {{ packing ? "打包中…" : building ? "转译模型中…" : "一键生成离线包" }}
+                </Button>
+                <Button
+                  v-if="buildResult && !packing"
+                  size="sm"
+                  variant="text"
+                  :disabled="!packReady"
+                  @click="startPack"
+                >
+                  仅重新打包
                 </Button>
                 <Button v-if="packing" size="sm" variant="outline" @click="cancelPack">
                   <X class="size-3.5" /> 取消
                 </Button>
               </div>
             </Card>
-          </template>
-
-          <!-- ══════ Step 5 · 传到手机 ══════ -->
-          <template v-else-if="isOffline && step === 4">
-            <p class="text-sm text-muted-foreground">把包传到手机，跟着三步导入。</p>
-
-            <Card class="space-y-3 p-4">
-              <div class="flex items-center justify-between gap-2">
-                <div class="text-sm font-semibold text-foreground">语音包文件</div>
-                <Badge :variant="packOutPath ? 'success' : 'warning'">
-                  {{ packOutPath ? "已就绪" : "尚未生成" }}
-                </Badge>
-              </div>
-
-              <div
-                v-if="packOutPath"
-                class="space-y-2 rounded-[var(--radius-control)] border border-border bg-surface-secondary px-3 py-2.5"
-              >
-                <div class="break-all font-mono text-2xs text-foreground">{{ packOutPath }}</div>
-                <Button size="sm" variant="outline" @click="copyPath">复制路径</Button>
-              </div>
-              <div v-else class="space-y-2">
-                <p class="text-2xs text-warning">
-                  还没有生成语音包 —— 回到上一步点「开始打包」。
-                </p>
-                <Button size="sm" variant="outline" @click="step = 3">
-                  <ArrowLeft class="size-3.5" /> 去生成
-                </Button>
-              </div>
-            </Card>
 
             <!-- 手机端三步（与包内 README.txt 内容一致） -->
             <Card class="space-y-3 p-4">
-              <div class="flex items-center gap-1.5 text-sm font-semibold text-foreground">
-                <Smartphone class="size-4" /> 手机上的最后三步
-              </div>
+              <div class="text-sm font-semibold text-foreground">手机上的最后三步</div>
               <ol class="space-y-2.5">
                 <li class="flex items-start gap-2.5">
                   <span
@@ -1502,120 +1582,6 @@ void loadEngineCode();
                 同样的三步图文已随包附在 <span class="font-mono">README.txt</span> 里，手机上随时可查。
               </p>
             </Card>
-
-            <!-- 没有声音时的排查（诚实告知常见原因） -->
-            <div
-              class="flex items-start gap-2 rounded-[var(--radius-card)] border border-border bg-card px-3 py-2.5"
-            >
-              <Info class="mt-0.5 size-3.5 shrink-0 text-faint-foreground" />
-              <div class="space-y-1 text-2xs text-muted-foreground">
-                <div class="font-medium text-foreground">导入后没有声音？</div>
-                <div>· 引擎代号可能不是真机所用的那个 —— 按上一步的说明用手机上「导出数据」读出实际值后重新打包。</div>
-                <div>· 确认是直接导入 zip（解压后再导入会报"首层没有 config.yaml"）。</div>
-                <div>· 在 MultiTTS 里长按该发音人可调语速与音量。</div>
-              </div>
-            </div>
-          </template>
-
-          <!-- ══════ Index 第 2 步「试听调节」= 真实本地合成 ══════ -->
-          <template v-else-if="showIndexSynth">
-            <Card class="p-4">
-              <div class="space-y-3">
-                <div class="flex items-center justify-between gap-2">
-                  <div class="text-sm font-semibold text-foreground">试听调节（本地真实合成）</div>
-                  <Badge :variant="store.engineEnvStatus.ready ? 'success' : 'warning'">
-                    {{ store.engineEnvStatus.ready ? "引擎已就绪" : "引擎未就绪" }}
-                  </Badge>
-                </div>
-
-                <div
-                  v-if="!store.engineEnvStatus.ready"
-                  class="space-y-2 rounded-[var(--radius-control)] border border-warning-line bg-warning-soft px-3 py-2"
-                >
-                  <p class="text-2xs text-warning">{{ store.engineEnvStatus.note }}</p>
-                  <Button size="sm" variant="outline" @click="router.push('/settings')">
-                    <Download class="size-3.5" /> 去设置安装环境 / 下载权重
-                  </Button>
-                </div>
-
-                <div class="space-y-1.5">
-                  <div class="text-xs text-muted-foreground">
-                    参考音频（3~10 秒干净人声）
-                  </div>
-                  <div v-if="refOptions.length" class="flex flex-wrap gap-1.5">
-                    <button
-                      v-for="m in refOptions"
-                      :key="m.id"
-                      :class="
-                        cn(
-                          'rounded-[var(--radius-chip)] border px-2 py-1 text-2xs transi-feedback',
-                          refAudio === m.path
-                            ? 'border-primary bg-primary-soft text-primary'
-                            : 'border-border text-muted-foreground hover:border-border-hover',
-                        )
-                      "
-                      @click="refAudio = m.path"
-                    >
-                      {{ m.name }}
-                    </button>
-                  </div>
-                  <p v-else class="text-2xs text-faint-foreground">
-                    素材库暂无音频：把参考人声放进 materials 目录，再到「素材库」点重新扫描。
-                  </p>
-                </div>
-
-                <div class="space-y-1.5">
-                  <div class="text-xs text-muted-foreground">合成文本（中英混读亦可）</div>
-                  <textarea
-                    v-model="synthText"
-                    rows="3"
-                    class="w-full resize-y rounded-[var(--radius-control)] border border-border bg-card px-2 py-1.5 text-sm text-foreground placeholder:text-faint-foreground focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
-                    placeholder="输入要合成的文本…"
-                  />
-                </div>
-
-                <div class="flex items-center gap-2">
-                  <Button size="sm" :disabled="!canSynth" @click="runSynth">
-                    <Play class="size-3.5" /> {{ synthesizing ? "合成中…" : "开始合成" }}
-                  </Button>
-                  <span v-if="synthesizing" class="text-2xs text-muted-foreground">
-                    首次合成要加载模型（约 10~60 秒）
-                  </span>
-                </div>
-
-                <p v-if="synthError" class="text-2xs text-destructive">{{ synthError }}</p>
-
-                <pre
-                  v-if="synthLogs.length"
-                  class="max-h-28 overflow-auto rounded-[var(--radius-control)] border border-border bg-muted p-2 text-2xs text-faint-foreground"
-                  >{{ synthLogs.slice(-10).join("\n") }}</pre
-                >
-
-                <div v-if="audioUrl" class="space-y-1.5 border-t border-border-subtle pt-2.5">
-                  <audio :src="audioUrl" controls class="w-full" />
-                  <div class="break-all text-2xs text-faint-foreground">
-                    已保存：{{ synthOutPath }}
-                  </div>
-                </div>
-              </div>
-            </Card>
-          </template>
-
-          <!-- ══════ 其余平台：如实说明依赖什么 ══════ -->
-          <template v-else>
-            <div
-              class="flex flex-col items-center justify-center gap-2.5 rounded-[var(--radius-card)] border border-dashed border-border-strong bg-card p-14 text-center"
-            >
-              <div
-                class="flex size-11 items-center justify-center rounded-[var(--radius-menu)] border border-border bg-background"
-              >
-                <Info class="size-5 text-faint-foreground" />
-              </div>
-              <p class="text-sm font-medium text-foreground">
-                {{ wiz.steps[step] }} · 尚未实现
-              </p>
-              <p class="max-w-md text-2xs text-faint-foreground">{{ notImplementedWhy }}</p>
-            </div>
           </template>
         </div>
       </Transition>
@@ -1628,10 +1594,13 @@ void loadEngineCode();
           <ArrowLeft class="size-4" /> 上一步
         </Button>
         <span v-if="step === 0" class="text-2xs text-faint-foreground">
-          {{ canGoNext ? "可以继续" : addedMaterials.length ? "等待引擎就绪" : "请先上传素材" }}
+          {{ canGoNext ? "可以继续" : "请先上传一段音频" }}
         </span>
-        <span v-else-if="isOffline && step === 2" class="text-2xs text-faint-foreground">
+        <span v-else-if="step === 2" class="text-2xs text-faint-foreground">
           {{ step3Ready ? "可以继续" : "请填写名称" }}
+        </span>
+        <span v-else-if="step === 1 && !previewSupported" class="text-2xs text-faint-foreground">
+          试听链路接入中，可直接继续
         </span>
         <Button :disabled="!canGoNext" @click="next">
           {{ isLast ? "完成" : "继续" }}

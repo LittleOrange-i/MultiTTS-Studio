@@ -596,7 +596,7 @@ export async function removeEngineEnv(envId: string): Promise<void> {
 
 // ============================================================
 // 离线语音包（组包 / 导入 / 校验）
-// 《离线语音包制作指导》§3.3 组包 + §3.4 校验器
+// 格式依据见 docs/深度逆向报告；开发计划见 docs/开发文档-未实现功能与开发计划.md
 // ============================================================
 
 /** 打包事件（按 kind 判别；字段名与 Rust `PackEvent` 一一对应） */
@@ -627,8 +627,10 @@ export interface PackRequest {
   model_dir: string;
   /** 头像文件绝对路径（可选） */
   avatar_path: string | null;
-  /** 采样率（跟随模型） */
+  /** 采样率（跟随模型）；传 0 由后端读 ONNX metadata 自动判定 */
   sample_rate: number;
+  /** 多说话人模型里的 sid；声纹适配包必须传（新音色烘焙在最后一行） */
+  speaker_id?: string | null;
   /** 性别 0 女 / 1 男 */
   gender: number;
   /** 描述（可选） */
@@ -734,8 +736,9 @@ export async function fetchRuntimeDiagnostics(): Promise<RuntimeDiagnostics | nu
 /**
  * 取当前使用的 sherpa 引擎代号（config.yaml 顶层键）。
  *
- * ⚠️ 这是**待真机确认**的项：该字符串受 MultiTTS 侧混淆保护，静态不可还原。
- * 浏览器态返回 `null`，UI 应显示"待确认"而非伪造一个确定值。
+ * 2026-11-06 已结案：IDA 反编译 `code2id` + Unicorn 模拟 `initCodeMap`
+ * 还原出 MultiTTS 1.8.3 全部 36 个代号，sherpa-onnx 为 `sherpa`（case 21）。
+ * 浏览器态返回 `null`（此时 UI 用占位提示，不伪造后端值）。
  */
 export async function fetchSherpaEngineCode(): Promise<string | null> {
   return call<string | null>("get_sherpa_engine_code", undefined, null);
@@ -777,6 +780,149 @@ export async function synthesizeTts(
 /** 读取数据目录内的文件字节（供播放试听；仅允许数据目录内的文件） */
 export function fetchDataFileBytes(path: string): Promise<number[]> {
   return callStrict<number[]>("read_data_file_bytes", { path }, []);
+}
+
+// ============================================================
+// 音色模型构建（音频 → 声纹 → VITS 说话人向量 → 可组包的 model.onnx）
+// ============================================================
+
+/**
+ * 构建模式：
+ * - `match`   = 检索底模里最像的说话人（不改模型，已证伪：音区常不可达）；
+ * - `adapt`   = 声纹适配求解第 175 个音色（已证伪：8k 底模上度量无区分度）；
+ * - `finetune`= 三大模型合成带转写语料 → VITS 微调转译（**唯一推荐路线**）。
+ */
+export type VoiceBuildMode = "match" | "adapt" | "finetune";
+
+/** 音色来源 */
+export type VoiceSourceKind = "reference" | "gsv" | "index" | "breeze";
+
+export interface VoiceSourceOption {
+  kind: VoiceSourceKind;
+  label: string;
+  available: boolean;
+  reason: string;
+  details: Record<string, unknown>;
+}
+
+export interface VoiceBuildSpec {
+  mode: VoiceBuildMode;
+  voice_code: string;
+  data_dir?: string;
+  work_dir?: string;
+  ref_audio?: string;
+  source: { kind: VoiceSourceKind; [k: string]: unknown };
+  iterations?: number;
+  top_k?: number;
+  include_rule_far?: boolean;
+  /** 微调轮数（仅 mode=finetune；转译档位选择） */
+  epochs?: number;
+  /** 微调 batch size（显存不足时调小） */
+  batch_size?: number;
+}
+
+export type BuildEvent =
+  | { type: "stage"; stage: string; message: string }
+  | { type: "progress"; done: number; total: number; percent: number; message: string }
+  | { type: "log"; level: string; message: string }
+  | {
+      type: "done";
+      model_dir: string;
+      meta_path?: string;
+      speaker_id: number;
+      sample_rate: number;
+      n_speakers: number;
+      score: number;
+      preview_wav?: string;
+      seconds: number;
+      verdict?: string;
+      pitch?: PitchReport;
+    }
+  | { type: "error"; message: string };
+
+/** 音区诊断：判断参考音频的音高是否落在底模能力内 */
+export interface PitchReport {
+  reference_f0: number;
+  model_best_f0: number;
+  model_range: [number, number];
+  gap_semitones: number;
+  reachable: boolean;
+  verdict: string;
+}
+
+/** 底模声纹库的配对统计，用于把原始余弦换算成有区分度的 z 分数 */
+export interface BankCalibration {
+  mu: number;
+  sigma: number;
+  p50: number;
+  p75: number;
+  p95: number;
+  n_pairs: number;
+}
+
+export interface BuildResult {
+  model_dir: string;
+  meta_path: string | null;
+  speaker_id: number;
+  sample_rate: number;
+  n_speakers: number;
+  /** 校准 z 分数（z>3 才算显著；原始余弦在该底模上没有区分度） */
+  score: number;
+  preview_wav: string | null;
+  seconds: number;
+  /** 人话裁定：匹配良好 / 音区超出底模能力 / 底模无法表达该音色 */
+  verdict?: string | null;
+  /** 音区诊断 */
+  pitch?: PitchReport | null;
+}
+
+export interface VoiceEngineProbe {
+  python: string;
+  engine_dir: string;
+  data_dir: string;
+  probe: {
+    deps?: Record<string, string>;
+    gpu?: { available: boolean; name: string | null };
+    ffmpeg?: string;
+    base_model?: Record<string, unknown>;
+    [k: string]: unknown;
+  };
+}
+
+/** 探测 Python 引擎与底模是否齐备（只读） */
+export async function probeVoiceEngine(dataDir?: string): Promise<VoiceEngineProbe | null> {
+  return call<VoiceEngineProbe | null>("probe_voice_engine", { dataDirOverride: dataDir ?? null }, null);
+}
+
+/** 列出四种音色来源及其真实可用性 */
+export async function listVoiceSources(spec: Partial<VoiceBuildSpec>): Promise<VoiceSourceOption[]> {
+  return call<VoiceSourceOption[]>("list_voice_sources", { spec }, []);
+}
+
+/** 从音频/引擎音色生成模型目录（长任务，逐条走 Channel 进度） */
+export async function buildVoiceModel(
+  spec: VoiceBuildSpec,
+  taskId: string,
+  onEvent: (e: BuildEvent) => void,
+): Promise<BuildResult> {
+  const channel = await makeChannel<BuildEvent>(onEvent);
+  return callStrict<BuildResult>(
+    "build_voice_model",
+    { spec, taskId, onEvent: channel },
+    { model_dir: "", meta_path: null, speaker_id: 0, sample_rate: 8000, n_speakers: 0, score: 0, preview_wav: null, seconds: 0 },
+  );
+}
+
+/** 取消构建（终止 Python 子进程树） */
+export async function cancelVoiceBuild(taskId: string): Promise<boolean> {
+  return call<boolean>("cancel_voice_build", { taskId }, false);
+}
+
+/** 用交付态 model.onnx 合成一句试听，返回 wav 绝对路径 */
+export async function synthVoicePreview(spec: {
+  model: string; model_dir?: string; sid: number; text?: string; out: string;
+}): Promise<string> {
+  return callStrict<string>("synth_voice_preview", { spec }, "");
 }
 
 // ============================================================

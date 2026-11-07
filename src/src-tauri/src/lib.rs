@@ -6,7 +6,10 @@
 //! - `assets` 模块：引擎安装状态检测、素材目录扫描、音色资产持久化；
 //! - `settings` 模块：数据目录与下载镜像的持久化、数据目录迁移；
 //! - `download` 模块：从镜像仓库（魔搭/HuggingFace/hf-mirror）流式下载引擎权重；
-//! - engine-manager / packager / device-bridge 等重型模块按《三引擎集成方案》后续接入。
+//! - `packager` 模块：离线语音包组包 / 校验 / 导入（格式层已实证）；
+//! - `voice_builder` 模块：编排 Python 引擎，把参考音频变成可组包的 VITS 模型目录。
+//!
+//! 仍未接入：`device-bridge`（ADB / HTTP 推送到手机）与完整 VITS 微调训练（`finetune`）。
 
 // 模块公开：供集成测试 / 自证示例 / 后续 Rust 内部模块直接调用；
 // 下方 `#[tauri::command]` 函数只是这些能力的 IPC 薄封装。
@@ -16,6 +19,7 @@ pub mod hardware;
 pub mod packager;
 pub mod runtime;
 pub mod settings;
+pub mod voice_builder;
 
 use assets::{EngineStatus, MaterialItem, VoiceAsset};
 use download::{DownloadCatalogItem, DownloadControl, DownloadEvent, DownloadTasks};
@@ -367,7 +371,7 @@ fn read_data_file_bytes(path: String) -> Result<Vec<u8>, String> {
 }
 
 // ============================================================
-// 离线包组包 / 导入（《离线语音包制作指导》§3.3 / §0）
+// 离线包组包 / 导入（格式依据见 docs/深度逆向报告；计划见 docs/开发文档）
 // ============================================================
 
 /// 打包任务表（用于取消正在进行的打包；结构与 `DownloadTasks` 同构）
@@ -522,6 +526,7 @@ pub fn run() {
         .manage(DownloadTasks::default())
         .manage(RuntimeTasks::default())
         .manage(PackTasks::default())
+        .manage(voice_builder::VoiceBuildTasks::default())
         .invoke_handler(tauri::generate_handler![
             get_hardware_info,
             get_resource_usage,
@@ -562,6 +567,11 @@ pub fn run() {
             validate_offline_package,
             get_sherpa_engine_code,
             get_runtime_diagnostics,
+            voice_builder::probe_voice_engine,
+            voice_builder::list_voice_sources,
+            voice_builder::build_voice_model,
+            voice_builder::cancel_voice_build,
+            voice_builder::synth_voice_preview,
         ])
         .run(tauri::generate_context!())
         .expect("启动 MultiTTS Studio 失败");

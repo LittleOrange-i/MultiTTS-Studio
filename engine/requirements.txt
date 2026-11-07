@@ -1,0 +1,17 @@
+# 离线音色引擎依赖（Python 3.10+；本机实测 3.12.10 / torch 2.9.1+cu126）
+# 安装：pip install -r engine/requirements.txt
+#
+# 说明：可选降级 —— transformers / torch 缺失时声纹编码器会自动退化为
+# mel 统计量（见 mtts_engine/speaker.py），功能仍可用但音色匹配精度下降。
+numpy>=1.24
+scipy>=1.10
+soundfile>=0.12
+librosa>=0.10
+onnx>=1.14
+onnxruntime>=1.16
+transformers>=4.40
+torch>=2.0
+
+# 外部工具：ffmpeg（必需，用于解码任意音频）
+# Windows 可通过环境变量 MTTS_FFMPEG 指向 ffmpeg.exe；
+# 未安装 ffmpeg 时引擎会在 probe 中如实报错。

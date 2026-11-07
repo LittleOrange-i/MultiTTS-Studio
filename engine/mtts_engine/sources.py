@@ -1,0 +1,545 @@
+"""音色来源适配器：参考音频 / GPT-SoVITS / IndexTTS / BreezeTTS。
+
+三者统一契约：给一批文本，产出一批**该音色的 wav**。离线包流水线只认这批 wav，
+因此「三大模型制作离线包」与「参考音频制作离线包」走的是同一条已验证的链路。
+
+每个适配器都必须实现 `check()`，如实报告可用性与缺什么 —— 不做"点了没反应"的假按钮。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+
+from .audio_io import decode, save_wav
+from .util import log, run
+
+ProgressFn = Callable[[int, int, str], None]
+
+# 音素覆盖较均衡的中文语料（数字、多音字、常见声韵母、长句短句混合）
+# 语料设计原则（实测调优）：
+# 1. **短句优先**：IndexTTS 在 8GB 卡上单句约 4-5 分钟（自回归 mel 步数与文本长度强相关），
+#    把句子控制在 8–14 字能把单句压到 1.5–2 分钟；
+# 2. **音素覆盖优先于语义**：微调主要学说话人的频谱与音区，不需要长句；
+# 3. 保留少量长句让模型见过连贯语调。
+CORPUS_TEXTS = [
+    "今天天气很好，我们一起去公园散步吧。", "百川东到海，何时复西归。",
+    "少壮不努力，老大徒伤悲。", "科学技术是第一生产力。",
+    "请你把窗户打开，让新鲜空气进来。", "这家餐厅的招牌菜是红烧肉。",
+    "明天上午九点，我们在会议室集合。", "他喜欢听古典音乐，也喜欢看纪录片。",
+    "春天的花开得很早，公园里到处都是人。", "学习一门新语言需要耐心和坚持。",
+    "请把这份文件打印三份，下午交给我。", "天气预报说今天下午可能会下雨。",
+    "这本书讲的是人工智能的发展历史。", "从北京到上海的高铁大约需要四个半小时。",
+    "她说话的声音很轻，但每个人都听得很清楚。", "我们先吃饭，然后再讨论下一步的计划。",
+    "记得带上身份证、充电器和换洗的衣服。", "山上的空气很清新，远处的云层慢慢散开。",
+    "这个软件支持中文、英文、日文和韩文。", "如果遇到问题，请随时给我打电话。",
+    "孩子们在操场上跑步，笑声传得很远。", "咖啡已经凉了，要不要我再帮你热一下。",
+    "二零二六年十一月六号，星期五。", "一共有三百二十七个人参加了这次活动。",
+    "银行门口排着长长的队伍，大家都很安静。", "音乐响起来的时候，所有人都站了起来。",
+    "实验数据表明，新的方法比原来快了两倍。", "他重新检查了一遍代码，终于找到了错误。",
+    "请不要在图书馆里大声说话，谢谢配合。", "这条街走到尽头，右转就能看到邮局。",
+]
+
+# 一次性批量合成脚本：模型只加载一次，避免逐句启动（IndexTTS 冷启动 >30s）
+INDEX_BATCH_SCRIPT = r'''# -*- coding: utf-8 -*-
+"""由 mtts_engine.sources 生成：批量把同一音色的文本合成成语料 wav。"""
+import argparse, json, os, sys, traceback
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model-dir", required=True)
+    ap.add_argument("--ref", required=True)
+    ap.add_argument("--spec", required=True)
+    ap.add_argument("--src-dir", default=None)
+    a = ap.parse_args()
+    if a.src_dir:
+        sys.path.insert(0, a.src_dir)
+    spec = json.load(open(a.spec, encoding="utf-8"))
+    from indextts.infer_v2_5 import IndexTTS2
+    cfg = os.path.join(a.model_dir, "config.yaml")
+    tts = IndexTTS2(cfg_path=cfg, model_dir=a.model_dir, use_bf16=False, device="cuda")
+    os.makedirs(os.path.dirname(spec["out_wavs"][0]), exist_ok=True)
+    for i, (text, out) in enumerate(zip(spec["texts"], spec["out_wavs"])):
+        try:
+            tts.infer(spk_audio_prompt=a.ref, text=text, lang="zh",
+                      output_path=out, verbose=False,
+                      # 语料生成不需要束搜索：num_beams=1 比默认 3 快约 3 倍，
+                      # 对训练数据质量影响很小（训练看的是音色，不是逐字最优）
+                      num_beams=1, do_sample=True,
+                      max_text_tokens_per_segment=400)
+            print(json.dumps({"i": i, "ok": True}, ensure_ascii=False), flush=True)
+        except Exception as e:
+            print(json.dumps({"i": i, "ok": False, "error": str(e)}, ensure_ascii=False), flush=True)
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+class CorpusSource:
+    kind = "base"
+    label = "基础来源"
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg or {}
+
+    def check(self) -> dict:
+        return {"available": True, "reason": "", "details": {}}
+
+    def generate(self, texts: list[str], ref_audio: str | Path, out_dir: str | Path,
+                 progress: ProgressFn) -> list[str]:
+        raise NotImplementedError
+
+    def generate_pairs(self, texts: list[str], ref_audio: str | Path, out_dir: str | Path,
+                       progress: ProgressFn) -> list[tuple[str, str]]:
+        """返回 [(wav_path, 对应文本)]。微调需要文本做音素化。
+
+        默认实现：调用 generate，文本按顺序对齐；参考音频切片没有文本，
+        此时返回 ("", ) —— 调用方应据此判断能否微调。
+        """
+        paths = self.generate(texts, ref_audio, out_dir, progress)
+        pairs: list[tuple[str, str]] = []
+        if self.kind == "reference":
+            # 真人录音切片：没有转写，除非另做 ASR
+            pairs = [(p, "") for p in paths]
+        else:
+            # TTS 生成：我给的文本就是它的内容，按顺序对齐
+            for i, p in enumerate(paths):
+                pairs.append((p, texts[i] if i < len(texts) else ""))
+        return pairs
+
+
+class ReferenceSource(CorpusSource):
+    """直接用参考音频的 VAD 片段作为目标音色样本（无需任何 TTS 引擎）。"""
+
+    kind = "reference"
+    label = "参考音频"
+
+    def check(self) -> dict:
+        return {"available": True, "reason": "", "details": {"note": "使用上传音频中检测到的有效人声片段"}}
+
+    def generate(self, texts, ref_audio, out_dir, progress_fn):
+        from .audio_io import slice_reference
+        clips, report = slice_reference(ref_audio, sr=16000)
+        out = Path(out_dir) / "reference"
+        paths = []
+        for i, c in enumerate(clips):
+            paths.append(save_wav(out / f"ref-{i:03d}.wav", c, 16000))
+            progress_fn(i + 1, len(clips), f"切分参考人声 {i+1}/{len(clips)}")
+        log("info", f"参考音频切出 {len(paths)} 段有效人声；质检：{report['hint']}")
+        return paths
+
+
+class IndexTtsSource(CorpusSource):
+    """本地 IndexTTS-2.5（PyTorch）批量合成。"""
+
+    kind = "index"
+    label = "IndexTTS-2.5"
+
+    def __init__(self, cfg: dict):
+        super().__init__(cfg)
+        # 未显式配置时，按项目约定的数据目录自动发现已经下载好的运行时与权重
+        data = Path(cfg.get("data_dir") or ".")
+        # 优先用户显式配置 → 常见 GPU python → 项目 venv（后者可能是 CPU 版 torch）
+        explicit = cfg.get("python")
+        candidates = []
+        if explicit:
+            candidates.append(explicit)
+        import shutil as _sh
+        for c in (r"C:/Python312/python.exe", r"C:/Python311/python.exe",
+                  r"C:/Python310/python.exe"):
+            candidates.append(c)
+        for n in ("python", "python3"):
+            w = _sh.which(n)
+            if w:
+                candidates.append(w)
+        candidates.append(str(data / "runtimes/envs/pytorch-tts-py310/Scripts/python.exe"))
+        self.python = None
+        for c in candidates:
+            if not c or not Path(c).is_file():
+                continue
+            # 必须能 import torch 且 CUDA 可用（IndexTTS 在 CPU 上慢到不可用）
+            import subprocess as _sp
+            try:
+                r = _sp.run([c, "-c", "import torch;print(int(torch.cuda.is_available()))"],
+                            capture_output=True, text=True, timeout=60)
+                if r.returncode == 0 and r.stdout.strip().endswith("1"):
+                    self.python = c
+                    break
+            except Exception:
+                continue
+        if not self.python:
+            self.python = explicit or candidates[-1]
+        self.src_dir = cfg.get("src_dir") or str(data / "runtimes/src/pytorch-tts-py310")
+        model = cfg.get("model_dir")
+        if not model:
+            for c in (data / "engines/index", data / "models/index-2.5", data / "engines/index-2.5"):
+                if (c / "gpt.pth").is_file():
+                    model = str(c)
+                    break
+        self.model_dir = model
+
+    def check(self) -> dict:
+        py, src, md = self.python, self.src_dir, self.model_dir
+        details = {"python": py, "src_dir": src, "model_dir": md}
+        if not py or not Path(py).is_file():
+            return {"available": False, "reason": "未找到 IndexTTS 运行时 Python", "details": details}
+        if not src or not (Path(src) / "indextts").is_dir():
+            return {"available": False, "reason": "未找到 IndexTTS 源码目录", "details": details}
+        if not md:
+            return {"available": False, "reason": "IndexTTS 权重目录未配置", "details": details}
+        md_p = Path(md)
+        # 2.5 需要的关键文件（缺任一都无法推理；这是实测踩过的坑）
+        required = [
+            ("gpt.pth", 3259599833),        # IndexTTS-2.5 官方大小
+            ("s2mel.pth", 414908601),
+            ("codec.pth", 607290935),
+        ]
+        missing = []
+        mismatch = []
+        for name, official in required:
+            f = md_p / name
+            if not f.is_file():
+                missing.append(name)
+                continue
+            actual = f.stat().st_size
+            # 允许 2% 误差（不同镜像可能有细微差异），但 3.48GB vs 3.26GB 这种必被拦下
+            if abs(actual - official) > official * 0.02:
+                mismatch.append(f"{name}: 本地 {actual/2**30:.2f}GB vs 官方 {official/2**30:.2f}GB")
+        if missing:
+            return {"available": False,
+                    "reason": f"IndexTTS-2.5 缺少权重：{', '.join(missing)}",
+                    "details": {**details, "missing": missing,
+                                "fix": "在「引擎中心」重新下载 IndexTTS 权重（需 gpt/s2mel/codec 三个文件）"}}
+        if mismatch:
+            return {"available": False,
+                    "reason": "IndexTTS 权重版本与源码不匹配（会导致 CUDA 越界崩溃）："
+                              + "；".join(mismatch),
+                    "details": {**details, "mismatch": mismatch,
+                                "fix": "删除 engines/index 下这些文件后重新下载官方 IndexTTS-2.5 权重"}}
+        if not (md_p / "bigvgan" ).is_dir() and not (md_p / "hf_cache" / "bigvgan").is_dir():
+            return {"available": False,
+                    "reason": "缺少 BigVGAN 声码器权重（bigvgan_generator.pt）",
+                    "details": {**details,
+                                "fix": "首次推理会自动下载到 hf_cache/bigvgan；若失败请手动放置"}}
+        try:
+            # 把源码目录加进 PYTHONPATH —— indextts 未 pip install 时也能 import
+            import os as _os
+            env = dict(_os.environ)
+            env["PYTHONPATH"] = str(self.src_dir) + _os.pathsep + env.get("PYTHONPATH", "")
+            import subprocess as _sp
+            r = _sp.run([str(py), "-c", "import torch, transformers, indextts; print('ok')"],
+                        capture_output=True, text=True, env=env, timeout=180)
+            if r.returncode != 0 or "ok" not in (r.stdout or ""):
+                msg = (r.stderr or "").strip().splitlines()[-1:] or ["依赖未安装"]
+                return {"available": False,
+                        "reason": f"IndexTTS 运行时依赖未装齐：{msg[0][:160]}",
+                        "details": {**details, "fix": "在设置页重新安装「PyTorch TTS 环境」，或用 uv pip install -e . 安装 IndexTTS 依赖"}}
+        except Exception as e:  # noqa: BLE001
+            return {"available": False, "reason": f"无法探测运行时：{e}", "details": details}
+        return {"available": True, "reason": "", "details": details}
+
+    def generate(self, texts, ref_audio, out_dir, progress_fn):
+        root = Path(out_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        script = root / "mt_corpus.py"
+        script.write_text(INDEX_BATCH_SCRIPT, encoding="utf-8")
+        out_wavs = [str(root / f"index-{i:04d}.wav") for i in range(len(texts))]
+        spec = root / "corpus_spec.json"
+        spec.write_text(json.dumps({"texts": texts, "out_wavs": out_wavs}, ensure_ascii=False), encoding="utf-8")
+        cmd = [str(self.python), str(script), "--model-dir", str(self.model_dir),
+               "--ref", str(ref_audio), "--spec", str(spec)]
+        if self.src_dir:
+            cmd += ["--src-dir", str(self.src_dir)]
+        env = dict(os.environ)
+        if self.src_dir:
+            env["PYTHONPATH"] = str(self.src_dir) + os.pathsep + env.get("PYTHONPATH", "")
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, encoding="utf-8", errors="replace", env=env,
+                             creationflags=creationflags)
+        produced = []
+        assert p.stdout is not None
+        for line in p.stdout:
+            line = line.strip()
+            if not line.startswith("{"):
+                log("debug", f"[IndexTTS] {line[:200]}")
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            if ev.get("ok"):
+                produced.append(out_wavs[ev["i"]])
+            else:
+                log("warn", f"IndexTTS 第 {ev.get('i')} 句失败：{str(ev.get('error'))[:160]}")
+            progress_fn(len(produced) + 1, len(texts), f"IndexTTS 语料合成 {ev.get('i', 0)+1}/{len(texts)}")
+        p.wait()
+        if p.returncode != 0:
+            raise RuntimeError(f"IndexTTS 批量合成退出码 {p.returncode}")
+        self._last_pairs = [(w, texts[int(Path(w).stem.split("-")[-1])] if texts else "")
+                            for w in produced if Path(w).stem.split("-")[-1].isdigit()]
+        return produced
+
+    def generate_pairs(self, texts, ref_audio, out_dir, progress_fn):
+        paths = self.generate(texts, ref_audio, out_dir, progress_fn)
+        pairs = getattr(self, "_last_pairs", [])
+        if len(pairs) == len(paths):
+            return pairs
+        # 兜底：按文件名序号对齐
+        out = []
+        for p in paths:
+            idx = Path(p).stem.split("-")[-1]
+            out.append((p, texts[int(idx)] if idx.isdigit() and int(idx) < len(texts) else ""))
+        return out
+
+
+class HttpTtsSource(CorpusSource):
+    """GPT-SoVITS 的 HTTP 适配器（官方 api_v2，默认 `http://127.0.0.1:9880/tts`）。
+
+    端点与请求体可由设置覆盖；参考音频 + 参考文本走零样本克隆合成语料。
+    """
+
+    def __init__(self, cfg: dict, kind: str, label: str, default_endpoint: str):
+        super().__init__(cfg)
+        self.kind = kind
+        self.label = label
+        self.endpoint = cfg.get("endpoint") or default_endpoint
+        self.ref_text = cfg.get("ref_text") or ""
+
+    def check(self) -> dict:
+        try:
+            import urllib.request
+            base = self.endpoint.split("/tts")[0]
+            with urllib.request.urlopen(base, timeout=3) as r:
+                ok = r.status < 500
+            return {"available": ok, "reason": "" if ok else "服务返回异常",
+                    "details": {"endpoint": self.endpoint}}
+        except Exception as e:  # noqa: BLE001
+            return {"available": False,
+                    "reason": f"{self.label} 推理服务未启动：{type(e).__name__}",
+                    "details": {"endpoint": self.endpoint,
+                                "fix": f"请先在本机启动 {self.label} 推理服务，并在设置中填写端点"}}
+
+    def _payload(self, text: str, ref_audio: str) -> dict:
+        return {
+            "text": text,
+            "text_lang": "zh",
+            "ref_audio_path": str(ref_audio),
+            "prompt_text": self.ref_text,
+            "prompt_lang": "zh",
+            "top_k": 5, "top_p": 1.0, "temperature": 1.0,
+            "speed_factor": 1.0,
+        }
+
+    def generate(self, texts, ref_audio, out_dir, progress_fn):
+        import urllib.request
+        root = Path(out_dir) / self.kind
+        root.mkdir(parents=True, exist_ok=True)
+        paths = []
+        for i, text in enumerate(texts):
+            req = urllib.request.Request(
+                self.endpoint,
+                data=json.dumps(self._payload(text, ref_audio)).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=180) as resp:
+                    data = resp.read()
+                if not data.startswith(b"RIFF") and len(data) < 1000:
+                    raise RuntimeError(data[:200].decode("utf-8", "replace"))
+                p = root / f"{self.kind}-{i:04d}.wav"
+                p.write_bytes(data)
+                paths.append(str(p))
+            except Exception as e:  # noqa: BLE001
+                log("warn", f"{self.label} 第 {i+1} 句失败：{e}")
+            progress_fn(i + 1, len(texts), f"{self.label} 语料合成 {i+1}/{len(texts)}")
+        self._last_pairs = [(p, texts[i] if i < len(texts) else "") for i, p in enumerate(paths)]
+        return paths
+
+    def generate_pairs(self, texts, ref_audio, out_dir, progress_fn):
+        paths = self.generate(texts, ref_audio, out_dir, progress_fn)
+        pairs = getattr(self, "_last_pairs", [])
+        if len(pairs) == len(paths):
+            return pairs
+        return [(p, texts[i] if i < len(texts) else "") for i, p in enumerate(paths)]
+
+
+class BreezeTtsSource(CorpusSource):
+    """BreezeTTS-2（BreezeBlue）本地推理服务适配器。
+
+    ## 与 GSV 的关键差异（2026-11-07 按官方 README 核实）
+
+    - 官方服务：`python -m breeze_infer.api <模型目录> --host 127.0.0.1 --port 7860`
+    - 端点：`POST /v1/audio/speech/batch`，**multipart/form-data**（不是 JSON）；
+      字段 `texts`（JSON 数组，≤128 条）、`ref_audio`（文件）、`ref_text`（参考文字稿）、
+      `instruction`（声音描述）、`cfg_scale`、`seed`。
+    - 返回**原始 PCM**（mono 24kHz s16le），不是 WAV；`X-Segment-Bytes` 头给出各段字节数。
+    - 两种音色模式：
+      - **Voice Clone**：`ref_audio + ref_text`（不支持同时给 instruction）；
+      - **Voice Design**：只要 `instruction`（自然语言描述），**完全无需参考音频** ——
+        这正是"零录音做音色"的路线，描述生成的音色直接合成语料再转译离线包。
+    - 单并发：请求进行中再发会返回 409。
+    """
+
+    kind = "breeze"
+    label = "BreezeTTS-2"
+    # 官方输出：mono 24kHz s16le
+    PCM_SR = 24000
+
+    def __init__(self, cfg: dict):
+        super().__init__(cfg)
+        base = cfg.get("endpoint") or "http://127.0.0.1:7860"
+        base = base.rstrip("/")
+        # 允许用户只填 host:port；否则接受完整端点（截去已有路径）
+        if "/v1/audio" not in base:
+            self.batch_endpoint = f"{base}/v1/audio/speech/batch"
+            self.info_endpoint = f"{base}/v1/model"
+        else:
+            self.batch_endpoint = base
+            self.info_endpoint = base.rsplit("/v1/audio", 1)[0] + "/v1/model"
+        self.ref_text = cfg.get("ref_text") or ""
+        self.instruction = cfg.get("description") or cfg.get("instruction") or ""
+        self.cfg_scale = float(cfg.get("cfg_scale") or 4.0)
+        self.seed = cfg.get("seed")
+
+    # ── 模式判定：有参考音频走 Clone；只有描述走 Design；两者都没有则不可用 ──
+    @property
+    def mode(self) -> str:
+        ref = self.cfg.get("ref_audio")
+        if ref and Path(ref).is_file():
+            return "clone"
+        if self.instruction.strip():
+            return "design"
+        return "none"
+
+    def check(self) -> dict:
+        details: dict = {"endpoint": self.batch_endpoint, "mode": self.mode}
+        try:
+            import urllib.request
+            with urllib.request.urlopen(self.info_endpoint, timeout=3) as r:
+                ok = r.status < 500
+                if ok:
+                    try:
+                        details["model"] = json.loads(r.read().decode("utf-8", "replace"))
+                    except Exception:  # noqa: BLE001
+                        pass
+        except Exception as e:  # noqa: BLE001
+            return {"available": False,
+                    "reason": f"BreezeTTS 推理服务未启动：{type(e).__name__}",
+                    "details": {**details,
+                                "fix": "启动官方服务：python -m breeze_infer.api <模型目录> "
+                                       "--host 127.0.0.1 --port 7860（需 Linux/WSL2 + ≥12GB 显存）"}}
+        if not ok:
+            return {"available": False, "reason": "服务返回异常", "details": details}
+        if self.mode == "clone" and not self.ref_text.strip():
+            return {"available": False,
+                    "reason": "Voice Clone 需要参考音频的完整文字稿（ref_text）",
+                    "details": details}
+        return {"available": True, "reason": "", "details": details}
+
+    def _pcm_to_wav(self, pcm: bytes, path: Path) -> str:
+        import soundfile as sf
+        audio = np.frombuffer(pcm, dtype=np.int16)
+        sf.write(str(path), audio, self.PCM_SR, subtype="PCM_16")
+        return str(path)
+
+    def generate(self, texts, ref_audio, out_dir, progress_fn):
+        # 生成时以调用方传入的 ref_audio 为准（编排层把参考音频放在 spec 顶层）
+        if ref_audio and Path(ref_audio).is_file():
+            self.cfg["ref_audio"] = ref_audio
+        mode = self.mode
+        if mode == "none":
+            raise RuntimeError(
+                "BreezeTTS 需要「参考音频+文字稿」（Voice Clone）或「声音描述」（Voice Design）之一"
+            )
+        try:
+            import requests
+        except ImportError as e:  # noqa: BLE001
+            raise RuntimeError("缺少 requests 库（随 transformers 安装）：" + str(e)) from e
+        root = Path(out_dir) / self.kind
+        root.mkdir(parents=True, exist_ok=True)
+        data: dict = {"texts": json.dumps(list(texts), ensure_ascii=False)}
+        files: dict = {}
+        if mode == "clone":
+            data["ref_text"] = self.ref_text
+            files["ref_audio"] = open(self.cfg["ref_audio"], "rb")  # noqa: SIM115 - with 块中统一关闭
+        else:
+            data["instruction"] = self.instruction
+            data["cfg_scale"] = str(self.cfg_scale)
+        if self.seed is not None:
+            data["seed"] = str(self.seed)
+        paths: list[str] = []
+        try:
+            resp = requests.post(self.batch_endpoint, data=data, files=files, timeout=3600)
+            if resp.status_code == 409:
+                raise RuntimeError("服务正被其它请求占用（409），请稍后重试")
+            resp.raise_for_status()
+            pcm = resp.content
+            seg_header = resp.headers.get("X-Segment-Bytes", "")
+            sizes = [int(x) for x in seg_header.split(",") if x.strip().isdigit()]
+            if sizes and sum(sizes) == len(pcm) and len(sizes) == len(texts):
+                offset = 0
+                for i, n in enumerate(sizes):
+                    p = root / f"{self.kind}-{i:04d}.wav"
+                    paths.append(self._pcm_to_wav(pcm[offset:offset + n], p))
+                    offset += n
+                    progress_fn(i + 1, len(texts), f"Breeze 语料合成 {i+1}/{len(texts)}")
+            else:
+                # 分段头缺失/不匹配：只能拿到整体 PCM，如实降级为单文件
+                log("warn", "未返回有效的 X-Segment-Bytes 分段头，整批语料将保存为单个 wav")
+                p = root / f"{self.kind}-0000.wav"
+                paths.append(self._pcm_to_wav(pcm, p))
+                progress_fn(1, 1, "Breeze 语料合成 1/1")
+        finally:
+            for f in files.values():
+                f.close()
+        self._last_pairs = [(p, texts[i] if i < len(paths) and i < len(texts) else "")
+                            for i, p in enumerate(paths)]
+        return paths
+
+    def generate_pairs(self, texts, ref_audio, out_dir, progress_fn):
+        paths = self.generate(texts, ref_audio, out_dir, progress_fn)
+        pairs = getattr(self, "_last_pairs", [])
+        if len(pairs) == len(paths):
+            return pairs
+        return [(p, texts[i] if i < len(paths) and i < len(texts) else "")
+                for i, p in enumerate(paths)]
+
+
+def build_source(spec: dict) -> CorpusSource:
+    raw = spec.get("source") or {"kind": "reference"}
+    cfg = dict(raw)
+    # 顶层 data_dir 供适配器自动发现运行时/权重；顶层 ref_audio 供 Clone/Design 模式判定
+    if spec.get("data_dir") and not cfg.get("data_dir"):
+        cfg["data_dir"] = spec["data_dir"]
+    if spec.get("ref_audio") and not cfg.get("ref_audio"):
+        cfg["ref_audio"] = spec["ref_audio"]
+    kind = cfg.get("kind", "reference")
+    if kind == "reference":
+        return ReferenceSource(cfg)
+    if kind == "index":
+        return IndexTtsSource(cfg)
+    if kind == "gsv":
+        return HttpTtsSource(cfg, "gsv", "GPT-SoVITS", "http://127.0.0.1:9880/tts")
+    if kind == "breeze":
+        return BreezeTtsSource(cfg)
+    raise ValueError(f"未知音色来源：{kind}")
+
+
+def source_catalog(spec: dict) -> list[dict]:
+    """给 UI 用：列出四种来源及可用性，避免展示点了没反应的按钮。"""
+    out = []
+    for kind in ("reference", "gsv", "index", "breeze"):
+        cfg = dict(spec.get("source") or {})
+        cfg["kind"] = kind
+        s = build_source({"source": cfg, "data_dir": spec.get("data_dir")})
+        c = s.check()
+        out.append({"kind": kind, "label": s.label, **c})
+    return out

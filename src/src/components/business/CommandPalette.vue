@@ -37,13 +37,16 @@ const commands = computed<Cmd[]>(() => {
     { group: "跳转", label: "训练监控", hint: "资源与训练", run: () => router.push("/training") },
     { group: "跳转", label: "设置", hint: "引擎/设备", run: () => router.push("/settings") },
   ];
-  const plats: Cmd[] = PLATFORMS.map((p) => ({
-    group: "新建 · 选择平台",
-    label: `开始 ${p.name} 项目`,
-    hint: p.tagline.split(" · ")[0],
-    platform: p.id,
-    run: () => router.push(`/wizard/${p.id}`),
-  }));
+  const plats: Cmd[] = PLATFORMS
+    // 只列出创作平台；底模资产（offline）没有"新建项目"语义
+    .filter((p) => p.creation !== false)
+    .map((p) => ({
+      group: "新建 · 选择平台",
+      label: `开始 ${p.name} 项目`,
+      hint: p.tagline.split(" · ")[0],
+      platform: p.id,
+      run: () => router.push(`/wizard/${p.id}`),
+    }));
   const misc: Cmd[] = [
     {
       group: "操作",

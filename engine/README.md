@@ -1,0 +1,155 @@
+# 离线音色引擎（`engine/mtts_engine`）
+
+把**一段参考音频**（或某一 TTS 引擎的音色）变成 sherpa-onnx 可加载的 VITS 模型目录，
+交给 Rust 侧 `packager` 组装成 MultiTTS 1.8.3 可导入的离线语音包。
+
+这一层补上的是项目此前完全缺失的中间环节：
+`WizardView` 原来在 Step 4 让用户**手选一个已经存在的模型目录**，
+上传的音频与 zip 里的 `model.onnx` 之间没有任何数据通路。
+
+---
+
+## 1. 原理：为什么能"从 17 秒音频做出一个音色"
+
+官方 `vits-aishell3.onnx`（AISHELL3，中文，**174 说话人 / 8 kHz**）里
+`model.emb_g.weight` 是一个 **[174, 256] 的裸 ONNX initializer**，
+`Gather(sid)` 从中取一行作为全局说话人条件。因此可以：
+
+1. 用 WavLM-SV 声纹编码器，从参考音频提取目标声纹；
+2. 让底模为每个 sid 合成同一句校准文本，得到 174 个「说话人向量 ↔ 声纹」样本；
+3. 取最相似的 K 个 sid 作基，**每一轮都真实合成音频、真实计算声纹余弦**，
+   黑盒优化出一个新的 256 维说话人向量；
+4. 把它烘焙成第 **175** 行，改 metadata `n_speakers=175`，产出 `model.onnx`；
+5. `config.yaml` 里 `speakerId = "174"`，手机端 sherpa 引擎即可发音。
+
+开发期把该 initializer 提升为 **graph input**（`vits.py::VitsModel`），
+单次会话内可反复替换整张说话人表，260 次实测优化只需约 3 分钟。
+
+> **诚实边界**：这是「在底模音色空间里求最贴近的点」，**不是零样本语音克隆**。
+> 17 秒音频不足以训练一个声纹模型；相似度上限由 AISHELL3 底模决定。
+> 要突破上限需要 `finetune` 路线（见 §5）。
+
+---
+
+## 2. 快速使用
+
+```bash
+# 探测环境（Python 依赖 / GPU / ffmpeg / 底模）
+python -m mtts_engine probe --data-dir "C:/Users/LY/Desktop/MultiTTS-Studio"
+
+# 列出四种音色来源的可用性（不伪造"都能用"）
+python -m mtts_engine sources --spec '{"source":{"kind":"reference"}}'
+
+# 生成模型目录
+python -m mtts_engine build --data-dir "<数据目录>" --spec-file build.json
+
+# 用交付态模型合成一句试听
+python -m mtts_engine synth --spec '{"model":"<模型目录>/model.onnx","sid":174,"text":"今天天气很好","out":"preview.wav"}'
+```
+
+`build.json` 示例：
+
+```json
+{
+  "mode": "adapt",
+  "voice_code": "shala",
+  "data_dir": "C:/Users/LY/Desktop/MultiTTS-Studio",
+  "work_dir": "C:/Users/LY/Desktop/MultiTTS-Studio/build/shala",
+  "ref_audio": "C:/Users/LY/Music/音频剪切1105205538.mp3",
+  "source": { "kind": "reference" },
+  "iterations": 200,
+  "top_k": 8,
+  "include_rule_far": true
+}
+```
+
+输出 `<work_dir>/models/<voice_code>/`：`model.onnx` + `tokens.txt` + `lexicon.txt`
++ `*.fst` + `rule.far`，以及 `<work_dir>/model_meta-<code>.json`（sid / 采样率 / 评分）。
+
+| 模式 | 说明 | 耗时 | 是否改 ONNX |
+|---|---|---|---|
+| `match` | 直接采用底模最相似的 sid | ~1 分钟（首次建声纹库） | 否 |
+| `adapt` | 求解专属第 175 个音色 | 3–5 分钟 | 是 |
+| `finetune` | **当前 UI 唯一使用的路线**：三大模型合成带转写语料 → VITS 微调 → 完整导出 | 见向导三档位（20 分钟~6 小时） | 是（重训练） |
+
+> ⚠️ **2026-11-07 路线裁定**：`match`/`adapt` 虽能跑通，但实测音色质量不达标
+> （8k 底模音区上限 + 度量无区分度），已按用户要求**从 UI 下线**；
+> 离线包制作只走 `finetune`（三大模型转译）。详见
+> `docs/开发文档-未实现功能与开发计划.md` §2 与记忆文档 2026-11-06 第五轮。
+
+所有进度走 stdout 的 **JSONL**（`{"type":"stage|progress|log|done|error",...}`），
+Rust 侧 `voice_builder.rs` 逐行翻译成 Tauri Channel 事件。
+
+---
+
+## 3. 三种"三大模型制作离线包"的来源
+
+四大来源统一契约 `CorpusSource.generate(texts, ref_audio, out_dir)` → 一批该音色的 wav，
+之后走**同一条**声纹 → 说话人求解 → ONNX 链路：
+
+| kind | 实现 | 前提 | 缺失时 |
+|---|---|---|---|
+| `reference` | 参考音频 VAD 切片（无转写，**不能微调**） | 无 | — |
+| `gsv` | GPT-SoVITS 官方 api_v2 `/tts`（127.0.0.1:9880） | 本地启动 GSV 服务 | `check()` 返回原因，UI 置灰 |
+| `index` | IndexTTS-2.5 本地批量推理（Python 直调） | venv 依赖 + 官方 .pth 权重 | `check()` 给出确切安装步骤 |
+| `breeze` | BreezeTTS-2 官方 `/v1/audio/speech/batch`（multipart，PCM 返回）；支持 Voice Clone（参考音频+文字稿）与 **Voice Design（仅文字描述，零录音）** | 本地 `python -m breeze_infer.api <dir> --port 7860` | 同上 |
+
+`python -m mtts_engine sources` 会真实探测，不显示"点了没反应"的假按钮。
+
+---
+
+## 4. 目录
+
+```
+engine/
+  requirements.txt
+  mtts_engine/
+    util.py        JSONL 进度协议 / ffmpeg 定位
+    audio_io.py    解码、重采样、8k 带宽对齐、能量 VAD、客观质检
+    speaker.py     WavLM-SV 声纹（GPU 优先）+ mel 统计降级
+    vits.py        ONNX 动态说话人表、文本前端、图手术、资源装配
+    adapt.py       声纹库、黑盒优化、交付态独立复验
+    sources.py     四大音色来源适配器 + 音素平衡语料
+    build.py       总编排
+    __main__.py    CLI
+  vendor/vits_chinese/   上游 VITS 训练/导出源码（csukuangfj，用于 finetune 路线）
+```
+
+---
+
+## 5. 真克隆（`finetune`）路线现状
+
+要**突破底模音色空间**、做到接近原声，必须：
+
+```
+参考音频 → 三大模型 zero-shot 生成 10–30 分钟语料
+        → VAD 切片 + ASR 标注 + 8 kHz 重采样
+        → 以 G_AISHELL.pth 为预训练，n_speakers=175 微调 VITS
+        → export_onnx_aishell3.py 导出 → 组包
+```
+
+`vendor/vits_chinese/` 已包含 `models.py` / `train.py` / `export_onnx_aishell3.py`
+及 `aishell3/config.json`（`n_speakers:174`、`sampling_rate:8000`、`gin_channels:256`），
+本地 `G_AISHELL.pth`（477 MB）也已下载。但：
+
+- `monotonic_align` 是 Cython 扩展，Windows / Python 3.12 需要重编译或改写为纯 PyTorch；
+- 上游 `requirements.txt` 锁定 torch 1.6 / numpy 1.18，与现代环境不兼容；
+- 训练本身需要 1–3 小时 GPU 与几十分钟语料，无法在交互会话里验证。
+
+因此曾经**不把 `finetune` 暴露成按钮**。2026-11-07 起 `finetune` 已接入三平台向导
+「导出离线包」步骤（三档 epochs），成为离线包的唯一制作路线；
+剩余缺口（`G_AISHELL.pth` 获取与一次真跑验收）见
+`docs/开发文档-未实现功能与开发计划.md` §2。
+
+---
+
+## 6. 已验证结论（2026-11-06，本机）
+
+- 底模：`vits-aishell3.onnx`，174 sid / 8 kHz / opset 13 / 116 MB；`G_AISHELL.pth` 477 MB。
+- 参考音频：`音频剪切1105205538.mp3`，17.36 s / 48 kHz 立体声 / 128 kbps。
+- ~~`adapt` 实测 0.9139 → 0.9274~~ **作废**：该度量在 8k 底模上无区分度（随机配对余弦
+  同样 ~0.90），提升落在噪声带内，结论以 2026-11-06 第五轮诊断为准（底模无法表达该音色）。
+- 交付态 `model.onnx`：175 sid / 8 kHz，onnxruntime 加载并合成成功。
+- 组包：Rust `packager::pack_offline_package` 用 `speaker_id` / `sample_rate=0`（自动读
+  ONNX metadata）产出 zip，并通过 `validate_package_zip`；真机导入成功（2026-11-06 第四轮修复后）。
+- 真机**音色质量**未达标（音区/相似度），这就是 finetune 转译路线成为唯一路线的原因。

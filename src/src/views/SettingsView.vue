@@ -30,7 +30,7 @@ import {
   Globe,
   Settings2,
   AlertTriangle,
-  Stethoscope,
+  // Stethoscope, // 诊断功能已按需求关闭（2026-11-07）—— 恢复时连同下方「诊断」卡片一起取消注释
 } from "lucide-vue-next";
 import Card from "@/components/ui/Card.vue";
 import Button from "@/components/ui/Button.vue";
@@ -863,10 +863,12 @@ function segClass(active: boolean) {
       </Card>
 
       <!--
-        诊断工具（v4.9 新增）。
+        【已按需求关闭（2026-11-07）】诊断工具（v4.9 新增）。
         加这一节是因为：应用**没有地址栏**，`/drag-probe` 这类开发页
         若不从界面给入口，用户根本到不了 —— 而拖放问题又必须靠它定位。
-      -->
+        恢复方法：取消本卡片注释 + 取消上方 Stethoscope 图标导入 +
+        取消 router/index.ts 里 /drag-probe 路由的注释。
+
       <Card class="enter-stagger p-4" style="--stagger-i: 7">
         <div
           class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
@@ -885,6 +887,7 @@ function segClass(active: boolean) {
           </Button>
         </div>
       </Card>
+      -->
     </div>
 
     <!-- 更改数据目录确认（默认迁移旧数据） -->

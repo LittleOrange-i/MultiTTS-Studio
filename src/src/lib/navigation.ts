@@ -4,7 +4,6 @@ import {
   FolderOpen,
   Globe,
   Home,
-  Package,
   Palette,
   Settings,
   Target,
@@ -65,13 +64,9 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     title: "创作平台",
     items: [
-      {
-        label: "离线包",
-        fullName: "离线语音包",
-        icon: Package,
-        to: "/wizard/offline",
-        platform: "offline",
-      },
+      // 「离线语音包」独立向导已按需求下线（2026-11-07）：单段音频直接出包的
+      // 路线质量不达标，离线包制作改为三大模型克隆 → 转译（在各模型向导的
+      // 「导出离线包」步骤完成）。底模权重仍在「设置 → 引擎中心」维护。
       { label: "GSV", fullName: "GPT-SoVITS", icon: Target, to: "/wizard/gsv", platform: "gsv" },
       {
         label: "Index",

@@ -67,3 +67,5 @@ analysis/*
 
 src/.screenshots/
 src/src-tauri/.target-verify/
+
+__pycache__/

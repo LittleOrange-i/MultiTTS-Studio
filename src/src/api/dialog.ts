@@ -10,7 +10,21 @@
  *
  * 收口后：调用方只需 `const dir = await pickDirectory()`，
  * 浏览器态自动返回 `null`（表示"该环境不支持"），无需再写运行时判断。
+ *
+ * ## 为什么改为静态导入 + 必传顶层 title（2026-11-07，修"选择文件卡半天才弹出"）
+ *
+ * 1. **静态导入**：此前 `pickFile/pickFiles` 每次点击都要动态 `import()` 插件 JS chunk
+ *    —— dev 态走 vite 按需编译、打包态走 chunk 拉取，首击多付一次加载。
+ *    插件 JS 很小，收口层是它的唯一使用方，静态导入没有体积代价。
+ * 2. **顶层 `title` 必传**：官方 issue（tauri#6675）中多位用户确认，
+ *    `open()` **不传顶层 title** 时对话框初始化明显变慢（秒级），传了即刻恢复；
+ *    顶层 title 与 `filters[].name` 是两个字段 —— 此前我们只填了后者，
+ *    等于没踩到这个 workaround。现所有 open 调用一律带 title。
+ * 3. 残留的环境性慢因（代码修不了）：Windows 公共文件对话框初始化会探测
+ *    **映射网络驱动器**，失效的映射盘会让每次弹窗都卡数秒 —— 属系统问题，
+ *    断开失效映射盘即可（见 docs 开发文档「已知环境问题」）。
  */
+import { open } from "@tauri-apps/plugin-dialog";
 import { isTauri } from "./index";
 
 /** 音频文件扩展名（导入参考音频用） */
@@ -42,13 +56,12 @@ export const MEDIA_EXTENSIONS = [
  * 打开原生"选择文件夹"对话框。
  * @returns 选中的绝对路径；用户取消或非桌面环境返回 `null`
  */
-export async function pickDirectory(title?: string): Promise<string | null> {
+export async function pickDirectory(title = "选择文件夹"): Promise<string | null> {
   if (!isTauri()) return null;
-  const { open } = await import("@tauri-apps/plugin-dialog");
   const picked = await open({
     directory: true,
     multiple: false,
-    ...(title ? { title } : {}),
+    title,
   });
   // open() 在 directory 模式下返回 string | null（类型上是 string | string[] | null）
   return typeof picked === "string" ? picked : null;
@@ -57,18 +70,18 @@ export async function pickDirectory(title?: string): Promise<string | null> {
 /**
  * 打开原生"选择文件"对话框。
  * @param extensions 允许的扩展名（不含点）；省略则不过滤
- * @param label      过滤器展示名（如"音频"）
+ * @param label      过滤器与对话框标题展示名（如"音频"）
  * @returns 选中的绝对路径；用户取消或非桌面环境返回 `null`
  */
 export async function pickFile(
   extensions?: readonly string[],
-  label = "文件",
+  label = "选择文件",
 ): Promise<string | null> {
   if (!isTauri()) return null;
-  const { open } = await import("@tauri-apps/plugin-dialog");
   const picked = await open({
     multiple: false,
     directory: false,
+    title: label,
     ...(extensions?.length ? { filters: [{ name: label, extensions: [...extensions] }] } : {}),
   });
   return typeof picked === "string" ? picked : null;
@@ -80,13 +93,13 @@ export async function pickFile(
  */
 export async function pickFiles(
   extensions?: readonly string[],
-  label = "文件",
+  label = "选择文件",
 ): Promise<string[]> {
   if (!isTauri()) return [];
-  const { open } = await import("@tauri-apps/plugin-dialog");
   const picked = await open({
     multiple: true,
     directory: false,
+    title: label,
     ...(extensions?.length ? { filters: [{ name: label, extensions: [...extensions] }] } : {}),
   });
   if (typeof picked === "string") return [picked];
