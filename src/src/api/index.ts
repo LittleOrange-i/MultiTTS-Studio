@@ -286,7 +286,17 @@ export interface EngineEnvStatus {
   env_dir: string;
   runtime_dir: string;
   weights_dir: string;
+  /** 环境里实际安装的 PyTorch 构建（环境未建或未装 torch 时为 null） */
+  torch: TorchBuild | null;
   note: string;
+}
+
+/** 环境里实际安装的 PyTorch 构建（后端纯文件解析 torch/version.py 得出） */
+export interface TorchBuild {
+  /** 例如 "2.14.1+cpu" / "2.8.0+cu128" */
+  version: string;
+  /** CUDA 构建的目标版本（如 "12.8"）；CPU 构建为 null */
+  cuda: string | null;
 }
 
 /** 单个引擎环境（隔离与共用情况） */
@@ -302,6 +312,8 @@ export interface EngineEnvInfo {
   path: string;
   ready: boolean;
   size_mb: number | null;
+  /** 环境里实际安装的 PyTorch 构建（CPU/GPU）；无法判定时为 null */
+  torch: TorchBuild | null;
 }
 
 /** 运行时安装进度事件（按 kind 判别） */
@@ -384,6 +396,7 @@ export const EMPTY_ENV_STATUS: EngineEnvStatus = {
   env_dir: "",
   runtime_dir: "",
   weights_dir: "",
+  torch: null,
   note: "",
 };
 

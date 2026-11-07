@@ -90,10 +90,22 @@ const PYPI_MIRROR: &str = "https://pypi.tuna.tsinghua.edu.cn/simple";
 /// 自带 Python 下载源的国内代理（uv 用它替换 GitHub release 前缀）
 const PYTHON_MIRROR: &str =
     "https://gh-proxy.org/https://github.com/astral-sh/python-build-standalone/releases/download";
-/// PyTorch CUDA wheel 国内镜像（实测 0.6s 响应，wheel 齐全）
-const TORCH_MIRROR_ALIYUN: &str = "https://mirrors.aliyun.com/pytorch-wheels/cu121/";
-/// PyTorch 官方 CUDA 索引（国内通常很慢，仅作兜底）
-const TORCH_INDEX_OFFICIAL: &str = "https://download.pytorch.org/whl/cu121/";
+/// PyTorch CUDA wheel 国内镜像（实测 0.6s 响应，wheel 齐全）。
+///
+/// 用 **cu128**：index-tts v2.5.0 官方 pyproject 的 `[[tool.uv.index]] pytorch-cuda`
+/// 指向 `download.pytorch.org/whl/cu128`，且明确要求 `torch==2.8.*` ——
+/// torch 从 2.6 起不再发布 cu121 构建，旧的 cu121 镜像里根本没有 2.8 的轮子。
+const TORCH_MIRROR_ALIYUN: &str = "https://mirrors.aliyun.com/pytorch-wheels/cu128/";
+/// PyTorch 官方 CUDA 索引（与官方 pyproject 一致；国内通常很慢，仅作兜底）
+const TORCH_INDEX_OFFICIAL: &str = "https://download.pytorch.org/whl/cu128/";
+/// torch 版本约束：跟随 index-tts v2.5.0 官方 pyproject（`torch==2.8.*`）。
+///
+/// **必须带 pin**：不带约束时 uv 会在 `--index-url PyPI镜像` 上找到更高版本的
+/// CPU 轮子（如 2.14.1+cpu）直接安装 —— GPU 用户被静默装成 CPU 版
+/// （2026-11-07 实测：4060 8GB 的机器上 venv 里是 2.14.1+cpu，试听跑 CPU）。
+/// 带 pin 后，PyPI 的 2.8.0 与镜像的 2.8.0+cu128 竞争：PEP 440 规定本地版本号
+/// （+cu128）大于同等公开版本号，CUDA 构建必胜。
+const TORCH_PIN: &[&str] = &["torch==2.8.*", "torchaudio==2.8.*"];
 /// uv 官方下载地址（Windows x86_64）
 const UV_URL: &str = "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip";
 /// uv 下载的国内代理（直连失败时回退）
@@ -203,6 +215,8 @@ pub struct EngineEnvStatus {
     pub runtime_dir: String,
     /// 权重目录
     pub weights_dir: String,
+    /// 环境里实际安装的 PyTorch 构建（CPU/GPU 与版本）；环境未建或 torch 未装时为 None
+    pub torch: Option<TorchBuild>,
     /// 人话状态说明
     pub note: String,
 }
@@ -221,6 +235,84 @@ pub struct EngineEnvInfo {
     pub path: String,
     pub ready: bool,
     pub size_mb: Option<u64>,
+    /// 环境里实际安装的 PyTorch 构建（CPU/GPU 与版本）；无法判定时为 None
+    pub torch: Option<TorchBuild>,
+}
+
+/// 环境里实际安装的 PyTorch 构建信息
+#[derive(Debug, Clone, Serialize)]
+pub struct TorchBuild {
+    /// 例如 "2.14.1+cpu" / "2.8.0+cu128"
+    pub version: String,
+    /// CUDA 构建的目标版本（如 "12.8"）；CPU 构建为 None
+    pub cuda: Option<String>,
+}
+
+/// 解析某环境实际安装的 PyTorch 构建（CPU/GPU、版本号）。
+///
+/// 只读 `<env>/Lib/site-packages/torch/version.py` 这个纯文本文件
+/// （`__version__ = "2.14.1+cpu"`、`cuda = None`）—— 比 `import torch`
+/// 快几个数量级，也符合 status() "纯文件检测，不联网、不 spawn" 的约定。
+/// 文件缺失或解析不出版本（torch 未安装）返回 None。
+fn detect_torch_build(env: &Path) -> Option<TorchBuild> {
+    let site_packages = if cfg!(windows) {
+        env.join("Lib").join("site-packages")
+    } else {
+        // unix 布局：lib/python3.X/site-packages —— 取第一个 python3.* 目录
+        let lib = env.join("lib");
+        let mut found = None;
+        if let Ok(entries) = std::fs::read_dir(&lib) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("python3") {
+                    found = Some(entry.path().join("site-packages"));
+                    break;
+                }
+            }
+        }
+        found?
+    };
+    let text = std::fs::read_to_string(site_packages.join("torch").join("version.py")).ok()?;
+    detect_torch_build_text(&text)
+}
+
+/// 从 torch/version.py 的文本内容解析构建信息（[`detect_torch_build`] 的纯函数部分）。
+fn detect_torch_build_text(text: &str) -> Option<TorchBuild> {
+    let version = py_assign_string(text, "__version__")?;
+    // `cuda = None` → CPU 构建；`cuda = "12.8"` → CUDA 构建
+    let cuda = py_assign_string(text, "cuda");
+    Some(TorchBuild { version, cuda })
+}
+
+/// 从 Python 赋值行里取字符串字面量：`key = "value"` → Some("value")；
+/// 值是 None / 数字 / 表达式时返回 None。
+///
+/// 兼容真实 torch/version.py 的两种细节：**单引号**字符串，以及
+/// **带类型注解**的赋值（`cuda: Optional[str] = "12.8"`）——注解段不含 `=`，
+/// 取第一个 `=` 之后的内容即值。
+fn py_assign_string(text: &str, key: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix(key) else {
+            continue;
+        };
+        // key 必须完整匹配（后面只允许空格 / 注解冒号 / 赋值号），排除 `cuda_x` 误配
+        if !rest.starts_with([' ', '\t', ':', '=']) {
+            continue;
+        }
+        let Some(eq) = rest.find('=') else {
+            continue;
+        };
+        let value = rest[eq + 1..].trim();
+        if let Some(quoted) = value.strip_prefix('"') {
+            return quoted.split('"').next().map(|s| s.to_string());
+        }
+        if let Some(quoted) = value.strip_prefix('\'') {
+            return quoted.split('\'').next().map(|s| s.to_string());
+        }
+    }
+    None
 }
 
 /// 安装进度事件（Channel 推送，字段名即前端 TS 字段名）
@@ -409,6 +501,7 @@ pub fn status(engine_id: &str) -> EngineEnvStatus {
             weights_dir: weights_path.unwrap_or_else(|| {
                 crate::assets::weights_dir(engine_id).to_string_lossy().to_string()
             }),
+            torch: None,
             // 文案分层：先说自己知不知道权重的情况，再说缺什么
             note: match (weights, weights_marked) {
                 // 权重齐（含 ONNX 图），缺的是运行环境
@@ -463,10 +556,16 @@ pub fn status(engine_id: &str) -> EngineEnvStatus {
         // 只有走 ONNX 的引擎会走到这里；PyTorch 权重引擎不应被要求有 .onnx 图
         "运行时就绪；但权重不可用（ONNX 引擎需要目录里真有 .onnx 图），请重新下载权重"
             .to_string()
+    } else if !torch_ready(spec) && has_nvidia_gpu_cached() {
+        // 2026-11-07 实测：旧版安装器把 GPU 机器静默装成了 CPU 版 torch
+        // （无版本 pin，PyPI 高版本 CPU 轮子胜出）。合成能用但慢数倍，
+        // 这里如实提示，一键修复走「安装 / 补齐」（torch 对齐已独立于依赖清单）。
+        "运行时就绪；但 PyTorch 未按 GPU 规格安装（旧版安装器可能装成了 CPU 版），推理明显偏慢 —— 点「安装 / 补齐」换成 GPU 版（约 2.5GB）".to_string()
     } else {
         "引擎已就绪，可以开始合成试听".to_string()
     };
 
+    let torch = venv.then(|| detect_torch_build(&env_path)).flatten();
     EngineEnvStatus {
         engine_id: engine_id.to_string(),
         ready: uv && py && venv && deps && weights,
@@ -480,6 +579,7 @@ pub fn status(engine_id: &str) -> EngineEnvStatus {
         env_dir: env_path.to_string_lossy().to_string(),
         runtime_dir: runtimes_root().to_string_lossy().to_string(),
         weights_dir: weights_path.unwrap_or_else(|| weights_dir.to_string_lossy().to_string()),
+        torch,
         note,
     }
 }
@@ -490,6 +590,7 @@ pub fn list_envs() -> Vec<EngineEnvInfo> {
         .iter()
         .map(|spec| {
             let path = env_dir(spec);
+            let torch = detect_torch_build(&path);
             EngineEnvInfo {
                 id: spec.id.to_string(),
                 label: spec.label.to_string(),
@@ -500,9 +601,53 @@ pub fn list_envs() -> Vec<EngineEnvInfo> {
                 ready: venv_ready(spec) && deps_ready(spec),
                 size_mb: crate::assets::dir_size_mb(&path, 3),
                 path: path.to_string_lossy().to_string(),
+                torch,
             }
         })
         .collect()
+}
+
+/// 清理孤儿运行时目录：不再属于任何环境规格的遗留。
+///
+/// ## 为什么需要它（2026-11-07 用户要求"清除重复的环境"）
+///
+/// 实测设备上留着退役 ONNX 路线的 `envs/onnx-tts-py310`（803MB）：环境清单
+/// （[`list_envs`]）只按 ENV_SPECS 展示，这种孤儿目录在 UI 里**不可见也不可删**，
+/// 却一直占着磁盘。这里按两条规则清理：
+/// - `envs/` 下名字不在规格内、但带 `pyvenv.cfg`（应用自建 venv 的标志）的目录；
+/// - `src/` 下名字不在规格内的源码目录。
+/// 不碰权重、模型、材质等任何其它数据。
+pub fn cleanup_orphan_envs() -> Vec<String> {
+    let spec_ids: Vec<&str> = ENV_SPECS.iter().map(|s| s.id).collect();
+    let mut removed = Vec::new();
+    let roots = [
+        (envs_root(), "envs"),
+        (runtimes_root().join("src"), "src"),
+    ];
+    for (root, label) in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if spec_ids.contains(&name) || !path.is_dir() {
+                continue;
+            }
+            // envs 下只动应用自建的 venv（带 pyvenv.cfg），防误删其它数据；
+            // src 下的目录本来只会由应用创建，直接按名字判断
+            if label == "envs" && !path.join("pyvenv.cfg").is_file() {
+                continue;
+            }
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => removed.push(format!("{label}/{name}")),
+                Err(e) => eprintln!("清理孤儿环境 {label}/{name} 失败：{e}"),
+            }
+        }
+    }
+    removed
 }
 
 /// 删除某个环境目录（释放空间）；引擎会回到"未就绪"，需要时重新安装即可。
@@ -783,8 +928,17 @@ fn apply_uv_env(cmd: &mut Command) {
     }
 }
 
-/// 安装 PyTorch：优先国内镜像（阿里云 pytorch-wheels），失败回退官方源。
-/// 这一步单独做，避免官方 pyproject 里的 CUDA 索引把国内网络卡死。
+/// 安装 PyTorch：按 index-tts v2.5.0 官方 pyproject 的规格（`torch==2.8.*`），
+/// GPU 机器装 cu128 构建（阿里云镜像优先，官方源兜底），无 N 卡装 PyPI 的 CPU 构建。
+/// 这一步单独做，避免官方 pyproject 的境外 CUDA 索引把国内网络卡死。
+///
+/// ## 版本必须 pin 的教训（2026-11-07 实测）
+///
+/// 旧命令装 `"torch"`（无约束）+ `--index-url PyPI镜像 --find-links cu121镜像`：
+/// PyPI 上更高版本的 CPU 轮子（2.14.1）按版本号胜过 find-links 里的 2.5.1+cu121，
+/// 结果 GPU 用户被静默装成 CPU 版 —— 试听速度慢数倍，且注释宣称的"保证是 CUDA 版"
+/// 从未成立。pin 到 2.8.* 后，PyPI 的 2.8.0 与镜像的 2.8.0+cu128 同版本竞争，
+/// PEP 440 本地版本号规则保证 +cu128 胜出。
 fn install_pytorch(
     python_arg: &str,
     cancel: &AtomicBool,
@@ -797,57 +951,59 @@ fn install_pytorch(
             stage: "torch".into(),
             message: "未检测到 NVIDIA 显卡：安装 CPU 版 PyTorch（推理会明显较慢）…".into(),
         });
-        return run_uv(
-            &["pip", "install", "--python", python_arg, "torch", "torchaudio"],
-            cancel,
-            on_event,
-        );
+        let mut args: Vec<&str> =
+            vec!["pip", "install", "--python", python_arg];
+        args.extend_from_slice(TORCH_PIN);
+        return run_uv(&args, cancel, on_event);
     }
 
-    // GPU：cu121。国内镜像优先，官方源兜底
-    let sources = [
-        ("阿里云镜像", TORCH_MIRROR_ALIYUN),
-        ("官方源", TORCH_INDEX_OFFICIAL),
+    // GPU：cu128。阿里云镜像的 flat 目录用 --find-links 接入（本地版本号 +cu128
+    // 会胜过 PyPI 的同版本 CPU 轮子）；镜像失败时回退官方 cu128 索引。
+    let _ = on_event.send(RuntimeEvent::Stage {
+        stage: "torch".into(),
+        message: "正在安装 CUDA 版 PyTorch（阿里云镜像，约 2.5GB，可随时取消）…".into(),
+    });
+    let mut mirror_args: Vec<&str> = vec![
+        "pip",
+        "install",
+        "--python",
+        python_arg,
+        "--index-url",
+        PYPI_MIRROR,
+        "--find-links",
+        TORCH_MIRROR_ALIYUN,
     ];
-    let mut last_err = String::new();
-    for (label, source) in sources {
-        let _ = on_event.send(RuntimeEvent::Stage {
-            stage: "torch".into(),
-            message: format!("正在安装 CUDA 版 PyTorch（{label}，约 2.5GB，可随时取消）…"),
-        });
-        let result = run_uv(
-            &[
-                "pip",
-                "install",
-                "--python",
-                python_arg,
-                "torch",
-                "torchaudio",
-                "--index-url",
-                PYPI_MIRROR,
-                "--find-links",
-                source,
-                "--upgrade",
-            ],
-            cancel,
-            on_event,
-        );
-        match result {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                if e.contains("已取消") {
-                    return Err(e);
-                }
-                last_err = e;
-                let _ = on_event.send(RuntimeEvent::Log {
-                    line: format!("{label}不可用（{last_err}），尝试备用源…"),
-                });
-            }
-        }
+    mirror_args.extend_from_slice(TORCH_PIN);
+    let mirror_err = match run_uv(&mirror_args, cancel, on_event) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.contains("已取消") => return Err(e),
+        Err(e) => e,
+    };
+    let _ = on_event.send(RuntimeEvent::Log {
+        line: format!("阿里云镜像不可用（{mirror_err}），尝试备用源…"),
+    });
+
+    let _ = on_event.send(RuntimeEvent::Stage {
+        stage: "torch".into(),
+        message: "阿里云镜像不可用，改用 PyTorch 官方 cu128 源（较慢）…".into(),
+    });
+    let mut official_args: Vec<&str> = vec![
+        "pip",
+        "install",
+        "--python",
+        python_arg,
+        "--index-url",
+        TORCH_INDEX_OFFICIAL,
+    ];
+    official_args.extend_from_slice(TORCH_PIN);
+    match run_uv(&official_args, cancel, on_event) {
+        Ok(()) => Ok(()),
+        Err(e) if e.contains("已取消") => Err(e),
+        Err(e) => Err(format!(
+            "CUDA 版 PyTorch 安装失败：{mirror_err}；官方源也不可用（{e}）。\
+             可在「设置 → 网络」里配置代理后重试"
+        )),
     }
-    Err(format!(
-        "CUDA 版 PyTorch 安装失败：{last_err}。可在「设置 → 网络」里配置代理后重试"
-    ))
 }
 
 // ============================================================
@@ -1141,6 +1297,15 @@ fn setup_env(
         )?;
     }
 
+    // torch 规格对齐：**独立于依赖清单**。旧环境可能"依赖齐全"（deps_ready 短路）
+    // 但 torch 是错误规格（CPU 版 / 版本不符官方 pyproject）——用户点「安装 / 补齐」
+    // 时必须能被修正，而不是被 deps_ready 短路掉。已对齐时此步零成本跳过。
+    if !torch_ready(spec) {
+        let python_arg = env_python(spec).to_string_lossy().to_string();
+        install_pytorch(&python_arg, cancel, on_event)?;
+        write_torch_spec_marker(spec)?;
+    }
+
     if !deps_ready(spec) {
         let python_arg = env_python(spec).to_string_lossy().to_string();
 
@@ -1148,10 +1313,6 @@ fn setup_env(
             // 官方实现：源码安装（推理代码在仓库里）
             let src = src_dir(spec);
             let src_arg = src.to_string_lossy().to_string();
-
-            // 先单独装 PyTorch（国内镜像优先）：既避免官方 pyproject 触发境外
-            // CUDA 索引导致卡死，也保证装的是 CUDA 版而不是 CPU 版
-            install_pytorch(&python_arg, cancel, on_event)?;
 
             let _ = on_event.send(RuntimeEvent::Stage {
                 stage: "deps".into(),
@@ -1205,6 +1366,44 @@ fn has_nvidia_gpu() -> bool {
         .unwrap_or(false)
 }
 
+/// GPU 检测结果按进程缓存：`status()` 会被 UI 反复调用，别每次都 spawn nvidia-smi。
+/// GPU 是否存在在应用生命周期内不会变化，缓存是安全的。
+fn has_nvidia_gpu_cached() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(has_nvidia_gpu)
+}
+
+/// 当前机器期望的 torch 规格（与 [`install_pytorch`] 的安装结果一一对应）。
+/// 内容写入标记文件做**内容校验**：规格变化（如 GPU 机器从 CPU 版升级到 cu128）
+/// 或标记缺失都会让「安装 / 补齐」重新对齐 torch —— 与 `extra_deps` 标记同一模式。
+fn expected_torch_spec() -> &'static str {
+    if has_nvidia_gpu_cached() {
+        "torch==2.8.*+cu128\ntorchaudio==2.8.*+cu128"
+    } else {
+        "torch==2.8.*\ntorchaudio==2.8.*"
+    }
+}
+
+/// torch 规格标记文件（内容 = [`expected_torch_spec`]）
+fn torch_spec_marker(spec: &EnvSpec) -> PathBuf {
+    env_dir(spec).join(".mtts_torch.txt")
+}
+
+/// 环境里的 torch 是否与当前机器的期望规格一致。
+///
+/// **刻意不并入 `deps_ready`**：torch 不符只影响速度（CPU 版也能合成），
+/// 不该把已能用的合成拦下来；它只影响「安装」流程与状态页的提示文案。
+fn torch_ready(spec: &EnvSpec) -> bool {
+    std::fs::read_to_string(torch_spec_marker(spec))
+        .map(|s| s.trim_end() == expected_torch_spec())
+        .unwrap_or(false)
+}
+
+fn write_torch_spec_marker(spec: &EnvSpec) -> Result<(), String> {
+    std::fs::write(torch_spec_marker(spec), expected_torch_spec())
+        .map_err(|e| format!("写入 torch 规格标记失败：{e}"))
+}
+
 /// 源码仓库是否已就绪（解压完成判据：目录非空）
 fn repo_ready(spec: &EnvSpec) -> bool {
     spec.source_repo.is_some() && dir_has_content(&src_dir(spec))
@@ -1246,21 +1445,59 @@ fn extract_repo_zip(spec: &EnvSpec, zip_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 某环境对应的入口脚本正文（无入口脚本的环境返回 None）
+fn entry_script_body(spec: &EnvSpec) -> Option<&'static str> {
+    match spec.id {
+        "pytorch-tts-py310" => Some(INDEX_ENTRY_SCRIPT),
+        _ => None,
+    }
+}
+
 /// 写入统一形状的合成入口脚本（各家引擎的 API 差异都在这里抹平，
 /// 应用侧只依赖 `--ref/--text/--out/--model-dir` 这一套参数）
 fn write_entry_script(spec: &EnvSpec) -> Result<(), String> {
     let Some(name) = spec.entry_script else {
         return Ok(());
     };
-    let body = match spec.id {
-        "pytorch-tts-py310" => INDEX_ENTRY_SCRIPT,
-        _ => return Ok(()),
+    let Some(body) = entry_script_body(spec) else {
+        return Ok(());
     };
     let path = src_dir(spec).join(name);
     std::fs::write(&path, body).map_err(|e| format!("写入入口脚本失败：{e}"))
 }
 
+/// 保证落盘的入口脚本与当前应用版本一致（内容不同才重写）。
+///
+/// 入口脚本只在**安装时**写入，而它身上的缺陷（如 2026-11-07 的"退出码 120"
+/// 收尾问题）修好后，旧环境不该被迫重装几 GB 依赖才能拿到 —— 合成前对比内容，
+/// 不一致就地重写。应用生成的文件，覆盖是安全的（文件头注明勿手改）。
+fn ensure_entry_script(spec: &EnvSpec) {
+    let Some(name) = spec.entry_script else {
+        return;
+    };
+    let Some(body) = entry_script_body(spec) else {
+        return;
+    };
+    let path = src_dir(spec).join(name);
+    if std::fs::read_to_string(&path).map(|c| c == body).unwrap_or(false) {
+        return;
+    }
+    if let Err(e) = std::fs::write(&path, body) {
+        // 写失败不阻断合成：旧脚本 + 产物完整性兜底判定仍能工作
+        eprintln!("更新入口脚本失败（沿用旧脚本）：{e}");
+    }
+}
+
 /// IndexTTS-2.5 的官方调用形状（来源：IndexTeam/IndexTTS-2.5 模型卡示例）
+///
+/// ## 为什么结尾是 `os._exit` 而不是正常 return（2026-11-07 实测）
+///
+/// IndexTTS-2.5 装载十余 GB 权重后，Python 解释器的**收尾阶段**（Py_FinalizeEx：
+/// flush 标准流、析构模块）可能失败 —— CPython 规定此时进程退出码为 **120**，
+/// 且 stdout 缓冲里最后的输出（"wav file saved"/"[mt] done"）会被整体丢弃。
+/// 表现就是：合成明明成功（wav 完整），调用方却看到"退出码 120、无 traceback"
+/// （2026-11-07 用户试听实测）。因此在合成结束后显式 flush 并 `os._exit`，
+/// 让退出码**如实**表达"产物写没写出来"，不再经过不可靠的解释器收尾。
 const INDEX_ENTRY_SCRIPT: &str = r#"# -*- coding: utf-8 -*-
 """MultiTTS Studio 生成的 IndexTTS-2.5 合成入口（统一 CLI 形状）。
 
@@ -1269,9 +1506,18 @@ const INDEX_ENTRY_SCRIPT: &str = r#"# -*- coding: utf-8 -*-
 import argparse
 import os
 import sys
+import traceback
 
 
-def main() -> int:
+def flush_std() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+
+
+def main() -> None:
     parser = argparse.ArgumentParser(description="IndexTTS-2.5 synth entry")
     parser.add_argument("--ref", required=True, help="reference audio")
     parser.add_argument("--text", required=True, help="text to synthesize")
@@ -1282,25 +1528,45 @@ def main() -> int:
     parser.add_argument("--duration-factor", type=float, default=1.0)
     args = parser.parse_args()
 
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from indextts.infer_v2_5 import IndexTTS2
+    # stdout/stderr 统一为 UTF-8：Windows 管道默认用本地编码（GBK），
+    # 遇到 emoji/特殊字符会在缓冲区 flush 时抛 UnicodeEncodeError ——
+    # 若发生在解释器收尾阶段就表现为退出码 120 且日志缺失。
+    # 调用方（Rust）按 UTF-8 逐行读取，两侧编码必须一致。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
-    cfg = os.path.join(args.model_dir, "config.yaml")
-    use_bf16 = args.device.lower() != "cpu"
-    tts = IndexTTS2(cfg_path=cfg, model_dir=args.model_dir, use_bf16=use_bf16)
-    tts.infer(
-        spk_audio_prompt=args.ref,
-        text=args.text,
-        lang=args.lang.upper(),
-        output_path=args.out,
-        duration_factor=args.duration_factor,
-    )
-    print("[mt] done -> " + args.out)
-    return 0
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import torch
+        from indextts.infer_v2_5 import IndexTTS2
+
+        cfg = os.path.join(args.model_dir, "config.yaml")
+        device = None if args.device.lower() in ("auto", "") else args.device.lower()
+        use_bf16 = args.device.lower() != "cpu"
+        tts = IndexTTS2(cfg_path=cfg, model_dir=args.model_dir, use_bf16=use_bf16, device=device)
+        # 诊断行：CPU/CUDA 一眼可见（torch.version.cuda 在 CPU 版构建为 None）
+        print(f"[mt] torch={torch.__version__} cuda={torch.version.cuda} device={tts.device}")
+        tts.infer(
+            spk_audio_prompt=args.ref,
+            text=args.text,
+            lang=args.lang.upper(),
+            output_path=args.out,
+            duration_factor=args.duration_factor,
+        )
+        print("[mt] done -> " + args.out)
+        flush_std()
+        os._exit(0)  # 产物已写完，跳过解释器收尾（见模块 docstring：收尾可能以 120 退出）
+    except BaseException:
+        traceback.print_exc()
+        flush_std()
+        os._exit(1)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
 "#;
 
 /// 安装入口（异步：先下载 uv 与官方源码包，再把阻塞安装放到阻塞线程池）
@@ -1386,6 +1652,42 @@ pub async fn install(
 // ============================================================
 
 /// 用某引擎的本地环境合成一段语音（真实子进程调用，输出到 `数据目录/outputs/`）
+/// 同一时刻只允许一个合成任务。
+///
+/// IndexTTS 推理占 4~6GB 显存（8GB 卡上一个就接近满载），并发第二个会因
+/// 显存/上下文不足而在推理早期无声崩溃（2026-11-07 用户实测退出码 120、无 traceback）。
+/// 这里的原子闸门让第二次点击得到明确的人话错误，而不是一个神秘的崩溃。
+static SYNTH_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// 输出文件是否是**完整写完**的 RIFF/WAVE。
+///
+/// torchaudio / wave 模块在正常 `close()` 时会把文件头里的 RIFF 长度字段改写成
+/// 真实大小；进程中途被杀或写一半崩溃的文件两者对不上。所以
+/// `riff_size + 8 == 文件实际大小` 是"产物确实落盘完成"的廉价可靠判据
+/// （对 outputs/ 里三个真实产物逐一验证过）。
+fn looks_like_complete_wav(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let len = meta.len();
+    if len < 44 {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 12];
+    if f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    if &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+        return false;
+    }
+    let riff_size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as u64;
+    riff_size + 8 == len
+}
+
 pub async fn synthesize(
     engine_id: &str,
     ref_audio: String,
@@ -1409,6 +1711,8 @@ pub async fn synthesize(
             spec.label
         ));
     }
+    // 修复入口脚本后，旧安装（脚本仍是旧版）不需要重装依赖也能拿到新脚本
+    ensure_entry_script(spec);
     // 用实际找到权重的目录（可能是规范位置，也可能是历史落点）
     let (weights_ready, weights_path, _) = crate::assets::detect_weights(engine_id);
     // 与 assets::detect_engine / status() 保持同一口径：
@@ -1462,6 +1766,10 @@ pub async fn synthesize(
         c
     };
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // 子进程标准流固定 UTF-8：Rust 侧按 UTF-8 逐行读取，GBK 输出不仅乱码，
+    // 还会让 `lines()` 在首个非法字节处报错、静默停读（管道塞满后子进程被卡死）；
+    // UTF-8 模式也顺手消除"缓冲区里 GBK 编不动的字符在收尾 flush 时炸掉"这一类退出码 120。
+    cmd.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1469,52 +1777,101 @@ pub async fn synthesize(
     }
 
     let started = std::time::Instant::now();
+    // 互斥闸门：拿到位后才进入阻塞任务；无论成败，await 结束后立刻释放
+    if SYNTH_RUNNING.swap(true, Ordering::SeqCst) {
+        return Err("已有合成任务正在进行（显存只够同时跑一个），请等它完成后再试".into());
+    }
     // 进度事件用克隆副本进阻塞线程，外层保留一份用于最终 Done 事件
     let log_ev = on_event.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || -> Result<(u64, PathBuf), String> {
+    // 完整日志落盘：UI 只能滚动看尾部，且异常退出时最后一段可能没有换行符
+    // 而被显示层吞掉 —— 落盘文件（outputs/<同名>.log）才是排错的唯一可靠依据
+    let log_path = out_path.with_extension("log");
+    let joined = tauri::async_runtime::spawn_blocking(move || -> Result<(u64, PathBuf, String), String> {
         let mut child = cmd.spawn().map_err(|e| format!("启动合成进程失败：{e}"))?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
+        // 两个抽排线程把原始行**收集并返回**（JoinHandle<Vec<String>>），
+        // 供落盘与失败提示使用
         let ev_out = log_ev.clone();
         let h1 = stdout.map(|s| {
             std::thread::spawn(move || {
                 use std::io::BufRead;
+                let mut lines = Vec::new();
                 for line in std::io::BufReader::new(s).lines().map_while(Result::ok) {
-                    let _ = ev_out.send(SynthEvent::Log { line });
+                    let _ = ev_out.send(SynthEvent::Log { line: line.clone() });
+                    lines.push(line);
                 }
+                lines
             })
         });
         let ev_err = log_ev.clone();
         let h2 = stderr.map(|s| {
             std::thread::spawn(move || {
                 use std::io::BufRead;
+                let mut lines = Vec::new();
                 for line in std::io::BufReader::new(s).lines().map_while(Result::ok) {
-                    let _ = ev_err.send(SynthEvent::Log { line });
+                    let _ = ev_err.send(SynthEvent::Log { line: line.clone() });
+                    lines.push(line);
                 }
+                lines
             })
         });
 
         let status = child.wait().map_err(|e| format!("等待合成进程失败：{e}"))?;
-        if let Some(h) = h1 {
-            let _ = h.join();
+        let out_lines = h1.and_then(|h| h.join().ok()).unwrap_or_default();
+        let err_lines = h2.and_then(|h| h.join().ok()).unwrap_or_default();
+
+        // 落盘完整日志（成败都写）：失败排查以它为准
+        let mut log_text = String::from("==== stdout ====\n");
+        log_text.push_str(&out_lines.join("\n"));
+        log_text.push_str("\n==== stderr ====\n");
+        log_text.push_str(&err_lines.join("\n"));
+        log_text.push_str(&format!("\n==== exit: {:?} ====\n", status.code()));
+        if let Err(e) = std::fs::write(&log_path, log_text) {
+            eprintln!("写入合成日志失败：{e}");
         }
-        if let Some(h) = h2 {
-            let _ = h.join();
-        }
+
         let elapsed = started.elapsed().as_millis() as u64;
         if !status.success() {
+            // 2026-11-07 实测：IndexTTS-2.5 合成**成功之后**，Python 解释器收尾阶段
+            // （Py_FinalizeEx）可能失败 → 退出码 120、无 traceback，且 stdout 缓冲里
+            // 最后几行（"wav saved"/"[mt] done"）被整体丢弃。这种情况下判断成败的
+            // 唯一可靠依据是**产物本身**：wav 头里的 RIFF 长度字段与实际大小一致，
+            // 说明文件被正常 close 过（写一半被杀的文件对不上），按成功处理。
+            if looks_like_complete_wav(&out_path) {
+                let _ = log_ev.send(SynthEvent::Log {
+                    line: format!(
+                        "进程以退出码 {:?} 结束（解释器收尾阶段的已知问题），但输出音频完整，按成功处理",
+                        status.code()
+                    ),
+                });
+                return Ok((elapsed, out_path, String::new()));
+            }
+            // 失败信息带上 stderr 最后一行 —— 大多数失败（依赖缺失/权重损坏/显存不足）
+            // 的真因就在最后一行；完整栈在同名 .log 里
+            let last = err_lines
+                .iter()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .cloned()
+                .unwrap_or_default();
+            let tail = if last.len() > 200 { format!("{}…", &last[..200]) } else { last };
             return Err(format!(
-                "合成失败（退出码 {:?}），请查看上方日志",
-                status.code()
+                "合成失败（退出码 {:?}）。最后日志：{}。完整日志：{}",
+                status.code(),
+                tail,
+                log_path.display()
             ));
         }
-        Ok((elapsed, out_path))
+        Ok((elapsed, out_path, String::new()))
     })
-    .await
-    .map_err(|e| format!("合成任务异常：{e}"))??;
+    .await;
+    // 释放互斥闸门（放在 map_err 之前：异常路径也要释放）
+    SYNTH_RUNNING.store(false, Ordering::SeqCst);
+    let result = joined.map_err(|e| format!("合成任务异常：{e}"))??;
 
-    let (elapsed_ms, out) = result;
+    let (elapsed_ms, out, _) = result;
     let out_path = out.to_string_lossy().to_string();
     let _ = on_event.send(SynthEvent::Done {
         out_path: out_path.clone(),
@@ -1766,6 +2123,47 @@ mod tests {
             assert!(s.env_id.is_none(), "{id} 不应有环境标识");
             assert!(!s.note.is_empty(), "{id} 必须给出人话说明");
         }
+    }
+
+    #[test]
+    fn torch_version_py_parses_real_formats() {
+        // 夹具摘自真实环境（Windows PyPI CPU 轮子）：**单引号 + 类型注解**
+        let cpu = "\n__all__ = ['__version__', 'cuda']\n__version__ = '2.14.1+cpu'\n\
+                   debug = False\ncuda: Optional[str] = None\n";
+        let build = detect_torch_build_text(cpu).expect("CPU 版应解析出版本");
+        assert_eq!(build.version, "2.14.1+cpu");
+        assert_eq!(build.cuda, None, "`cuda: Optional[str] = None` 应判为 CPU 构建");
+
+        // CUDA 构建（官方 cu128 轮子）：双引号同样要支持
+        let gpu = "__version__ = \"2.8.0+cu128\"\ncuda: Optional[str] = \"12.8\"\n";
+        let build = detect_torch_build_text(gpu).expect("GPU 版应解析出版本");
+        assert_eq!(build.version, "2.8.0+cu128");
+        assert_eq!(build.cuda.as_deref(), Some("12.8"));
+
+        // 键必须完整匹配：`cuda_version` 不能被 `cuda` 误配
+        let tricky = "cuda_version = \"99\"\ncuda = \"12.8\"\n";
+        assert_eq!(
+            py_assign_string(tricky, "cuda").as_deref(),
+            Some("12.8")
+        );
+    }
+
+    #[test]
+    fn detect_torch_build_reads_fabricated_env() {
+        // 伪造 <env>/Lib/site-packages/torch/version.py，验证目录定位逻辑
+        let root = std::env::temp_dir().join(format!("mtts_torch_test_{}", std::process::id()));
+        let torch_dir = root.join("Lib").join("site-packages").join("torch");
+        std::fs::create_dir_all(&torch_dir).expect("创建夹具目录");
+        std::fs::write(
+            torch_dir.join("version.py"),
+            "__version__ = '2.8.0+cu128'\ncuda: Optional[str] = '12.8'\n",
+        )
+        .expect("写夹具文件");
+        let got = detect_torch_build(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        let build = got.expect("应从伪造环境解析出 torch 构建");
+        assert_eq!(build.version, "2.8.0+cu128");
+        assert_eq!(build.cuda.as_deref(), Some("12.8"));
     }
 
     #[test]

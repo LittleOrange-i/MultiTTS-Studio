@@ -544,6 +544,33 @@ function segClass(active: boolean) {
                 </Badge>
               </dd>
             </div>
+            <!-- 实际安装的 PyTorch 构建：GPU/CPU 一眼可见（解析自 torch/version.py）。
+                 CPU 版在有独显的机器上意味着推理慢数倍，用警告色提示去「补齐 / 重新安装」 -->
+            <div
+              v-if="store.engineEnvStatus.torch"
+              class="flex items-center justify-between gap-2"
+            >
+              <dt class="text-muted-foreground">PyTorch 构建</dt>
+              <dd class="flex items-center gap-1.5">
+                <Badge
+                  :variant="store.engineEnvStatus.torch.cuda ? 'success' : 'warning'"
+                  :title="
+                    store.engineEnvStatus.torch.cuda
+                      ? `CUDA ${store.engineEnvStatus.torch.cuda} 构建，推理走独立显卡`
+                      : 'CPU 构建：有独立显卡的机器上推理会慢数倍，点「补齐 / 重新安装」换 GPU 版'
+                  "
+                >
+                  {{
+                    store.engineEnvStatus.torch.cuda
+                      ? `GPU · CUDA ${store.engineEnvStatus.torch.cuda}`
+                      : "CPU 版"
+                  }}
+                </Badge>
+                <span class="text-2xs text-faint-foreground">
+                  {{ store.engineEnvStatus.torch.version }}
+                </span>
+              </dd>
+            </div>
           </dl>
 
           <p class="text-2xs text-muted-foreground">{{ store.engineEnvStatus.note }}</p>
@@ -597,6 +624,18 @@ function segClass(active: boolean) {
                   <span class="font-medium">{{ env.label }}</span>
                   <Badge :variant="env.ready ? 'success' : 'secondary'">
                     {{ env.ready ? "已安装" : "未安装" }}
+                  </Badge>
+                  <!-- 实测安装的 PyTorch 构建：GPU 机器上出现 CPU 版即代表装错了，需要补齐 -->
+                  <Badge
+                    v-if="env.torch"
+                    :variant="env.torch.cuda ? 'success' : 'warning'"
+                    :title="
+                      env.torch.cuda
+                        ? `PyTorch ${env.torch.version}（GPU · CUDA ${env.torch.cuda} 构建）`
+                        : `PyTorch ${env.torch.version}（CPU 构建：有独显的机器上推理慢数倍，点「补齐 / 重新安装」换 GPU 版）`
+                    "
+                  >
+                    {{ env.torch.cuda ? `GPU · CUDA ${env.torch.cuda}` : "CPU 版 torch" }}
                   </Badge>
                   <span class="text-2xs text-faint-foreground">Python {{ env.python }}</span>
                 </div>

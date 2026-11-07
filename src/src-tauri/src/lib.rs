@@ -300,6 +300,14 @@ fn remove_engine_env(env_id: String) -> Result<(), String> {
     runtime::remove_env(&env_id)
 }
 
+/// 清理不再属于任何环境规格的孤儿运行时目录（退役路线遗留的环境/源码，
+/// 如旧 ONNX 路线的 800MB 环境 —— 它们在环境清单 UI 里不可见也不可删）。
+/// 返回被清理的目录列表，供 UI 说明释放了什么。
+#[tauri::command]
+fn cleanup_runtime_envs() -> Vec<String> {
+    runtime::cleanup_orphan_envs()
+}
+
 /// 安装某引擎所需的运行环境：下载 uv → Python → 环境 → 推理依赖。
 /// 依赖集合相同的引擎会复用同一个环境，已有包缓存不会重复下载。
 #[tauri::command]
@@ -527,6 +535,15 @@ pub fn run() {
         .manage(RuntimeTasks::default())
         .manage(PackTasks::default())
         .manage(voice_builder::VoiceBuildTasks::default())
+        .setup(|_app| {
+            // 启动即清理退役路线的孤儿运行时目录（如旧 ONNX 环境的 800MB 遗留）——
+            // 它们在环境清单 UI 里不可见也不可删，不依赖用户点「安装」在这里兜底回收。
+            let cleaned = runtime::cleanup_orphan_envs();
+            if !cleaned.is_empty() {
+                println!("[cleanup] 已清理孤儿运行时目录：{}", cleaned.join("、"));
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_hardware_info,
             get_resource_usage,
@@ -557,6 +574,7 @@ pub fn run() {
             get_engine_env_status,
             list_engine_envs,
             remove_engine_env,
+            cleanup_runtime_envs,
             install_engine_env,
             cancel_engine_env_install,
             synthesize_tts,

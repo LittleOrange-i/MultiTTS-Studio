@@ -63,7 +63,10 @@ def main():
     spec = json.load(open(a.spec, encoding="utf-8"))
     from indextts.infer_v2_5 import IndexTTS2
     cfg = os.path.join(a.model_dir, "config.yaml")
-    tts = IndexTTS2(cfg_path=cfg, model_dir=a.model_dir, use_bf16=False, device="cuda")
+    # 不指定 device，交给 IndexTTS2 按机器实际能力自动选择（CUDA / XPU / MPS / CPU）；
+    # 硬编码 device="cuda" 会在 CPU 版 torch 的环境里一构造就崩。
+    # use_bf16=True 只在 GPU 分支生效，构造器在 CPU 分支会强制回退 fp32。
+    tts = IndexTTS2(cfg_path=cfg, model_dir=a.model_dir, use_bf16=True)
     os.makedirs(os.path.dirname(spec["out_wavs"][0]), exist_ok=True)
     for i, (text, out) in enumerate(zip(spec["texts"], spec["out_wavs"])):
         try:
@@ -164,12 +167,15 @@ class IndexTtsSource(CorpusSource):
         for c in candidates:
             if not c or not Path(c).is_file():
                 continue
-            # 必须能 import torch 且 CUDA 可用（IndexTTS 在 CPU 上慢到不可用）
+            # 只验证 torch 可 import —— **不调用 torch.cuda.is_available()**：
+            # 那会 cuInit 建立一个 CUDA 上下文（占数百 MB 显存），向导每次挂载探测
+            # 都来一次，与正在进行的合成争抢 8GB 显存（2026-11-07 试听退出码 120 的
+            # 头号嫌疑）。GPU 是否可用由真正的推理步骤去发现，check 只管"能不能跑"。
             import subprocess as _sp
             try:
-                r = _sp.run([c, "-c", "import torch;print(int(torch.cuda.is_available()))"],
+                r = _sp.run([c, "-c", "import torch;print('ok')"],
                             capture_output=True, text=True, timeout=60)
-                if r.returncode == 0 and r.stdout.strip().endswith("1"):
+                if r.returncode == 0 and "ok" in (r.stdout or ""):
                     self.python = c
                     break
             except Exception:
