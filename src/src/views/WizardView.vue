@@ -371,6 +371,17 @@ const synthPhase = computed(() => {
 /** 本次合成实际使用的设备：来自子进程 [mt] 诊断行（比环境状态更实时） */
 const synthDevice = ref<{ torch: string; cuda: string | null; device: string } | null>(null);
 
+/** 推理步数进度（0-100，来自子进程 tqdm 帧的真实步数；新一段推理开始时归零） */
+const synthProgress = ref(0);
+
+/** 状态行文案：推理段有真实步数时优先展示百分比，否则退回阶段文案 */
+const synthStatusText = computed(() => {
+  if (synthProgress.value > 0 && synthPhase.value.startsWith("推理中")) {
+    return `推理中 ${Math.round(synthProgress.value)}%`;
+  }
+  return synthPhase.value;
+});
+
 /** 展示用的设备信息：优先本次运行的实测值，否则用环境状态的文件检测结果 */
 const activeTorch = computed(() => {
   if (synthDevice.value) {
@@ -398,6 +409,7 @@ async function runSynth() {
   synthOutPath.value = "";
   synthDevice.value = null;
   synthElapsed.value = 0;
+  synthProgress.value = 0;
   synthTimer = setInterval(() => {
     synthElapsed.value += 1;
   }, 1000);
@@ -412,8 +424,12 @@ async function runSynth() {
             device: m[3],
           };
         }
+        // 低显存分块/多段推理会逐段重启进度条：新一段开始时归零
+        if (e.line.includes("starting inference")) synthProgress.value = 0;
         synthLogs.value.push(e.line);
         if (synthLogs.value.length > 200) synthLogs.value.shift();
+      } else if (e.kind === "progress") {
+        synthProgress.value = e.percent;
       } else if (e.kind === "done") {
         synthOutPath.value = e.out_path;
       }
@@ -1201,7 +1217,7 @@ void loadEngineCode();
                     class="flex items-center gap-2 text-2xs text-muted-foreground"
                   >
                     <span class="font-mono text-foreground">{{ synthElapsedText }}</span>
-                    <span>{{ synthPhase }}</span>
+                    <span>{{ synthStatusText }}</span>
                   </span>
                   <span v-else class="text-2xs text-muted-foreground">
                     首次合成要加载模型（约 10~60 秒）

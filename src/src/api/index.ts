@@ -348,6 +348,8 @@ export interface SynthResult {
 /** 合成进度事件（按 kind 判别） */
 export type SynthEvent =
   | { kind: "log"; line: string }
+  /** 推理步数进度（0-100，来自子进程 tqdm 进度条帧 —— 真实步数，非估算） */
+  | { kind: "progress"; percent: number }
   | { kind: "done"; out_path: string; elapsed_ms: number };
 
 // ============================================================
@@ -793,6 +795,78 @@ export async function synthesizeTts(
 /** 取消正在进行的合成试听（后端终止子进程；调用方会收到"已取消"错误） */
 export async function cancelSynthTts(): Promise<void> {
   await call<null>("cancel_synth_tts", undefined, null);
+}
+
+// ============================================================
+// torch 轮子离线导入（第三方渠道下载一次 → 多设备复用）
+// ============================================================
+
+/** 单个 torch 轮子的推荐信息（含手动下载地址） */
+export interface TorchWheelLink {
+  file: string;
+  /** 实测大小文本（"3.2GiB"） */
+  size_text: string;
+  /** 是否已就绪（缓存/导入目录里已有大小吻合的文件） */
+  present: boolean;
+  /** 手动下载地址（镜像优先） */
+  urls: string[];
+}
+
+/** 设备评估 + 推荐导入清单（按硬件给出 CPU/GPU/macOS 结论） */
+export interface TorchImportRecommendation {
+  /** cuda128-windows / cpu-windows / mps-macos / cpu-linux / unsupported-macos-intel */
+  variant: string;
+  /** 设备评估结论（含 macOS 可用性说明） */
+  reason: string;
+  wheels: TorchWheelLink[];
+  all_ready: boolean;
+  /** 导入（缓存）目录路径 */
+  import_dir: string;
+}
+
+/** 导入结果：ready 为真表示所需轮子齐备，安装将跳过下载 */
+export interface TorchImportOutcome {
+  imported: string[];
+  skipped: string[];
+  missing: string[];
+  ready: boolean;
+  variant: string;
+}
+
+export const EMPTY_TORCH_RECOMMENDATION: TorchImportRecommendation = {
+  variant: "",
+  reason: "",
+  wheels: [],
+  all_ready: false,
+  import_dir: "",
+};
+
+/** 查询导入推荐（按当前设备硬件） */
+export async function torchImportRecommendation(): Promise<TorchImportRecommendation> {
+  return callStrict<TorchImportRecommendation>(
+    "torch_import_recommendation",
+    undefined,
+    EMPTY_TORCH_RECOMMENDATION,
+  );
+}
+
+/**
+ * 导入第三方渠道下载的 torch 轮子（.whl）。
+ * 校验不通过（版本/平台/构建变体不符、文件损坏）会抛出带原因的错误。
+ */
+export async function importTorchWheels(files: string[]): Promise<TorchImportOutcome> {
+  return callStrict<TorchImportOutcome>("import_torch_wheels", { files }, {
+    imported: [],
+    skipped: [],
+    missing: [],
+    ready: false,
+    variant: "",
+  });
+}
+
+/** 用系统默认浏览器打开外部链接（Tauri webview 不响应 target="_blank"，必须显式交给系统） */
+export async function openExternalUrl(url: string): Promise<void> {
+  await callStrict<void>("open_external_url", { url }, undefined);
 }
 
 /** 读取数据目录内的文件字节（供播放试听；仅允许数据目录内的文件） */

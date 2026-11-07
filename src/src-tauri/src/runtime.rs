@@ -365,8 +365,26 @@ pub struct SynthResult {
 pub enum SynthEvent {
     /// 子进程输出的一行
     Log { line: String },
+    /// 推理步数进度（0-100，来自 stderr 的 tqdm 进度条帧 —— 真实步数，非估算）。
+    /// tqdm 帧每 ~100ms 重绘一次，**不**作为 Log 事件转发（会刷爆日志框），
+    /// 落盘日志仍保留完整帧。
+    Progress { percent: f32 },
     /// 完成
     Done { out_path: String, elapsed_ms: u64 },
+}
+
+/// 识别 tqdm 进度条帧并提取百分比（如 `  40%|████  | 10/25 [00:01<00:02, 6.65it/s]`）。
+/// 非 tqdm 行返回 None。
+fn tqdm_percent(line: &str) -> Option<f32> {
+    let t = line.trim_start();
+    let digits_end = t.find(|c: char| !c.is_ascii_digit())?;
+    if digits_end == 0 || digits_end > 3 {
+        return None;
+    }
+    if !t[digits_end..].starts_with("%|") {
+        return None;
+    }
+    t[..digits_end].parse().ok()
 }
 
 /// 安装任务表（同时只允许一个安装任务）
@@ -944,50 +962,108 @@ fn install_pytorch(
     cancel: &AtomicBool,
     on_event: &Channel<RuntimeEvent>,
 ) -> Result<(), String> {
-    let gpu = has_nvidia_gpu();
-
-    if !gpu {
-        let _ = on_event.send(RuntimeEvent::Stage {
-            stage: "torch".into(),
-            message: "未检测到 NVIDIA 显卡：安装 CPU 版 PyTorch（推理会明显较慢）…".into(),
-        });
-        let mut args: Vec<&str> =
-            vec!["pip", "install", "--python", python_arg];
-        args.extend_from_slice(TORCH_PIN);
-        return run_uv(&args, cancel, on_event);
+    let variant = torch_variant_for_device();
+    if variant == TorchVariant::UnsupportedMacIntel {
+        // Intel Mac：官方没有 torch 2.8 轮子，如实报错而不是让 uv 在网上空转后失败
+        return Err(TorchVariant::UnsupportedMacIntel.reason());
     }
 
-    // GPU：优先由应用**自己直拉轮子文件**（字节级真实进度 + 断点续传），
-    // uv 只做本地安装与小依赖。
-    //
-    // ## 为什么不让 uv 下载（2026-11-07 用户实测）
-    //
-    // uv 在管道（非 TTY）模式下只在**每个包完成时**输出一行 `Downloaded x`，
-    // 中间没有任何增量 —— 3.2GB 的 torch 下载期间，完成式统计的进度条永远
-    // 停在"已完成项之和"（实测：网速正常，UI 卡在 4.5MiB / 3.2GiB 数十分钟）。
-    // 自己下载才能把每个字节的变化如实推给 UI。
-    let _ = on_event.send(RuntimeEvent::Stage {
-        stage: "torch".into(),
-        message: "正在下载 GPU 版 PyTorch（约 3.2GB，实时字节进度，可随时取消）…".into(),
-    });
-    let wheels = match download_gpu_wheels(cancel, on_event) {
-        Ok(w) => w,
-        Err(e) => {
-            if e.contains("已取消") {
-                return Err(e);
-            }
-            let _ = on_event.send(RuntimeEvent::Log {
-                line: format!("轮子直拉不可用（{e}），回退 uv 直装（下载期间进度按包完成计）…"),
-            });
-            return install_pytorch_via_uv(python_arg, cancel, on_event);
-        }
-    };
+    // 已导入 / 已缓存轮子齐备 → 跳过一切下载，直接本地安装
+    //（离线导入的核心收益：第三方渠道下载一次，多台设备导入后不再走 3.2GB 下载）
+    if let Some(paths) = locally_ready_wheels(variant) {
+        return install_wheels_locally(python_arg, &paths, cancel, on_event, "轮子已就绪（导入/缓存）");
+    }
 
-    // 本地安装：**关掉进度事件** —— 轮子已在本地，这一步只装几秒的小依赖；
-    // 若放行它的小总量进度，总进度条会从 ~100% 跳回 0% 再瞬间冲满（读作回退）。
+    match variant {
+        TorchVariant::CudaWindows => {
+            // 优先由应用**自己直拉轮子文件**（字节级真实进度 + 断点续传），
+            // uv 只做本地安装与小依赖。
+            //
+            // ## 为什么不让 uv 下载（2026-11-07 用户实测）
+            //
+            // uv 在管道（非 TTY）模式下只在**每个包完成时**输出一行 `Downloaded x`，
+            // 中间没有任何增量 —— 3.2GB 的 torch 下载期间，完成式统计的进度条永远
+            // 停在"已完成项之和"（实测：网速正常，UI 卡在 4.5MiB / 3.2GiB 数十分钟）。
+            // 自己下载才能把每个字节的变化如实推给 UI。
+            let _ = on_event.send(RuntimeEvent::Stage {
+                stage: "torch".into(),
+                message: "正在下载 GPU 版 PyTorch（约 3.2GB，实时字节进度，可随时取消）…".into(),
+            });
+            let wheels = match download_wheels_for_variant(variant, cancel, on_event) {
+                Ok(w) => w,
+                Err(e) => {
+                    if e.contains("已取消") {
+                        return Err(e);
+                    }
+                    let _ = on_event.send(RuntimeEvent::Log {
+                        line: format!(
+                            "轮子直拉不可用（{e}），回退 uv 直装（下载期间进度按包完成计）…"
+                        ),
+                    });
+                    return install_pytorch_via_uv(python_arg, cancel, on_event);
+                }
+            };
+            match install_wheels_locally(python_arg, &wheels, cancel, on_event, "轮子已下载") {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    if e.contains("已取消") {
+                        return Err(e);
+                    }
+                    let _ = on_event.send(RuntimeEvent::Log {
+                        line: format!("本地安装失败（{e}），回退 uv 直装…"),
+                    });
+                    install_pytorch_via_uv(python_arg, cancel, on_event)
+                }
+            }
+        }
+        // CPU / macOS（MPS 后端走 CPU 构建）/ Linux：uv 从镜像装（带版本 pin）；
+        // 若用户已离线导入轮子，上方 locally_ready_wheels 已拦截。
+        TorchVariant::CpuWindows | TorchVariant::MacosArm64 | TorchVariant::CpuLinux => {
+            let _ = on_event.send(RuntimeEvent::Stage {
+                stage: "torch".into(),
+                message: "未检测到可用的 NVIDIA 显卡：安装 CPU 版 PyTorch（推理会明显较慢）…"
+                    .into(),
+            });
+            let mut args: Vec<&str> = vec!["pip", "install", "--python", python_arg];
+            args.extend_from_slice(TORCH_PIN);
+            run_uv(&args, cancel, on_event)
+        }
+        TorchVariant::UnsupportedMacIntel => unreachable!("已在函数入口拦截"),
+    }
+}
+
+/// 本设备所需的两个轮子是否都已就绪（导入或此前下载），齐了就跳过下载。
+/// 判据：文件存在且大小吻合（目录实测值 或 导入清单记录值）。
+fn locally_ready_wheels(variant: TorchVariant) -> Option<Vec<PathBuf>> {
+    let pair = variant.pair()?;
+    let dir = torch_wheels_dir();
+    let manifest = read_imported_manifest(&dir);
+    let mut paths = Vec::new();
+    for (file, official) in pair {
+        let size = std::fs::metadata(dir.join(file)).ok()?.len();
+        if size == 0 {
+            return None;
+        }
+        if size != official && manifest.get(file) != Some(&size) {
+            return None;
+        }
+        paths.push(dir.join(file));
+    }
+    Some(paths)
+}
+
+/// 用本地轮子安装 torch（uv 只解析安装小依赖；进度事件关闭 ——
+/// 轮子已在本地，这一步几秒内完成，放行小总量进度会被读成"进度回退"）
+fn install_wheels_locally(
+    python_arg: &str,
+    wheels: &[PathBuf],
+    cancel: &AtomicBool,
+    on_event: &Channel<RuntimeEvent>,
+    note: &str,
+) -> Result<(), String> {
     let _ = on_event.send(RuntimeEvent::Stage {
         stage: "torch".into(),
-        message: "轮子已就绪，正在安装 GPU 版 PyTorch…".into(),
+        message: format!("{note}，正在安装 PyTorch…"),
     });
     let mut args: Vec<&str> = vec!["pip", "install", "--python", python_arg, "--index-url", PYPI_MIRROR];
     let wheel_strs: Vec<String> = wheels
@@ -996,18 +1072,47 @@ fn install_pytorch(
         .collect();
     let wheel_refs: Vec<&str> = wheel_strs.iter().map(String::as_str).collect();
     args.extend(wheel_refs);
-    match run_uv_with(&args, cancel, on_event, false) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            if e.contains("已取消") {
-                return Err(e);
-            }
-            let _ = on_event.send(RuntimeEvent::Log {
-                line: format!("本地安装失败（{e}），回退 uv 直装…"),
-            });
-            install_pytorch_via_uv(python_arg, cancel, on_event)
-        }
+    run_uv_with(&args, cancel, on_event, false)?;
+    verify_torch_import(python_arg, on_event)
+}
+
+/// 本地安装完成后**立即验证 torch / torchaudio 可导入**。
+///
+/// uv 解包中断、文件被占用等问题若不在此拦下，会一路潜伏到合成时才以
+/// `ModuleNotFoundError` 爆炸（2026-11-07 用户实测：torch 残缺 + torchaudio
+/// 完好的混合安装，试听报 `No module named 'torch.serialization'`）。
+/// 校验失败 → 返回错误 → 上层回退链用 uv 直装重来，坏环境不会被静默交付。
+fn verify_torch_import(
+    python_arg: &str,
+    on_event: &Channel<RuntimeEvent>,
+) -> Result<(), String> {
+    let mut cmd = Command::new(python_arg);
+    cmd.args(["-c", "import torch, torchaudio; print(torch.__version__, torchaudio.__version__)"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
     }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out = cmd
+        .output()
+        .map_err(|e| format!("环境校验进程启动失败：{e}"))?;
+    if out.status.success() {
+        let versions = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let _ = on_event.send(RuntimeEvent::Log {
+            line: format!("环境校验通过：torch {versions}"),
+        });
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let tail = err
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("未知错误");
+    Err(format!(
+        "torch/torchaudio 导入校验失败：{tail}。建议在设置页删除环境后重装（轮子已缓存，不会重新下载）"
+    ))
 }
 
 /// GPU 路径的兜底：让 uv 自己下载（`--find-links` 阿里云 flat 目录 + 官方 cu128 索引）。
@@ -1060,27 +1165,155 @@ fn install_pytorch_via_uv(
     }
 }
 
-/// GPU 版 torch / torchaudio 轮子文件名（cp310 win_amd64，与 EnvSpec 的 Python 3.10 对应）。
-/// 官方 wheel 命名带本地版本号 `+cu128`，URL 里 `+` 必须编码为 `%2B`。
-const TORCH_WHEEL_FILE: &str = "torch-2.8.0+cu128-cp310-cp310-win_amd64.whl";
-const TORCHAUDIO_WHEEL_FILE: &str = "torchaudio-2.8.0+cu128-cp310-cp310-win_amd64.whl";
+/// torch 构建分型：按设备硬件判定"该用哪个轮子"。
+///
+/// 这里的分型就是**导入推荐与下载目标**的唯一依据：
+/// 有 NVIDIA 显卡 → CUDA 12.8 构建（官方 pyproject 钉死的索引）；没有 → CPU
+/// 构建；Apple Silicon → MPS/CPU（macOS 没有 CUDA 轮子）；Intel 架构 Mac →
+/// 官方**没有**发布 torch 2.8 的 macOS x86_64 轮子，如实评估为不可本地推理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TorchVariant {
+    CudaWindows,
+    CpuWindows,
+    MacosArm64,
+    CpuLinux,
+    UnsupportedMacIntel,
+}
+
+impl TorchVariant {
+    fn key(self) -> &'static str {
+        match self {
+            TorchVariant::CudaWindows => "cuda128-windows",
+            TorchVariant::CpuWindows => "cpu-windows",
+            TorchVariant::MacosArm64 => "mps-macos",
+            TorchVariant::CpuLinux => "cpu-linux",
+            TorchVariant::UnsupportedMacIntel => "unsupported-macos-intel",
+        }
+    }
+
+    /// 设备评估结论（给用户的人话；macOS 的可用性差异在这里如实说明）
+    pub fn reason(self) -> String {
+        match self {
+            TorchVariant::CudaWindows => {
+                "检测到 NVIDIA 显卡：推荐 CUDA 12.8 构建（+cu128），推理走独立显卡。".into()
+            }
+            TorchVariant::CpuWindows => {
+                "未检测到 NVIDIA 显卡：使用 CPU 构建即可，CUDA 轮子装上也无法使用。".into()
+            }
+            TorchVariant::MacosArm64 => {
+                "Apple Silicon（M 系列芯片）：torch 使用内置的 MPS/CPU 后端，\
+                 macOS 没有 CUDA 版本；环境就绪后即可本地推理（速度取决于芯片）。"
+                    .into()
+            }
+            TorchVariant::CpuLinux => {
+                "Linux：uv 从 PyPI 安装 manylinux 轮子（体积较小），一般无需离线导入。".into()
+            }
+            TorchVariant::UnsupportedMacIntel => {
+                "设备评估：Intel 架构的 Mac 无法本地推理 —— PyPI 没有发布 torch 2.8 的 \
+                 macOS x86_64 轮子（官方已停止为 Intel Mac 构建），本地 CPU/MPS 推理环境装不上。\
+                 不影响 GPT-SoVITS / BreezeTTS 这类服务化路线（跑在别的机器/WSL2 上）。"
+                    .into()
+            }
+        }
+    }
+
+    /// 该分型所需的两个轮子（文件名，官方实测大小）
+    fn pair(self) -> Option<[(&'static str, u64); 2]> {
+        TORCH_WHEEL_CATALOG
+            .iter()
+            .find(|(v, _)| *v == self)
+            .map(|(_, pair)| *pair)
+    }
+}
+
+/// 按当前设备硬件判定 torch 分型
+pub fn torch_variant_for_device() -> TorchVariant {
+    if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            TorchVariant::MacosArm64
+        } else {
+            TorchVariant::UnsupportedMacIntel
+        }
+    } else if cfg!(target_os = "windows") {
+        if has_nvidia_gpu_cached() {
+            TorchVariant::CudaWindows
+        } else {
+            TorchVariant::CpuWindows
+        }
+    } else {
+        TorchVariant::CpuLinux
+    }
+}
+
+/// torch 轮子目录（按设备分型，文件名 + 官方源实测大小，2026-11-07 核对）。
+///
+/// 大小同时是**缓存跳过判据**：若上游重打包导致大小漂移，判据失配会自动
+/// 退回正常下载（安全失效），不会误用残缺文件。
+const TORCH_WHEEL_CATALOG: &[(TorchVariant, [(&str, u64); 2])] = &[
+    (TorchVariant::CudaWindows, [
+        ("torch-2.8.0+cu128-cp310-cp310-win_amd64.whl", 3_461_427_674),
+        ("torchaudio-2.8.0+cu128-cp310-cp310-win_amd64.whl", 4_672_929),
+    ]),
+    (TorchVariant::CpuWindows, [
+        ("torch-2.8.0+cpu-cp310-cp310-win_amd64.whl", 619_389_681),
+        ("torchaudio-2.8.0+cpu-cp310-cp310-win_amd64.whl", 2_496_147),
+    ]),
+    (TorchVariant::MacosArm64, [
+        ("torch-2.8.0-cp310-none-macosx_11_0_arm64.whl", 73_611_154),
+        ("torchaudio-2.8.0-cp310-cp310-macosx_11_0_arm64.whl", 1_852_315),
+    ]),
+];
+
+/// 各分型的轮子下载源（按序尝试；同时作为推荐页展示的手动下载地址）。
+/// 注意 PyPI 的 torch/win 轮子不带 `+cpu` 后缀且体积不同 —— 阿里云 cpu 目录
+/// 与官方 cpu 索引里的 `+cpu` 构建才是同一份文件，目录以此为准。
+const TORCH_MIRROR_CPU: &str = "https://mirrors.aliyun.com/pytorch-wheels/cpu/";
+const TORCH_INDEX_OFFICIAL_CPU: &str = "https://download.pytorch.org/whl/cpu/";
+
+fn wheel_sources(variant: TorchVariant) -> &'static [&'static str] {
+    match variant {
+        TorchVariant::CudaWindows => &[TORCH_MIRROR_ALIYUN, TORCH_INDEX_OFFICIAL],
+        TorchVariant::CpuWindows | TorchVariant::MacosArm64 => {
+            &[TORCH_MIRROR_CPU, TORCH_INDEX_OFFICIAL_CPU]
+        }
+        _ => &[],
+    }
+}
+
+/// wheel 文件的下载 URL：flat 镜像目录 + `+`→`%2B` 编码
+fn wheel_url(base: &str, file: &str) -> String {
+    format!("{}/{}", base.trim_end_matches('/'), file.replace('+', "%2B"))
+}
+
+/// 目录里登记的轮子大小（跳过判据之一）
+fn wheel_catalog_size(file: &str) -> Option<u64> {
+    TORCH_WHEEL_CATALOG
+        .iter()
+        .flat_map(|(_, pair)| pair.iter())
+        .find(|(name, _)| *name == file)
+        .map(|(_, size)| *size)
+}
 
 /// GPU 版 PyTorch 轮子的本地缓存目录（`runtimes/torch-wheels`）。
-/// 保留**已完整下载**的轮子：重装环境时秒级就绪，2.6GB 不重复下载。
+/// 保留**已完整下载/导入**的轮子：重装环境时秒级就绪，几 GB 不重复下载。
 fn torch_wheels_dir() -> PathBuf {
     runtimes_root().join("torch-wheels")
 }
 
-/// 直拉 GPU 版 torch / torchaudio 轮子（阿里云镜像 → 官方源逐个尝试）。
+/// 直拉当前设备所需的 torch / torchaudio 轮子（镜像 → 官方源逐个尝试）。
 /// 返回本地 wheel 路径。取消时**保留半成品**，下次从断点续传。
-fn download_gpu_wheels(
+fn download_wheels_for_variant(
+    variant: TorchVariant,
     cancel: &AtomicBool,
     on_event: &Channel<RuntimeEvent>,
 ) -> Result<Vec<PathBuf>, String> {
+    let Some(pair) = variant.pair() else {
+        return Err("该设备没有可离线下载的 torch 轮子".into());
+    };
+    let files: Vec<&str> = pair.iter().map(|(f, _)| *f).collect();
     let dir = torch_wheels_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建轮子缓存目录失败：{e}"))?;
-    let files = [TORCH_WHEEL_FILE, TORCHAUDIO_WHEEL_FILE];
-    let sources = [TORCH_MIRROR_ALIYUN, TORCH_INDEX_OFFICIAL];
+    let sources = wheel_sources(variant);
     let mut last_err = String::new();
     for base in sources {
         match download_wheels_from(base, &files, &dir, cancel, on_event) {
@@ -1099,8 +1332,8 @@ fn download_gpu_wheels(
     Err(last_err)
 }
 
-/// 从单个源拉齐全部轮子。总量来自 HEAD 探测；探测不到时进度退化为不确定态
-/// （仍是真实下载，只是 UI 无法给确定百分比）。
+/// 从单个源拉齐全部轮子。总量来自 HEAD 探测，探测不到时回退目录实测值；
+/// 两者都拿不到才退化为不确定态（仍是真实下载，只是 UI 无法给确定百分比）。
 fn download_wheels_from(
     base: &str,
     files: &[&str],
@@ -1111,9 +1344,14 @@ fn download_wheels_from(
     // setup_env 运行在阻塞线程池：用 block_on 驱动异步下载器
     tauri::async_runtime::block_on(async {
         let client = http_client()?;
+        let manifest = read_imported_manifest(dir);
         let mut sizes: Vec<Option<u64>> = Vec::with_capacity(files.len());
         for file in files {
-            sizes.push(head_content_length(&client, &wheel_url(base, file)).await);
+            let head = head_content_length(&client, &wheel_url(base, file)).await;
+            sizes.push(
+                head.or_else(|| wheel_catalog_size(file))
+                    .or_else(|| manifest.get(*file).copied()),
+            );
         }
         let total: u64 = sizes.iter().flatten().sum();
         let total_known = sizes.iter().all(|s| s.is_some()) && total > 0;
@@ -1170,11 +1408,6 @@ fn download_wheels_from(
     })
 }
 
-/// wheel 文件的下载 URL：flat 镜像目录 + `+`→`%2B` 编码
-fn wheel_url(base: &str, file: &str) -> String {
-    format!("{}/{}", base.trim_end_matches('/'), file.replace('+', "%2B"))
-}
-
 /// HEAD 探测文件大小（拿不到返回 None，进度退化为不确定态而不是编数）
 async fn head_content_length(client: &reqwest::Client, url: &str) -> Option<u64> {
     let resp = client.head(url).send().await.ok()?;
@@ -1182,6 +1415,299 @@ async fn head_content_length(client: &reqwest::Client, url: &str) -> Option<u64>
         return None;
     }
     resp.content_length()
+}
+
+// ============================================================
+// torch 轮子离线导入（第三方渠道下载一次 → 多设备复用）
+// ============================================================
+
+/// 导入清单：记录"已通过校验导入"的轮子与其大小。
+/// 安装的跳过判据据此放行 —— 没有清单、大小也对不上的陌生文件不会被当作已就绪。
+fn imported_manifest_path(dir: &Path) -> PathBuf {
+    dir.join("imported.json")
+}
+
+fn read_imported_manifest(dir: &Path) -> std::collections::BTreeMap<String, u64> {
+    std::fs::read_to_string(imported_manifest_path(dir))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_imported_manifest(
+    dir: &Path,
+    map: &std::collections::BTreeMap<String, u64>,
+) -> Result<(), String> {
+    let text =
+        serde_json::to_string_pretty(map).map_err(|e| format!("序列化导入清单失败：{e}"))?;
+    std::fs::write(imported_manifest_path(dir), text).map_err(|e| format!("写入导入清单失败：{e}"))
+}
+
+/// 导入结果：齐备（ready）后安装流程会跳过对应下载
+#[derive(Debug, Clone, Serialize)]
+pub struct TorchImportOutcome {
+    /// 本次真正复制进缓存目录的轮子
+    pub imported: Vec<String>,
+    /// 目录里已有同大小文件，跳过复制（重复导入幂等）
+    pub skipped: Vec<String>,
+    /// 该设备所需但仍未就绪的轮子（文件名）
+    pub missing: Vec<String>,
+    pub ready: bool,
+    pub variant: &'static str,
+}
+
+/// 导入用户通过第三方渠道下载的 torch 轮子：校验 → 复制进缓存目录 → 登记。
+///
+/// 校验三层（都在导入时做，之后安装只信清单与大小）：
+/// 1. **文件名规则**：wheel 五段命名、torch/torchaudio、版本 2.8.*（官方
+///    pyproject 钉死）、cp310（本环境 Python 3.10）、平台与本设备匹配；
+///    **有 N 卡必须 +cu128、无 N 卡 / macOS 禁止 +cu** —— 防止"CPU 版闲置显卡"
+///    的问题经由导入渠道复发；
+/// 2. **zip 结构**：wheel 是 zip，须含包体与 dist-info/METADATA（损坏包在此拦下）；
+/// 3. **复制完整性**：复制字节数与源文件一致后才登记清单。
+pub fn import_torch_wheels(files: &[String]) -> Result<TorchImportOutcome, String> {
+    let variant = torch_variant_for_device();
+    if variant == TorchVariant::UnsupportedMacIntel {
+        return Err(TorchVariant::UnsupportedMacIntel.reason());
+    }
+    let Some(pair) = variant.pair() else {
+        return Err(
+            "该设备（Linux）由 uv 从 PyPI 安装 manylinux 轮子（体积小），一般无需离线导入".into(),
+        );
+    };
+    if files.is_empty() {
+        return Err("没有选择任何 .whl 文件".into());
+    }
+    let dir = torch_wheels_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建轮子缓存目录失败：{e}"))?;
+    let mut manifest = read_imported_manifest(&dir);
+
+    let mut imported = Vec::new();
+    let mut skipped = Vec::new();
+    for raw in files {
+        let src = Path::new(raw);
+        let name_str = src
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let pkg = validate_wheel_name(&name_str, variant)?;
+        validate_wheel_zip(src, pkg)?;
+        let file_name = src
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let dest = dir.join(&file_name);
+        let src_size = std::fs::metadata(src)
+            .map_err(|e| format!("读取源文件失败（{file_name}）：{e}"))?
+            .len();
+        if src_size == 0 {
+            return Err(format!("{file_name}：源文件是空的"));
+        }
+        if std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) == src_size {
+            skipped.push(file_name.clone());
+        } else {
+            let copied =
+                std::fs::copy(src, &dest).map_err(|e| format!("复制轮子失败（{file_name}）：{e}"))?;
+            if copied != src_size {
+                let _ = std::fs::remove_file(&dest);
+                return Err(format!(
+                    "复制不完整（{file_name}）：{} / {}",
+                    human_size(copied),
+                    human_size(src_size)
+                ));
+            }
+            imported.push(file_name.clone());
+        }
+        manifest.insert(file_name, src_size);
+    }
+    write_imported_manifest(&dir, &manifest)?;
+
+    let missing: Vec<String> = pair
+        .iter()
+        .filter(|(file, official)| {
+            let size = std::fs::metadata(dir.join(file)).map(|m| m.len()).unwrap_or(0);
+            !(size > 0 && (size == *official || manifest.get(*file) == Some(&size)))
+        })
+        .map(|(file, _)| file.to_string())
+        .collect();
+    let ready = missing.is_empty();
+    Ok(TorchImportOutcome {
+        imported,
+        skipped,
+        missing,
+        ready,
+        variant: variant.key(),
+    })
+}
+
+/// 文件名规则校验（zip 结构在 [`validate_wheel_zip`]）。返回包名。
+fn validate_wheel_name(name: &str, variant: TorchVariant) -> Result<&str, String> {
+    let Some(stem) = name.strip_suffix(".whl") else {
+        return Err(format!("{name}：不是 .whl 轮子文件"));
+    };
+    let parts: Vec<&str> = stem.split('-').collect();
+    if parts.len() != 5 {
+        return Err(format!(
+            "{name}：文件名不符合 wheel 命名规范（名称-版本-py标签-abi标签-平台标签）"
+        ));
+    }
+    let (pkg, ver, pytag, plattag) = (parts[0], parts[1], parts[2], parts[4]);
+    if !matches!(pkg, "torch" | "torchaudio") {
+        return Err(format!("{name}：只能导入 torch / torchaudio 轮子"));
+    }
+    let ver_base = ver.split('+').next().unwrap_or(ver);
+    if ver_base != "2.8.0" && !ver_base.starts_with("2.8.") {
+        return Err(format!(
+            "{name}：torch 版本需为 2.8.x（官方 pyproject 钉住 torch==2.8.*），收到 {ver}"
+        ));
+    }
+    if pytag != "cp310" {
+        return Err(format!(
+            "{name}：当前环境是 Python 3.10，需要 cp310 轮子，收到 {pytag}"
+        ));
+    }
+    match variant {
+        TorchVariant::CudaWindows | TorchVariant::CpuWindows
+            if !plattag.ends_with("win_amd64") =>
+        {
+            return Err(format!(
+                "{name}：Windows 设备需要 win_amd64 轮子，收到 {plattag}"
+            ));
+        }
+        TorchVariant::MacosArm64
+            if !(plattag.starts_with("macosx") && plattag.ends_with("arm64")) =>
+        {
+            return Err(format!(
+                "{name}：Apple Silicon 需要 macOS arm64 轮子，收到 {plattag}"
+            ));
+        }
+        _ => {}
+    }
+    // CUDA 判据看本地版本号：+cu128 是 CUDA 构建；+cpu / 无后缀是 CPU 构建
+    let is_cuda = ver
+        .split('+')
+        .nth(1)
+        .map(|local| local.starts_with("cu1") || local.starts_with("cu2"))
+        .unwrap_or(false);
+    match variant {
+        TorchVariant::CudaWindows if !is_cuda => {
+            return Err(format!(
+                "{name}：你的设备有 NVIDIA 显卡，必须导入 CUDA 构建（文件名带 +cu128）；\
+                 导入 CPU 版会复现「显卡闲置、推理极慢」的问题"
+            ));
+        }
+        TorchVariant::CpuWindows | TorchVariant::MacosArm64 if is_cuda => {
+            return Err(format!(
+                "{name}：该设备没有可用的 CUDA（NVIDIA GPU），CUDA 构建装上也用不了；\
+                 请导入 CPU 构建（不带 +cu 后缀）"
+            ));
+        }
+        _ => {}
+    }
+    Ok(pkg)
+}
+
+/// wheel 内容校验：包体与元数据齐全 + **全量 CRC 校验**。
+///
+/// 只读 zip 中央目录拦不住"数据区损坏"——传输中断/磁盘故障可能产生
+/// 中央目录完好但条目数据残缺的文件，这种轮子能通过导入、却在安装解包时
+/// 中途炸掉，留下残缺环境潜伏到合成时才爆炸（2026-11-07 用户实测：
+/// torch 装坏 + torchaudio 完好 → `No module named 'torch.serialization'`）。
+/// 因此逐条目全量读到 EOF，zip crate 会在读取时校验每条 CRC32 ——
+/// 3.2GB 约多花几十秒，换"导入的轮子一定可装"，值得。
+fn validate_wheel_zip(path: &Path, pkg: &str) -> Result<(), String> {
+    let f = std::fs::File::open(path).map_err(|e| format!("打开轮子失败：{e}"))?;
+    let mut arch =
+        zip::ZipArchive::new(f).map_err(|e| format!("不是有效的 wheel（zip）文件：{e}"))?;
+    let (mut has_body, mut has_meta) = (false, false);
+    for i in 0..arch.len() {
+        let mut entry = arch
+            .by_index(i)
+            .map_err(|e| format!("读取 wheel 目录失败：{e}"))?;
+        let name = entry.name().to_string();
+        if name.starts_with(&format!("{pkg}/")) {
+            has_body = true;
+        }
+        if name.starts_with(&format!("{pkg}-")) && name.ends_with(".dist-info/METADATA") {
+            has_meta = true;
+        }
+        std::io::copy(&mut entry, &mut std::io::sink()).map_err(|e| {
+            format!(
+                "{pkg}：条目 {name} 内容校验失败（CRC 不匹配或数据残缺），\
+                 文件可能在传输中损坏，请重新下载后再导入：{e}"
+            )
+        })?;
+    }
+    if !has_body || !has_meta {
+        return Err(format!(
+            "{pkg}：wheel 内容缺少包体或元数据（dist-info/METADATA），文件可能损坏或不完整"
+        ));
+    }
+    Ok(())
+}
+
+/// 单个轮子的推荐信息（含手动下载地址，供"下载一次、多设备导入"）
+#[derive(Debug, Clone, Serialize)]
+pub struct TorchWheelLink {
+    pub file: String,
+    /// 实测大小文本（"3.2GiB"）
+    pub size_text: String,
+    /// 是否已就绪（缓存/导入目录里已有大小吻合的文件）
+    pub present: bool,
+    /// 手动下载地址（镜像优先）
+    pub urls: Vec<String>,
+}
+
+/// 设备评估 + 推荐导入清单 + 各轮子下载地址
+#[derive(Debug, Clone, Serialize)]
+pub struct TorchImportRecommendation {
+    /// 分型标识（cuda128-windows / cpu-windows / mps-macos / cpu-linux / unsupported-macos-intel）
+    pub variant: &'static str,
+    /// 设备评估结论（含 macOS 可用性说明）
+    pub reason: String,
+    pub wheels: Vec<TorchWheelLink>,
+    /// 所需轮子是否已全部就绪
+    pub all_ready: bool,
+    /// 导入（缓存）目录路径
+    pub import_dir: String,
+}
+
+/// 组装导入推荐：按设备硬件给出 CPU/GPU（或 macOS 评估）结论、需要的轮子
+/// 与官方/镜像下载地址。UI 据此展示"该导入什么、去哪下、是否已就绪"。
+pub fn torch_import_recommendation() -> TorchImportRecommendation {
+    let variant = torch_variant_for_device();
+    let dir = torch_wheels_dir();
+    let manifest = read_imported_manifest(&dir);
+    let mut wheels = Vec::new();
+    let mut all_ready = true;
+    if let Some(pair) = variant.pair() {
+        for (file, official) in pair {
+            let size = std::fs::metadata(dir.join(file))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let present = size > 0 && (size == official || manifest.get(file) == Some(&size));
+            all_ready &= present;
+            let urls = wheel_sources(variant)
+                .iter()
+                .map(|base| wheel_url(base, file))
+                .collect();
+            wheels.push(TorchWheelLink {
+                file: file.to_string(),
+                size_text: human_size(official),
+                present,
+                urls,
+            });
+        }
+    }
+    TorchImportRecommendation {
+        variant: variant.key(),
+        reason: variant.reason(),
+        wheels,
+        all_ready,
+        import_dir: dir.to_string_lossy().to_string(),
+    }
 }
 
 /// 把当前累计字节推给 UI（仅总量已知时；未知的总量交给前端的不确定态）
@@ -1691,6 +2217,35 @@ fn has_nvidia_gpu_cached() -> bool {
     *CACHE.get_or_init(has_nvidia_gpu)
 }
 
+/// 本机 NVIDIA 显存（GB，第一块卡）；无 N 卡或检测失败返回 None。进程内缓存。
+///
+/// 供 HTTP 型模型（GSV / Breeze）的适配器做**分档建议**用 —— 它们的推理跑在
+/// 用户自己启动的服务里，工作台代码够不着运行参数，但可以按显存告诉用户
+/// "该用哪档启动参数"（如 Breeze 的 eager 7.7GiB vs fast path 14.4GiB）。
+pub fn nvidia_vram_gb_cached() -> Option<f64> {
+    static CACHE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let mut cmd = Command::new("nvidia-smi");
+        cmd.args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mib: u64 = text.lines().next()?.trim().parse().ok()?;
+        if mib == 0 {
+            return None;
+        }
+        Some((mib as f64 / 1024.0 * 10.0).round() / 10.0)
+    })
+}
+
 /// 当前机器期望的 torch 规格（与 [`install_pytorch`] 的安装结果一一对应）。
 /// 内容写入标记文件做**内容校验**：规格变化（如 GPU 机器从 CPU 版升级到 cu128）
 /// 或标记缺失都会让「安装 / 补齐」重新对齐 torch —— 与 `extra_deps` 标记同一模式。
@@ -1844,6 +2399,11 @@ def main() -> None:
     parser.add_argument("--lang", default="ZH")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--duration-factor", type=float, default=1.0)
+    parser.add_argument(
+        "--accel",
+        default="auto",
+        help="GPT2 加速引擎（静态 KV cache）：auto=按显存自动（>=12GB 开）；on/off 强制",
+    )
     args = parser.parse_args()
 
     # stdout/stderr 统一为 UTF-8：Windows 管道默认用本地编码（GBK），
@@ -1864,15 +2424,42 @@ def main() -> None:
         cfg = os.path.join(args.model_dir, "config.yaml")
         device = None if args.device.lower() in ("auto", "") else args.device.lower()
         use_bf16 = args.device.lower() != "cpu"
-        tts = IndexTTS2(cfg_path=cfg, model_dir=args.model_dir, use_bf16=use_bf16, device=device)
-        # 诊断行：CPU/CUDA 一眼可见（torch.version.cuda 在 CPU 版构建为 None）
-        print(f"[mt] torch={torch.__version__} cuda={torch.version.cuda} device={tts.device}")
+
+        # ── 按显存分档选择推理配置（不同显卡各自的优化点）──
+        # 实测基线（RTX 4060 Laptop 8GB，bf16 + 低显存自动分块 + 1 束搜索）：
+        # GPT 段 ~2s / 整句 ~14s（RTF ~3）；CPU 同句 72s。bf16 与低显存分块由
+        # 构造器自动处理，这里决定的是加速引擎与束搜索。
+        vram_gb = 0.0
+        if torch.cuda.is_available() and device != "cpu":
+            vram_gb = torch.cuda.get_device_properties(0).total_memory / 1024 ** 3
+        # 加速引擎（GPT2 静态 KV cache）：生成段显著提速，但会**预分配**更多显存；
+        # <12GB 的卡保持关闭 —— 低显存模式已自动分块，再预分配易 OOM。
+        # （官方未给最低显存数值，>=12GB 自动开启属本项目建议，可用 --accel off 关闭）
+        if args.accel.lower() == "on":
+            use_accel = True
+        elif args.accel.lower() == "off":
+            use_accel = False
+        else:
+            use_accel = device != "cpu" and vram_gb >= 12.0
+
+        tts = IndexTTS2(
+            cfg_path=cfg, model_dir=args.model_dir, use_bf16=use_bf16,
+            device=device, use_accel=use_accel,
+        )
+        # 诊断行：CPU/CUDA/显存/优化配置一眼可见（torch.version.cuda 在 CPU 版为 None）
+        print(
+            f"[mt] torch={torch.__version__} cuda={torch.version.cuda} device={tts.device} "
+            f"vram={vram_gb:.1f}GB accel={use_accel} beams=1"
+        )
         tts.infer(
             spk_audio_prompt=args.ref,
             text=args.text,
             lang=args.lang.upper(),
             output_path=args.out,
             duration_factor=args.duration_factor,
+            # 试听是短句预览：1 束搜索即可 —— 默认 3 束让 GPT 自回归段慢约 3 倍，
+            # 对短句的质量差异可忽略（语料批量合成脚本同样用 1 束）
+            num_beams=1,
         )
         print("[mt] done -> " + args.out)
         flush_std()
@@ -2150,7 +2737,14 @@ pub async fn synthesize(
                 use std::io::BufRead;
                 let mut lines = Vec::new();
                 for line in std::io::BufReader::new(s).lines().map_while(Result::ok) {
-                    let _ = ev_err.send(SynthEvent::Log { line: line.clone() });
+                    // tqdm 进度条帧 → 专门的 Progress 事件（真实步数百分比），
+                    // 不进日志事件流（每 ~100ms 重绘一次会刷爆日志框）；
+                    // 落盘的 .log 仍保留完整帧（lines 原样收集）
+                    if let Some(percent) = tqdm_percent(&line) {
+                        let _ = ev_err.send(SynthEvent::Progress { percent });
+                    } else {
+                        let _ = ev_err.send(SynthEvent::Log { line: line.clone() });
+                    }
                     lines.push(line);
                 }
                 lines
@@ -2548,14 +3142,73 @@ mod tests {
         assert_eq!(
             wheel_url(
                 "https://mirrors.aliyun.com/pytorch-wheels/cu128/",
-                TORCH_WHEEL_FILE
+                "torch-2.8.0+cu128-cp310-cp310-win_amd64.whl"
             ),
             "https://mirrors.aliyun.com/pytorch-wheels/cu128/torch-2.8.0%2Bcu128-cp310-cp310-win_amd64.whl"
         );
-        // 体积文本与真实轮子大小对齐（实测：torch 3,461,427,674 B / torchaudio 4,672,929 B），
-        // 且能被前端 installLog.ts 的 `([\d.]+)[A-Za-z]+` 规则解析
+        // 体积文本与真实轮子大小对齐（实测：torch cu128 3,461,427,674 B /
+        // torchaudio cu128 4,672,929 B），且能被前端 installLog.ts 的
+        // `([\d.]+)[A-Za-z]+` 规则解析
         assert_eq!(human_size(3_461_427_674), "3.2GiB");
         assert_eq!(human_size(4_672_929), "4.5MiB");
+    }
+
+    #[test]
+    fn tqdm_frames_parse_into_progress_percent() {
+        // 夹具摘自真实合成日志（IndexTTS 自回归生成的 tqdm 帧）
+        assert_eq!(
+            tqdm_percent("  40%|████  | 10/25 [00:01<00:02, 6.65it/s]"),
+            Some(40.0)
+        );
+        assert_eq!(
+            tqdm_percent("100%|██████████| 25/25 [00:03<00:00, 6.96it/s]"),
+            Some(100.0)
+        );
+        assert_eq!(tqdm_percent("0%|          | 0/25 [00:00<?, ?it/s]"), Some(0.0));
+        // 非 tqdm 行不得误配（日志里大量普通行以数字/百分号开头或包含 %）
+        assert_eq!(tqdm_percent(">> starting inference..."), None);
+        assert_eq!(tqdm_percent("[mt] done -> x.wav"), None);
+        assert_eq!(tqdm_percent("42% of files copied"), None);
+        assert_eq!(tqdm_percent("semantic_codec weights restored cost:  5.1"), None);
+        assert_eq!(tqdm_percent(""), None);
+    }
+
+    #[test]
+    fn import_wheel_name_rules_match_device_variant() {
+        let gpu = TorchVariant::CudaWindows;
+        let cpu = TorchVariant::CpuWindows;
+        let mac = TorchVariant::MacosArm64;
+
+        // GPU 机器：必须 +cu128；CPU 轮子会被拒绝（防"显卡闲置"问题经导入复发）
+        assert_eq!(
+            validate_wheel_name("torch-2.8.0+cu128-cp310-cp310-win_amd64.whl", gpu).unwrap(),
+            "torch"
+        );
+        assert!(validate_wheel_name("torchaudio-2.8.0+cu128-cp310-cp310-win_amd64.whl", gpu).is_ok());
+        assert!(validate_wheel_name("torch-2.8.0+cpu-cp310-cp310-win_amd64.whl", gpu).is_err());
+        assert!(validate_wheel_name("torch-2.8.0-cp310-cp310-win_amd64.whl", gpu).is_err());
+
+        // 无 N 卡机器：CUDA 轮子拒收（装上也用不了）
+        assert_eq!(
+            validate_wheel_name("torch-2.8.0+cpu-cp310-cp310-win_amd64.whl", cpu).unwrap(),
+            "torch"
+        );
+        assert!(validate_wheel_name("torch-2.8.0+cu128-cp310-cp310-win_amd64.whl", cpu).is_err());
+
+        // Apple Silicon：macOS arm64 轮子（torchaudio 的 abi 标签是 cp310，不是 none）
+        assert_eq!(
+            validate_wheel_name("torch-2.8.0-cp310-none-macosx_11_0_arm64.whl", mac).unwrap(),
+            "torch"
+        );
+        assert!(validate_wheel_name("torchaudio-2.8.0-cp310-cp310-macosx_11_0_arm64.whl", mac).is_ok());
+        assert!(validate_wheel_name("torch-2.8.0+cu128-cp310-cp310-win_amd64.whl", mac).is_err());
+
+        // 版本 / Python 标签 / 命名规范
+        assert!(validate_wheel_name("torch-2.9.1-cp310-cp310-win_amd64.whl", cpu).is_err());
+        assert!(validate_wheel_name("torch-2.8.0-cp311-cp311-win_amd64.whl", cpu).is_err());
+        assert!(validate_wheel_name("numpy-1.26.0-cp310-cp310-win_amd64.whl", cpu).is_err());
+        assert!(validate_wheel_name("torch-2.8.0.tar.gz", cpu).is_err());
+        assert!(validate_wheel_name("torch-2.8.0-cp310-win_amd64.whl", cpu).is_err());
     }
 
     #[test]

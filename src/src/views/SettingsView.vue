@@ -30,6 +30,8 @@ import {
   Globe,
   Settings2,
   AlertTriangle,
+  PackageOpen,
+  ExternalLink,
   // Stethoscope, // 诊断功能已按需求关闭（2026-11-07）—— 恢复时连同下方「诊断」卡片一起取消注释
 } from "lucide-vue-next";
 import Card from "@/components/ui/Card.vue";
@@ -40,8 +42,8 @@ import Progress from "@/components/ui/Progress.vue";
 import Dialog from "@/components/ui/Dialog.vue";
 import LicenseBadge from "@/components/business/LicenseBadge.vue";
 import InstallTaskList from "@/components/business/InstallTaskList.vue";
-import { formatBytes, isTauri, type DownloadMirror, type MigrateReport } from "@/api";
-import { pickDirectory } from "@/api/dialog";
+import { formatBytes, isTauri, type DownloadMirror, type MigrateReport, torchImportRecommendation, importTorchWheels, openExternalUrl, type TorchImportRecommendation } from "@/api";
+import { pickDirectory, pickFiles } from "@/api/dialog";
 import { cn } from "@/lib/utils";
 
 /** 设置页（v3.0）
@@ -251,6 +253,68 @@ async function removeEnv(env: { id: string; label: string; engines: string[] }) 
   const shared = env.engines.length > 1 ? `（${env.engines.length} 个引擎共用该环境，均会回到未就绪）` : "";
   toast.success(`已删除「${env.label}」${shared}`);
 }
+
+// ── torch 轮子离线导入 ──
+// 第三方渠道（网盘/镜像/别的电脑）下载一次 → 多台设备导入 → 安装跳过 3.2GB 下载。
+// 推荐什么构建（CUDA/CPU/macOS）由后端按实际硬件评估，UI 只负责如实展示。
+const torchRec = ref<TorchImportRecommendation | null>(null);
+const importingTorch = ref(false);
+
+/** 导入分型的展示名（与 api 的 variant 标识对应） */
+const VARIANT_LABELS: Record<string, string> = {
+  "cuda128-windows": "GPU · CUDA 12.8",
+  "cpu-windows": "CPU 版",
+  "mps-macos": "macOS · MPS/CPU",
+  "cpu-linux": "Linux · PyPI",
+  "unsupported-macos-intel": "不可用（Intel Mac）",
+};
+
+async function refreshTorchRec() {
+  try {
+    torchRec.value = await torchImportRecommendation();
+  } catch {
+    torchRec.value = null; // 非桌面环境 / 后端异常：不渲染导入卡
+  }
+}
+
+async function importWheels() {
+  if (importingTorch.value) return;
+  const files = await pickFiles(["whl"], "选择 torch 轮子（.whl）");
+  if (!files.length) return;
+  importingTorch.value = true;
+  try {
+    const out = await importTorchWheels(files);
+    if (out.imported.length) toast.success(`已导入 ${out.imported.length} 个轮子`);
+    if (out.skipped.length) toast.info(`${out.skipped.length} 个轮子已存在，跳过复制`);
+    if (out.ready) {
+      toast.success("所需轮子已齐备 —— 下次安装将跳过 torch 下载");
+    } else if (out.missing.length) {
+      toast.warning(`还缺：${out.missing.join("、")}`);
+    }
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : String(err));
+  } finally {
+    importingTorch.value = false;
+    await refreshTorchRec();
+    await Promise.all([store.loadEngineEnvs(), store.loadEngineEnv()]);
+  }
+}
+
+/** 打开手动下载链接：Tauri webview 不响应 target="_blank"，必须交给系统浏览器 */
+async function openLink(url: string) {
+  if (isTauri()) {
+    try {
+      await openExternalUrl(url);
+      return;
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+      return;
+    }
+  }
+  window.open(url, "_blank", "noopener");
+}
+
+void refreshTorchRec();
 
 // ── 网络代理：配置已移入独立「代理」页，这里只做状态摘要 ──
 const router = useRouter();
@@ -674,6 +738,70 @@ function segClass(active: boolean) {
             </div>
           </div>
 
+          <!--
+            torch 轮子离线导入：第三方渠道（网盘/镜像/别的电脑）下载一次 → 多台设备导入。
+            推荐什么构建由后端按实际硬件评估（有 N 卡 → CUDA；无 → CPU；Apple Silicon → MPS；
+            Intel Mac → 如实评估为不可本地推理）。导入齐备后安装跳过对应下载。
+          -->
+          <div
+            v-if="torchRec"
+            class="space-y-2 rounded-[var(--radius-control)] border border-border bg-muted/40 px-2.5 py-2"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="text-xs text-muted-foreground">
+                torch 离线导入（第三方渠道下载一次、多台设备复用；导入齐备后安装跳过下载）
+              </div>
+              <Badge
+                v-if="torchRec.wheels.length"
+                :variant="torchRec.all_ready ? 'success' : 'outline'"
+              >
+                {{ torchRec.all_ready ? "轮子已齐备" : "未齐备" }}
+              </Badge>
+            </div>
+            <p class="text-2xs text-muted-foreground">
+              <strong>设备评估（{{ VARIANT_LABELS[torchRec.variant] ?? torchRec.variant }}）：</strong
+              >{{ torchRec.reason }}
+            </p>
+            <div
+              v-for="w in torchRec.wheels"
+              :key="w.file"
+              class="flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs"
+            >
+              <Badge :variant="w.present ? 'success' : 'warning'">
+                {{ w.present ? "已就绪" : "未导入" }}
+              </Badge>
+              <span class="font-mono text-foreground" :title="w.file">{{ w.file }}</span>
+              <span class="text-faint-foreground">{{ w.size_text }}</span>
+              <a
+                v-for="(u, i) in w.urls"
+                :key="u"
+                :href="u"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex items-center gap-0.5 text-primary hover:underline"
+                title="手动下载地址：下载后点下方「导入」"
+                @click.prevent="openLink(u)"
+              >
+                <ExternalLink class="size-3" />
+                {{ i === 0 ? "阿里云镜像" : "PyTorch 官方" }}
+              </a>
+            </div>
+            <div class="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                :disabled="importingTorch || torchRec.variant === 'unsupported-macos-intel'"
+                @click="importWheels"
+              >
+                <PackageOpen class="size-3.5" />
+                {{ importingTorch ? "导入中（复制大文件，请稍候）…" : "选择 .whl 文件导入" }}
+              </Button>
+              <span class="min-w-0 truncate text-2xs text-faint-foreground" :title="torchRec.import_dir">
+                导入目录：{{ torchRec.import_dir }}
+              </span>
+            </div>
+          </div>
+
           <div class="flex items-center gap-2">
             <Button
               v-if="!store.runtimeInstalling"
@@ -689,7 +817,7 @@ function segClass(active: boolean) {
             </Button>
             <span class="text-2xs text-faint-foreground">
               安装内容：uv + 自带 Python 3.10 + 官方 IndexTTS 源码与依赖（有 N 卡会装 CUDA 版
-              PyTorch，约 2.5GB；包缓存共用不重复下载）
+              PyTorch，约 3.2GB，也可在上方离线导入；包缓存共用不重复下载）
             </span>
           </div>
         </div>

@@ -308,6 +308,62 @@ fn cleanup_runtime_envs() -> Vec<String> {
     runtime::cleanup_orphan_envs()
 }
 
+/// torch 轮子导入推荐：按设备硬件评估该导入 CPU 还是 GPU（CUDA/MPS）构建，
+/// 给出所需轮子与镜像/官方下载地址（"第三方渠道下载一次、多台设备导入"）。
+#[tauri::command]
+fn torch_import_recommendation() -> runtime::TorchImportRecommendation {
+    runtime::torch_import_recommendation()
+}
+
+/// 导入第三方渠道下载的 torch 轮子（校验名称/平台/构建变体与 zip 结构 →
+/// 复制进缓存目录 → 登记清单）；所需轮子齐备后，安装流程跳过对应下载。
+#[tauri::command]
+async fn import_torch_wheels(files: Vec<String>) -> Result<runtime::TorchImportOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || runtime::import_torch_wheels(&files))
+        .await
+        .map_err(|e| format!("导入任务异常：{e}"))?
+}
+
+/// 用系统默认浏览器打开外部链接。
+///
+/// Tauri 的 webview **不会响应 `target="_blank"`**（点击无反应、也不报错），
+/// 外链必须显式交给系统打开。仅放行 http/https —— 本命令等价于"执行一个
+/// 带 URL 参数的系统调用"，放行任意字符串等于开放任意协议处理器。
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(format!("仅允许打开 http(s) 链接：{url}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // `start` 的第一个引号参数是窗口标题占位；URL 放在第二个参数里，
+        // 避免 `&` 等字符被 cmd 二次解析
+        std::process::Command::new("cmd")
+            .args(["/c", "start", "", &url])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW：不闪黑框
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败：{e}"))?;
+        Ok(())
+    }
+}
+
 /// 安装某引擎所需的运行环境：下载 uv → Python → 环境 → 推理依赖。
 /// 依赖集合相同的引擎会复用同一个环境，已有包缓存不会重复下载。
 #[tauri::command]
@@ -582,6 +638,9 @@ pub fn run() {
             list_engine_envs,
             remove_engine_env,
             cleanup_runtime_envs,
+            torch_import_recommendation,
+            import_torch_wheels,
+            open_external_url,
             install_engine_env,
             cancel_engine_env_install,
             synthesize_tts,
