@@ -69,15 +69,25 @@ def main():
     tts = IndexTTS2(cfg_path=cfg, model_dir=a.model_dir, use_bf16=True)
     os.makedirs(os.path.dirname(spec["out_wavs"][0]), exist_ok=True)
     for i, (text, out) in enumerate(zip(spec["texts"], spec["out_wavs"])):
+        # **原子写**：先写 .part，成功后 os.replace 改名 —— 进程被杀/断电不会把
+        # 半截 wav 留在正式名字下（残缺语料曾一路溜进微调数据集才报错）
+        # 临时名保留 .wav 扩展名：torchaudio 按扩展名识别格式，".part" 会报 Unsupported format
+        tmp = out + ".part.wav"
         try:
             tts.infer(spk_audio_prompt=a.ref, text=text, lang="zh",
-                      output_path=out, verbose=False,
+                      output_path=tmp, verbose=False,
                       # 语料生成不需要束搜索：num_beams=1 比默认 3 快约 3 倍，
                       # 对训练数据质量影响很小（训练看的是音色，不是逐字最优）
                       num_beams=1, do_sample=True,
                       max_text_tokens_per_segment=400)
+            os.replace(tmp, out)
             print(json.dumps({"i": i, "ok": True}, ensure_ascii=False), flush=True)
         except Exception as e:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
             print(json.dumps({"i": i, "ok": False, "error": str(e)}, ensure_ascii=False), flush=True)
 
 if __name__ == "__main__":
@@ -152,11 +162,16 @@ class IndexTtsSource(CorpusSource):
         super().__init__(cfg)
         # 未显式配置时，按项目约定的数据目录自动发现已经下载好的运行时与权重
         data = Path(cfg.get("data_dir") or ".")
-        # 优先用户显式配置 → 常见 GPU python → 项目 venv（后者可能是 CPU 版 torch）
+        # 候选顺序：用户显式配置 → **应用自建 venv** → 系统 Python → PATH。
+        # venv 必须排在系统 Python 前面：它的 torch/torchaudio 由应用按官方规格
+        # 装好并验证过（cu128 + torchaudio 2.8）；系统 Python 的 torchaudio 版本
+        # 不可控 —— 实测 torchaudio>=2.9 走 TorchCodec，DLL 缺失时每句合成必失败
+        # （2026-11-07 回归实测：C:/Python312 全部句子报 libtorchcodec_image.dll）。
         explicit = cfg.get("python")
         candidates = []
         if explicit:
             candidates.append(explicit)
+        candidates.append(str(data / "runtimes/envs/pytorch-tts-py310/Scripts/python.exe"))
         import shutil as _sh
         for c in (r"C:/Python312/python.exe", r"C:/Python311/python.exe",
                   r"C:/Python310/python.exe"):
@@ -165,7 +180,6 @@ class IndexTtsSource(CorpusSource):
             w = _sh.which(n)
             if w:
                 candidates.append(w)
-        candidates.append(str(data / "runtimes/envs/pytorch-tts-py310/Scripts/python.exe"))
         self.python = None
         for c in candidates:
             if not c or not Path(c).is_file():
@@ -273,28 +287,67 @@ class IndexTtsSource(CorpusSource):
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, encoding="utf-8", errors="replace", env=env,
                              creationflags=creationflags)
-        produced = []
+
+        total = max(1, len(texts))
+        produced: list[str] = []
+        failures = 0
+        cur_idx = 0       # 正在合成的句子下标（0 基）
+        cur_pct = 0       # 当前句的 tqdm 百分比（0~100）
         assert p.stdout is not None
-        for line in p.stdout:
-            line = line.strip()
-            if not line.startswith("{"):
-                log("debug", f"[IndexTTS] {line[:200]}")
+
+        # 批量子进程把 tqdm 进度条（stderr）合并进了 stdout，且 tqdm 用 **\r** 分帧
+        # （只在句末补 \n）——按行迭代会让整句的帧黏成一条巨行、进度失去实时性。
+        # 这里按 \r / \n 双分隔符逐帧读取：JSON 行照旧解析，tqdm 帧实时折算成
+        # 「整体进度 =（已完成句数 + 本句百分比）/ 总句数」。
+        buf = ""
+        while True:
+            ch = p.stdout.read(1)
+            if not ch:
+                break
+            if ch not in "\r\n":
+                buf += ch
                 continue
-            try:
-                ev = json.loads(line)
-            except Exception:
+            line = buf.strip()
+            buf = ""
+            if not line:
                 continue
-            if ev.get("ok"):
-                produced.append(out_wavs[ev["i"]])
+            if line.startswith("{"):
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                i = int(ev.get("i", cur_idx))
+                cur_idx = i + 1
+                cur_pct = 0
+                if ev.get("ok"):
+                    produced.append(out_wavs[i])
+                    progress_fn(len(produced), total,
+                                f"语料合成 {len(produced)}/{total} 句 · 失败 {failures}")
+                else:
+                    failures += 1
+                    log("warn", f"IndexTTS 第 {i + 1} 句失败：{str(ev.get('error'))[:160]}")
+                    progress_fn(len(produced), total,
+                                f"语料合成 {len(produced)}/{total} 句 · 第 {i + 1} 句失败")
             else:
-                log("warn", f"IndexTTS 第 {ev.get('i')} 句失败：{str(ev.get('error'))[:160]}")
-            progress_fn(len(produced) + 1, len(texts), f"IndexTTS 语料合成 {ev.get('i', 0)+1}/{len(texts)}")
+                # tqdm 帧：取帧内最后一个百分比（句末整行可能黏多帧）
+                import re as _re
+                matches = _re.findall(r"(\d{1,3})%\|", line)
+                if matches:
+                    cur_pct = int(matches[-1])
+                    overall = 100.0 * (len(produced) + cur_pct / 100.0) / total
+                    progress_fn(len(produced), total,
+                                f"语料合成 第 {cur_idx + 1}/{total} 句 · 本句 {cur_pct}%",
+                                percent=overall)
         p.wait()
         if p.returncode != 0:
             raise RuntimeError(f"IndexTTS 批量合成退出码 {p.returncode}")
+        # 产物校验：只有**存在且非空**的 wav 才算数（防残缺文件溜进数据集）
+        valid = [w for w in produced if Path(w).is_file() and Path(w).stat().st_size > 44]
+        if len(valid) != len(produced):
+            log("warn", f"IndexTTS 有 {len(produced) - len(valid)} 个产物文件缺失/为空，已剔除")
         self._last_pairs = [(w, texts[int(Path(w).stem.split("-")[-1])] if texts else "")
-                            for w in produced if Path(w).stem.split("-")[-1].isdigit()]
-        return produced
+                            for w in valid if Path(w).stem.split("-")[-1].isdigit()]
+        return valid
 
     def generate_pairs(self, texts, ref_audio, out_dir, progress_fn):
         paths = self.generate(texts, ref_audio, out_dir, progress_fn)

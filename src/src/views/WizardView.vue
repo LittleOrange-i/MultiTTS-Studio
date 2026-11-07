@@ -284,6 +284,11 @@ onMounted(async () => {
 onUnmounted(() => {
   unlistenDrop?.();
   revokeAudioUrl();
+  // 转译是小时级长任务：离开向导页即取消，别让后台空转占 GPU
+  if (building.value) {
+    void cancelVoiceBuild(buildTaskId);
+  }
+  if (buildTimer) clearInterval(buildTimer);
 });
 
 // ══════════ Step 2 · 试听预览 ══════════
@@ -355,6 +360,17 @@ const synthElapsedText = computed(() => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 });
 
+/** 结束后的实际耗时段（成功/取消都保留 —— 读秒随 synthesizing 卸载，
+ *  但"这次花了多久"是用户关心的结果信息，不能一起消失） */
+const synthFinalText = ref("");
+
+/** 毫秒 → 与读秒同口径的人话（<60s 显示 42.3 秒，否则 1:23） */
+function formatElapsedMs(ms: number): string {
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} 秒`;
+  const s = Math.round(ms / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
 /** 阶段状态：从最近的日志行推断（权重加载 / 推理 / 保存） */
 const synthPhase = computed(() => {
   const lines = synthLogs.value;
@@ -410,6 +426,7 @@ async function runSynth() {
   synthDevice.value = null;
   synthElapsed.value = 0;
   synthProgress.value = 0;
+  synthFinalText.value = "";
   synthTimer = setInterval(() => {
     synthElapsed.value += 1;
   }, 1000);
@@ -436,15 +453,18 @@ async function runSynth() {
     });
     if (!res) throw new Error("合成未返回结果");
     synthOutPath.value = res.out_path;
+    // 后端计时（子进程启动到退出）是权威值：本地读秒跨 await 有累积偏差
+    synthFinalText.value = `本次合成耗时 ${formatElapsedMs(res.elapsed_ms)}`;
     const bytes = await fetchDataFileBytes(res.out_path);
     const blob = new Blob([new Uint8Array(bytes)], { type: "audio/wav" });
     if (audioUrl.value) URL.revokeObjectURL(audioUrl.value);
     audioUrl.value = URL.createObjectURL(blob);
-    toast.success(`试听合成完成，耗时 ${(res.elapsed_ms / 1000).toFixed(1)} 秒`);
+    toast.success(`试听合成完成，耗时 ${formatElapsedMs(res.elapsed_ms)}`);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes("已取消")) {
       synthCancelled.value = true;
+      synthFinalText.value = `已取消（用时 ${synthElapsedText.value}）`;
       synthError.value = "";
     } else {
       synthError.value = msg;
@@ -597,10 +617,30 @@ const buildMode = ref<VoiceBuildMode>("finetune");
 /** 转译档位：影响微调轮数（时间与质量的取舍，全部如实标注预估耗时） */
 type BuildTier = "fast" | "standard" | "quality";
 const buildTier = ref<BuildTier>("standard");
-const TIERS: Record<BuildTier, { epochs: number; hint: string }> = {
-  fast: { epochs: 3, hint: "快速验证 · 约 20~40 分钟 · 音色初步成形" },
-  standard: { epochs: 12, hint: "标准转译 · 约 1~2 小时 · 日常使用推荐" },
-  quality: { epochs: 40, hint: "高质量 · 约 4~6 小时 · 音区与相似度最接近" },
+// 预估按设备分档：GPU 实测标准档全程 6 分 36 秒（30 句语料 + 12 epochs），
+// 旧的"1~2 小时"是 CPU 时代的数据 —— 估算必须跟设备走，否则就是误导
+const TIERS: Record<BuildTier, { epochs: number; hint: { gpu: string; cpu: string } }> = {
+  fast: {
+    epochs: 3,
+    hint: {
+      gpu: "快速验证 · 约 3~8 分钟 · 音色初步成形",
+      cpu: "快速验证 · 约 20~40 分钟 · 音色初步成形",
+    },
+  },
+  standard: {
+    epochs: 12,
+    hint: {
+      gpu: "标准转译 · 约 10~30 分钟 · 日常使用推荐",
+      cpu: "标准转译 · 约 1~2 小时 · 日常使用推荐",
+    },
+  },
+  quality: {
+    epochs: 40,
+    hint: {
+      gpu: "高质量 · 约 15~40 分钟 · 音区与相似度最接近",
+      cpu: "高质量 · 约 4~6 小时 · 音区与相似度最接近",
+    },
+  },
 };
 const sourceOptions = ref<VoiceSourceOption[]>([]);
 const engineProbe = ref<VoiceEngineProbe | null>(null);
@@ -609,6 +649,17 @@ const buildPercent = ref(0);
 const buildStage = ref("");
 const buildMessage = ref("");
 const buildError = ref("");
+/** 转译读秒（1~2 小时的长任务必须有"活着"信号）与结束后的实际耗时 */
+const buildElapsed = ref(0);
+let buildTimer: ReturnType<typeof setInterval> | null = null;
+const buildFinalText = ref("");
+
+const buildElapsedText = computed(() => {
+  const s = buildElapsed.value;
+  return `${Math.floor(s / 3600) > 0 ? `${Math.floor(s / 3600)}:` : ""}${String(
+    Math.floor(s / 60) % 60,
+  ).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+});
 const buildResult = ref<BuildResult | null>(null);
 const buildTaskId = `voice-${Date.now()}`;
 const showManualDir = ref(false);
@@ -677,6 +728,11 @@ async function startBuild(): Promise<boolean> {
   buildStage.value = "准备中";
   buildMessage.value = "";
   buildResult.value = null;
+  buildFinalText.value = "";
+  buildElapsed.value = 0;
+  buildTimer = setInterval(() => {
+    buildElapsed.value += 1;
+  }, 1000);
   try {
     const source: { kind: VoiceSourceKind; [k: string]: unknown } = {
       kind: MODEL_SOURCE_KINDS[platform.value],
@@ -715,6 +771,7 @@ async function startBuild(): Promise<boolean> {
     buildResult.value = res;
     modelDir.value = res.model_dir;
     buildPercent.value = 100;
+    buildFinalText.value = `本次转译耗时 ${buildElapsedText.value}`;
     await runPrecheck();
     // 如实提示：质量不达标时不能让用户以为"转译成功"
     if (!verdictOk(res.verdict)) {
@@ -725,8 +782,13 @@ async function startBuild(): Promise<boolean> {
     return true;
   } catch (err) {
     buildError.value = err instanceof Error ? err.message : String(err);
+    buildFinalText.value = `转译未完成（用时 ${buildElapsedText.value}）`;
     return false;
   } finally {
+    if (buildTimer) {
+      clearInterval(buildTimer);
+      buildTimer = null;
+    }
     building.value = false;
   }
 }
@@ -1219,6 +1281,10 @@ void loadEngineCode();
                     <span class="font-mono text-foreground">{{ synthElapsedText }}</span>
                     <span>{{ synthStatusText }}</span>
                   </span>
+                  <!-- 结束后保留实际耗时（成功=后端权威计时；取消=本地读秒） -->
+                  <span v-else-if="synthFinalText" class="text-2xs text-muted-foreground">
+                    {{ synthFinalText }}
+                  </span>
                   <span v-else class="text-2xs text-muted-foreground">
                     首次合成要加载模型（约 10~60 秒）
                   </span>
@@ -1491,22 +1557,31 @@ void loadEngineCode();
                       buildTier === key ? 'border-primary bg-primary/10 text-primary' : 'border-border text-muted-foreground')"
                     @click="buildTier = key as BuildTier"
                   >
-                    {{ t.hint.split(" · ")[0] }}
+                    {{ t.hint[hasNvidiaGpu ? "gpu" : "cpu"].split(" · ")[0] }}
                   </button>
                 </div>
                 <p class="text-2xs text-faint-foreground">
-                  {{ TIERS[buildTier].hint }} —— 微调轮数越多音色越准；语料由
-                  {{ meta?.name }} 按内置语料文本合成（首次约 20 句）。
+                  {{ TIERS[buildTier].hint[hasNvidiaGpu ? "gpu" : "cpu"] }} ——
+                  微调轮数越多音色越准；语料由 {{ meta?.name }} 按内置语料文本合成
+                  （固定 30 句，短句优先，GPU 上约 5 分钟合成完毕）。
                 </p>
               </div>
 
               <div v-if="building" class="space-y-1.5">
                 <Progress :model-value="buildPercent" status="running" />
-                <div class="flex items-center justify-between text-2xs text-faint-foreground">
-                  <span class="truncate">{{ buildStage }} · {{ buildMessage }}</span>
-                  <span class="tnum shrink-0">{{ buildPercent.toFixed(0) }}%</span>
+                <div class="flex items-center justify-between gap-2 text-2xs text-faint-foreground">
+                  <span class="truncate">
+                    {{ buildStage }} · {{ buildMessage || "准备中…" }}
+                  </span>
+                  <span class="tnum shrink-0">
+                    已用时 {{ buildElapsedText }} · {{ buildPercent.toFixed(0) }}%
+                  </span>
                 </div>
               </div>
+              <!-- 结束后保留实际耗时（1~2 小时的任务，"花了多久"是结果信息） -->
+              <p v-else-if="buildFinalText" class="text-2xs text-muted-foreground">
+                {{ buildFinalText }}
+              </p>
 
               <p v-if="buildError" class="text-2xs text-destructive">{{ buildError }}</p>
 
@@ -1543,6 +1618,11 @@ void loadEngineCode();
                 <div class="text-2xs text-muted-foreground">
                   说话人 sid={{ buildResult.speaker_id }} / 共 {{ buildResult.n_speakers }} 个 ·
                   {{ buildResult.sample_rate }} Hz · 耗时 {{ buildResult.seconds.toFixed(0) }}s
+                </div>
+                <div class="text-2xs text-faint-foreground">
+                  说话人位说明：底模（AISHELL-3）自带 {{ buildResult.n_speakers - 1 }} 位说话人，
+                  由其训练集决定、固定不可增；你的音色是微调追加的第
+                  {{ buildResult.n_speakers }} 位（sid={{ buildResult.speaker_id }}）。
                 </div>
 
                 <!-- 音区诊断：解释"为什么还不够像" -->
@@ -1582,6 +1662,16 @@ void loadEngineCode();
                 </Button>
                 <Button size="sm" variant="text" @click="loadVoiceEngine">
                   <RefreshCw class="size-3.5" /> 刷新环境
+                </Button>
+                <Button
+                  v-if="buildResult && !verdictOk(buildResult.verdict) && buildTier !== 'quality'"
+                  size="sm"
+                  variant="outline"
+                  :disabled="building"
+                  title="轮数 40：用更充分的训练对齐音区与相似度"
+                  @click="buildTier = 'quality'; startBuild()"
+                >
+                  <RefreshCw class="size-3.5" /> 用高质量档重转（40 轮）
                 </Button>
               </div>
             </Card>

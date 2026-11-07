@@ -162,19 +162,28 @@ def pitch_report(ref_f0: float, model_f0: float, candidates: list[float]) -> dic
     hi = max(candidates) if candidates else model_f0
     gap = semitones(model_f0, ref_f0) if model_f0 > 0 and ref_f0 > 0 else 0.0
     reachable = 0.0 <= gap <= 2.0
+    # 能力可达（参考音区落在底模说话人范围）≠ 本次实现（合成落点对准参考）。
+    # 混为一谈会出现自相矛盾的裁定：范围 252~401Hz 明明覆盖参考 364Hz，
+    # 却说"底模无法表达该音区" —— 实际是训练不足，落点没到位。
+    in_range = (lo <= ref_f0 <= hi) if candidates else False
+    if reachable:
+        verdict = "音区匹配"
+    elif not in_range and gap > 0:
+        verdict = (f"参考音频比底模能发出的最高音还高约 {gap:.1f} 个半音，"
+                   "底模无法表达该音区 —— 建议换音区更接近的参考音频")
+    elif not in_range:
+        verdict = (f"参考音频音区低于底模范围（{lo:.0f}~{hi:.0f}Hz）—— "
+                   "建议换音区更接近的参考音频")
+    else:
+        verdict = (f"底模范围（{lo:.0f}~{hi:.0f}Hz）覆盖参考音区，"
+                   f"但本次合成落在 {model_f0:.0f}Hz（差 {gap:.1f} 半音）—— "
+                   "属训练不足，提高转译档位/轮数可继续对齐")
     return {
         "reference_f0": round(ref_f0, 1),
         "model_best_f0": round(model_f0, 1),
         "model_range": [round(lo, 1), round(hi, 1)],
         "gap_semitones": round(gap, 2),
+        "in_range": in_range,
         "reachable": reachable,
-        "verdict": (
-            "音区匹配" if reachable
-            else (
-                f"参考音频比底模能发出的最高音还高约 {gap:.1f} 个半音，"
-                "底模无法表达该音区 —— 听起来会明显不像"
-                if gap > 0
-                else "参考音频音区低于底模范围"
-            )
-        ),
+        "verdict": verdict,
     }

@@ -698,6 +698,59 @@ fn probe_model_dir(dir: &Path) -> ModelProbe {
 /// 校验一个**离线包目录**（已解包的形态：config.yaml + 模型目录）。
 ///
 /// `package_dir` 下应有：`config.yaml`，以及若干模型目录（`voice/<code>/` 或 `<code>/`）。
+/// 校验**转译输出目录**（向导 Step ② 的对象：`model.onnx` + 元数据）。
+///
+/// 它**不是**离线包根目录 —— config.yaml 由「生成离线包」时自动生成，
+/// 在这里要求它属于规则误用（2026-11-07 用户实测：对转译目录跑包级校验，
+/// 出现"缺少 config.yaml / 没有可校验的模型目录"两条吓人但不成立的误报）。
+pub fn validate_model_dir(dir: &Path) -> ValidationReport {
+    let mut items: Vec<CheckItem> = Vec::new();
+    let onnx = dir.join("model.onnx");
+    match std::fs::metadata(&onnx) {
+        Ok(m) if m.len() > 1024 => items.push(CheckItem {
+            id: "model.onnx".into(),
+            severity: Severity::Error,
+            message: format!("model.onnx 存在（{:.1} MiB）", m.len() as f64 / 1048576.0),
+            passed: true,
+        }),
+        Ok(m) => items.push(CheckItem {
+            id: "model.onnx".into(),
+            severity: Severity::Error,
+            message: format!("model.onnx 只有 {} 字节 —— 导出可能不完整，请重新转译", m.len()),
+            passed: false,
+        }),
+        Err(_) => items.push(CheckItem {
+            id: "model.onnx".into(),
+            severity: Severity::Error,
+            message: "缺少 model.onnx（转译尚未完成，或目录不是转译输出目录）".into(),
+            passed: false,
+        }),
+    }
+    let meta = dir.join("meta.json");
+    match std::fs::metadata(&meta) {
+        Ok(m) if m.len() > 0 => items.push(CheckItem {
+            id: "meta.json".into(),
+            severity: Severity::Error,
+            message: "meta.json 存在（音色元数据）".into(),
+            passed: true,
+        }),
+        _ => items.push(CheckItem {
+            id: "meta.json".into(),
+            severity: Severity::Warning,
+            message: "缺少 meta.json（音色元数据）—— 打包时会尝试从转译记录恢复".into(),
+            passed: false,
+        }),
+    }
+    items.push(CheckItem {
+        id: "layout.note".into(),
+        severity: Severity::Warning,
+        message: "这是转译模型目录：config.yaml 由「生成离线包」时自动生成，无需在此出现".into(),
+        passed: true,
+    });
+    let ok = items.iter().all(|i| i.passed);
+    ValidationReport { items, ok, model_dirs: Vec::new() }
+}
+
 pub fn validate_package_dir(package_dir: &Path, engine_code: &str) -> ValidationReport {
     let mut items: Vec<CheckItem> = Vec::new();
     let mut model_dirs: Vec<String> = Vec::new();

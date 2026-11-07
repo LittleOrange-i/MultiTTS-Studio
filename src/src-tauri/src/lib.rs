@@ -511,6 +511,11 @@ async fn import_offline_package(input: String) -> Result<packager::ImportReport,
 }
 
 /// 校验一个离线包（zip 或目录），只读不写 —— 供 UI 在导出前预检。
+///
+/// 目录入参**自动识别形态**：有 config.yaml = 离线包根目录（包级规则）；
+/// 没有 = 转译输出目录（模型目录规则）—— 转译目录本来就没有 config.yaml
+/// （打包时才生成），按包级规则校验会产出"缺少 config.yaml"的误报
+/// （2026-11-07 用户实测）。
 #[tauri::command]
 async fn validate_offline_package(
     input: String,
@@ -520,8 +525,10 @@ async fn validate_offline_package(
         let p = std::path::PathBuf::from(&input);
         if p.is_file() {
             packager::validate_package_zip(&p)
-        } else {
+        } else if p.join("config.yaml").is_file() {
             Ok(packager::validate_package_dir(&p, &engine_code))
+        } else {
+            Ok(packager::validate_model_dir(&p))
         }
     })
     .await

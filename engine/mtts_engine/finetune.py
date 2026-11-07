@@ -234,6 +234,10 @@ def finetune(
     epochs: int = 12,
     batch_size: int = 4,
     lr: float = 2e-4,
+    init_from_sid: int | None = None,
+    target_f0: float = 0.0,
+    resume_g_pth: str | None = None,
+    probe_ids: list[int] | None = None,
     device: str = "auto",
     freeze_text_encoder: bool = True,
 ) -> dict:
@@ -274,11 +278,20 @@ def finetune(
         **hps.model,
     ).to(dev)
 
-    ck = torch.load(str(g_pth), map_location="cpu", weights_only=False)
+    # resume_g_pth：上一轮微调权重（交付态复验不达标时自动续训用），
+    # 其 emb_g 已扩展到 n_new —— 下面的扩展逻辑对它幂等
+    ck = torch.load(str(resume_g_pth or g_pth), map_location="cpu", weights_only=False)
     sd = ck.get("model", ck)
     old_emb = sd["emb_g.weight"]
     if old_emb.shape[0] < n_new:
-        pad = old_emb[:1].repeat(n_new - old_emb.shape[0], 1)
+        # 新增行用**声纹最接近的底模说话人**热启动：起点音区/音色越近，
+        # 小数据微调收敛越快（此前固定克隆第 0 位，起点 F0 与目标差半个八度）
+        if init_from_sid is not None and 0 <= init_from_sid < old_emb.shape[0]:
+            src_row = old_emb[init_from_sid: init_from_sid + 1]
+            log("info", f"新说话人嵌入以底模 sid={init_from_sid} 热启动")
+        else:
+            src_row = old_emb[:1]
+        pad = src_row.repeat(n_new - old_emb.shape[0], 1)
         sd["emb_g.weight"] = torch.cat([old_emb, pad], dim=0)
     net_g.load_state_dict(sd, strict=False)
     log("info", f"已加载预训练权重，说话人 {n_old} → {n_new}（新增 sid={new_sid}）")
@@ -288,10 +301,17 @@ def finetune(
         for name, p in net_g.named_parameters():
             if name.startswith("enc_p."):
                 p.requires_grad = False
-    trainable = [p for p in net_g.parameters() if p.requires_grad]
+    emb_params = [net_g.emb_g.weight]
+    other_params = [p for n, p in net_g.named_parameters()
+                    if p.requires_grad and n != "emb_g.weight"]
+    trainable = emb_params + other_params
     log("info", f"可训练参数：{sum(p.numel() for p in trainable)/1e6:.1f}M / "
-                f"总 {sum(p.numel() for p in net_g.parameters())/1e6:.1f}M")
-    opt = torch.optim.AdamW(trainable, lr=lr, betas=tuple(hps.train.betas), eps=hps.train.eps)
+                f"总 {sum(p.numel() for p in net_g.parameters())/1e6:.1f}M"
+                f"（emb_g lr={lr * 3:.1e}，其余 lr={lr:.1e}）")
+    opt = torch.optim.AdamW(
+        [{"params": emb_params, "lr": lr * 3.0}, {"params": other_params, "lr": lr}],
+        betas=tuple(hps.train.betas), eps=hps.train.eps,
+    )
 
     class Corpus(Dataset):
         def __init__(self, list_path: str):
@@ -352,9 +372,48 @@ def finetune(
     dl = DataLoader(ds, batch_size=batch_size, shuffle=True, collate_fn=collate, drop_last=False)
     net_g.train()
 
+    # 音区探针：每训练几轮就用新 sid 真实合成一句、量 F0 与参考的半音差
+    # （提前收敛 / 自动延长的判定依据）。探针音素用 filelist 第一条（真实语料）。
+    from .metrics import f0_median as _f0_median, semitones as _semitones
+    c_kl = float(getattr(hps.train, "c_kl", 1.0)) or 1.0
+    # 探针必须与交付态复验**同源**：同一句校准文本、同样的确定性采样
+    # （noise_scale=0）。此前探针用随机采样 + 语料句，训练内 2.08 半音
+    # 而 ONNX 交付态 6.28 —— 判定不同源，"提前收敛"就是自欺。
+    _ids = list(probe_ids) if probe_ids else list(ds.items[0][2])
+    _probe_x = torch.LongTensor([_ids])
+    _probe_len = torch.LongTensor([len(_ids)])
+    _probe_sid = torch.LongTensor([new_sid])
+
+    @torch.no_grad()
+    def _probe_gap() -> float:
+        """按交付态口径合成一句新 sid 语音，返回与参考 F0 的半音差。"""
+        was_training = net_g.training
+        net_g.eval()
+        try:
+            out = net_g.infer(_probe_x.to(dev), _probe_len.to(dev),
+                              sid=_probe_sid.to(dev),
+                              noise_scale=0.0, length_scale=1.0, noise_scale_w=0.0)
+            o = out[0] if isinstance(out, tuple) else out
+            f0 = _f0_median(o.squeeze(0).cpu().numpy(), hps.data.sampling_rate)
+            if f0 <= 0 or target_f0 <= 0:
+                return 0.0
+            return abs(_semitones(f0, target_f0))
+        finally:
+            if was_training:
+                net_g.train()
+
     t0 = time.time()
     losses = []
-    for ep in range(epochs):
+    max_epochs = max(epochs, epochs * 2)
+    probe_every = max(3, epochs // 4)
+    final_gap: float | None = None
+    extended = False
+    ep = 0
+    # best-checkpoint：按探针 gap 保存最优权重（训练震荡时防止"越练越差"
+    # 还把最差状态交付出去 —— 实测 ep24 差 2.08，延长到 ep48 反而 5.92）
+    best = {"gap": None, "ep": 0, "state": None}
+    while ep < max_epochs:
+        ep += 1
         run = 0.0
         nb = 0
         for batch in dl:
@@ -405,8 +464,25 @@ def finetune(
             loss_mel = torch.abs(mel_o[..., :n] - mel_y[..., :n]).mean() * hps.train.c_mel
             # 时长损失：让 dp 学会目标音色的语速
             loss_dur = torch.sum(l_length.float())
-            loss_kl = torch.mean(logs_q - logs_p) * hps.train.c_kl * 0.0  # 本轮按 mel+dur 训练
-            loss = loss_mel + loss_dur * 1e-4
+            # ⚠️ 关键修复：KL 曾被硬性清零（×0.0）—— 推理时音高来自先验通路
+            # （flow/dp/dec 均以说话人嵌入 g 为条件），KL 是训练该通路对齐目标
+            # 音色的唯一梯度来源；清零后 emb_g 新行学不到音区，合成 F0 钉在
+            # 热启动说话人附近（实测 40 epochs 仍差 6.7 半音）。
+            # 且不能用官方 VITS 的截断代理式 Σ(logs_q−logs_p)：它**缺均值对齐项
+            # 且无下界**，小数据微调被"先验变宽"无限制利用（实测 6 个 epoch
+            # loss 从 -3k 冲到 -64 万）。这里用对角高斯闭式真 KL —— 均值对齐
+            # 正是音区/韵律学习的关键；logs 钳制防 exp 溢出，y_mask 掩掉 padding。
+            _lp = torch.clamp(logs_p, -8.0, 8.0)
+            _lq = torch.clamp(logs_q, -8.0, 8.0)
+            kl_elem = (
+                _lp - _lq
+                + 0.5 * (torch.exp(2 * _lq) + (m_q - m_p) ** 2) * torch.exp(-2 * _lp)
+                - 0.5
+            )
+            # 个别帧的均差×窄先验会把元素推到 1e6 级、主导整个 batch —— 限幅保梯度方向
+            kl_elem = torch.clamp(kl_elem, max=100.0)
+            loss_kl = torch.sum(kl_elem * y_mask) * c_kl
+            loss = loss_mel + loss_dur * 1e-4 + loss_kl
 
             opt.zero_grad()
             loss.backward()
@@ -416,19 +492,46 @@ def finetune(
             nb += 1
         avg = run / max(1, nb)
         losses.append(round(avg, 4))
-        progress(ep + 1, epochs, f"微调 epoch {ep+1}/{epochs}  loss={avg:.4f}")
-        log("info", f"epoch {ep+1}/{epochs}  loss={avg:.4f}  用时 {time.time()-t0:.0f}s")
+        progress(ep, max_epochs,
+                 f"微调 epoch {ep}/{max_epochs}（目标 {epochs}，音区达标即止）  loss={avg:.4f}")
+        log("info", f"epoch {ep}/{max_epochs}  loss={avg:.4f}  用时 {time.time()-t0:.0f}s")
+        # 音区探针：达标提前收敛；到目标轮数仍不达标则自动延长一次（用轮数补数据）
+        if target_f0 > 0 and (ep % probe_every == 0 or ep == epochs):
+            final_gap = _probe_gap()
+            log("info", f"音区探针：合成 F0 与参考差 {final_gap:.2f} 半音（参考 {target_f0:.0f}Hz）")
+            if best["gap"] is None or final_gap < best["gap"]:
+                best = {"gap": final_gap, "ep": ep,
+                        "state": {k: v.detach().cpu().clone()
+                                  for k, v in net_g.state_dict().items()}}
+            if final_gap <= 2.0:
+                log("info", f"音区达标（差 {final_gap:.2f} 半音），epoch {ep} 提前收敛")
+                break
+            if ep == epochs and not extended:
+                extended = True
+                log("warn", f"{epochs} 轮后音区缺口仍有 {final_gap:.2f} 半音："
+                            f"自动延长训练到 {max_epochs} 轮（数据少时用轮数补）")
+            elif extended and ep > epochs and best["gap"] is not None                     and final_gap > best["gap"] + 1.0:
+                log("warn", f"延长训练后探针劣化（{final_gap:.2f} vs 最优 "
+                            f"{best['gap']:.2f}）：早停，恢复最优权重")
+                break
 
+    # 恢复音区最优权重再落盘（best-checkpoint 早停保护）
+    if best["state"] is not None and best["ep"] != ep:
+        net_g.load_state_dict({k: v.to(dev) for k, v in best["state"].items()})
+        final_gap = best["gap"]
+        log("info", f"已恢复音区最优权重（epoch {best['ep']}，差 {best['gap']:.2f} 半音）")
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     g_path = out / f"G_{Path(g_pth).stem}_ft.pth"
-    torch.save({"model": net_g.state_dict(), "iteration": epochs, "learning_rate": lr}, str(g_path))
-    log("info", f"微调权重已保存：{g_path}")
+    torch.save({"model": net_g.state_dict(), "iteration": ep, "learning_rate": lr}, str(g_path))
+    log("info", f"微调权重已保存：{g_path}（实际 {ep} 轮）")
     return {
         "g_pth": str(g_path),
         "n_speakers": n_new,
         "new_sid": new_sid,
-        "epochs": epochs,
+        "epochs": ep,
+        "gap_semitones": final_gap,
+        "extended": extended,
         "losses": losses,
         "device": dev,
         "seconds": round(time.time() - t0, 1),
@@ -480,6 +583,7 @@ def export_full_onnx(
         **hps.model,
     ).eval()
 
+    # 这里加载的就是调用方指定的 g_pth（闭环续训时已是最新微调权重）
     ck = torch.load(str(g_pth), map_location="cpu", weights_only=False)
     sd = ck.get("model", ck)
     missing, unexpected = net.load_state_dict(sd, strict=False)
