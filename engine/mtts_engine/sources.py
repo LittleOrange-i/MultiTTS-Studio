@@ -91,6 +91,9 @@ class CorpusSource:
 
     def __init__(self, cfg: dict):
         self.cfg = cfg or {}
+        # 本机 NVIDIA 显存（GB）—— Rust 探测后随规格下发；None = 无 N 卡/未知。
+        # 放在基类：HTTP 型适配器（GSV/Breeze）的 check() 都要按它做分档建议
+        self.vram_gb = cfg.get("gpu_vram_gb")
 
     def check(self) -> dict:
         return {"available": True, "reason": "", "details": {}}
@@ -331,10 +334,27 @@ class HttpTtsSource(CorpusSource):
             return {"available": False,
                     "reason": f"{self.label} 推理服务未启动：{type(e).__name__}",
                     "details": {"endpoint": self.endpoint,
-                                "fix": f"请先在本机启动 {self.label} 推理服务，并在设置中填写端点"}}
+                                "fix": self._launch_hint()}}
+
+    def _launch_hint(self) -> str:
+        """按本机显存给出分档启动/精度建议（GSV 的设备与半精度在 tts_infer.yaml，
+        api_v2 没有对应命令行参数 —— 2026-11-07 联网核实）。"""
+        if self.kind == "gsv":
+            hint = ("请先在本机启动 api_v2，并在 tts_infer.yaml 里设 device: cuda、"
+                    "is_half: true（fp16 可省一半显存）；语料合成请求会自动带上"
+                    " batch_size/sample_steps 等性能参数（如已配置）")
+            if self.vram_gb is not None:
+                if self.vram_gb >= 6:
+                    hint += f"。本机显存 {self.vram_gb:.0f}GB：半精度绰绰有余"
+                elif self.vram_gb >= 4:
+                    hint += f"。本机显存 {self.vram_gb:.0f}GB：半精度可跑（官方称 4GB 级），长文本注意分句"
+                else:
+                    hint += f"。本机显存 {self.vram_gb:.0f}GB：建议 device: cpu 或换更大显存"
+            return hint
+        return f"请先在本机启动 {self.label} 推理服务，并在设置中填写端点"
 
     def _payload(self, text: str, ref_audio: str) -> dict:
-        return {
+        payload = {
             "text": text,
             "text_lang": "zh",
             "ref_audio_path": str(ref_audio),
@@ -343,6 +363,12 @@ class HttpTtsSource(CorpusSource):
             "top_k": 5, "top_p": 1.0, "temperature": 1.0,
             "speed_factor": 1.0,
         }
+        # 请求级性能参数（api_v2 支持，缺省走服务端默认）：来源 cfg 可选传入，
+        # 不主动注入 —— 旧版服务端对未知参数的行为不做假设
+        for key in ("batch_size", "sample_steps", "use_flash_attention"):
+            if self.cfg.get(key) is not None:
+                payload[key] = self.cfg[key]
+        return payload
 
     def generate(self, texts, ref_audio, out_dir, progress_fn):
         import urllib.request
@@ -439,9 +465,7 @@ class BreezeTtsSource(CorpusSource):
         except Exception as e:  # noqa: BLE001
             return {"available": False,
                     "reason": f"BreezeTTS 推理服务未启动：{type(e).__name__}",
-                    "details": {**details,
-                                "fix": "启动官方服务：python -m breeze_infer.api <模型目录> "
-                                       "--host 127.0.0.1 --port 7860（需 Linux/WSL2 + ≥12GB 显存）"}}
+                    "details": {**details, "fix": self._launch_hint()}}
         if not ok:
             return {"available": False, "reason": "服务返回异常", "details": details}
         if self.mode == "clone" and not self.ref_text.strip():
@@ -449,6 +473,23 @@ class BreezeTtsSource(CorpusSource):
                     "reason": "Voice Clone 需要参考音频的完整文字稿（ref_text）",
                     "details": details}
         return {"available": True, "reason": "", "details": details}
+
+    def _launch_hint(self) -> str:
+        """按本机显存分档给出启动命令（2026-11-07 联网核实官方 README：
+        eager ≈7.7GiB / fast path（CUDA Graphs）≈14.4GiB，官方建议 12GB / 24GB；
+        fast path 可 --fast-all 一次开满，或按段 --fast-text-encoder 等逐项开）。"""
+        base = "python -m breeze_infer.api <模型目录> --host 127.0.0.1 --port 7860"
+        if self.vram_gb is not None and self.vram_gb >= 24:
+            return (f"启动（本机 {self.vram_gb:.0f}GB 显存，可用 fast path："
+                    f"CUDA Graphs、TTFA<40ms）：{base} --fast-all（需 Linux/WSL2）")
+        if self.vram_gb is not None and self.vram_gb >= 12:
+            return (f"启动（默认 eager 路径约 7.7GiB，本机 {self.vram_gb:.0f}GB 可跑；"
+                    f"显存富余可逐段开 --fast-text-encoder 等）：{base}（需 Linux/WSL2）")
+        if self.vram_gb is not None:
+            return (f"本机显存 {self.vram_gb:.0f}GB 不足：官方要求 ≥12GB"
+                    f"（eager 7.7GiB / fast path 14.4GiB、推荐 24GB）。"
+                    f"建议换更大显存的机器（Linux/WSL2）后启动：{base}")
+        return f"启动（官方要求 ≥12GB 显存，Linux/WSL2）：{base}"
 
     def _pcm_to_wav(self, pcm: bytes, path: Path) -> str:
         import soundfile as sf
@@ -522,11 +563,15 @@ class BreezeTtsSource(CorpusSource):
 def build_source(spec: dict) -> CorpusSource:
     raw = spec.get("source") or {"kind": "reference"}
     cfg = dict(raw)
-    # 顶层 data_dir 供适配器自动发现运行时/权重；顶层 ref_audio 供 Clone/Design 模式判定
+    # 顶层 data_dir 供适配器自动发现运行时/权重；顶层 ref_audio 供 Clone/Design 模式判定；
+    # 顶层 gpu_vram_gb 由 Rust 注入（本机 NVIDIA 显存）—— HTTP 型模型（GSV/Breeze）
+    # 的推理跑在用户自己启动的服务里，适配器拿不到硬件，靠它做分档建议
     if spec.get("data_dir") and not cfg.get("data_dir"):
         cfg["data_dir"] = spec["data_dir"]
     if spec.get("ref_audio") and not cfg.get("ref_audio"):
         cfg["ref_audio"] = spec["ref_audio"]
+    if spec.get("gpu_vram_gb") is not None and cfg.get("gpu_vram_gb") is None:
+        cfg["gpu_vram_gb"] = spec["gpu_vram_gb"]
     kind = cfg.get("kind", "reference")
     if kind == "reference":
         return ReferenceSource(cfg)
@@ -542,10 +587,12 @@ def build_source(spec: dict) -> CorpusSource:
 def source_catalog(spec: dict) -> list[dict]:
     """给 UI 用：列出四种来源及可用性，避免展示点了没反应的按钮。"""
     out = []
+    # 顶层上下文逐个转发：data_dir（运行时/权重发现）、gpu_vram_gb（分档建议）
+    ctx = {"data_dir": spec.get("data_dir"), "gpu_vram_gb": spec.get("gpu_vram_gb")}
     for kind in ("reference", "gsv", "index", "breeze"):
         cfg = dict(spec.get("source") or {})
         cfg["kind"] = kind
-        s = build_source({"source": cfg, "data_dir": spec.get("data_dir")})
+        s = build_source({"source": cfg, **ctx})
         c = s.check()
         out.append({"kind": kind, "label": s.label, **c})
     return out

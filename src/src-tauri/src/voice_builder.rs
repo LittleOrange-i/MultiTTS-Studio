@@ -233,6 +233,18 @@ fn list_voice_sources_blocking(spec: serde_json::Value) -> Result<Vec<serde_json
     let data = data_dir(spec.get("data_dir").and_then(|v| v.as_str()));
     let python = resolve_python(&data)?;
     let engine = engine_dir()?;
+    // 注入本机 NVIDIA 显存：GSV / Breeze 走 HTTP 服务，推理跑在用户自己启动的
+    // 进程里，Python 适配器拿不到硬件信息 —— 由 Rust 探测后随规格下发，
+    // 适配器据此在 check() 里给出分档启动/精度建议（Breeze 12GB/24GB 档、
+    // GSV 的半精度建议等）。
+    let mut spec = spec;
+    if let Some(obj) = spec.as_object_mut() {
+        if !obj.contains_key("gpu_vram_gb") {
+            if let Some(vram) = crate::runtime::nvidia_vram_gb_cached() {
+                obj.insert("gpu_vram_gb".into(), serde_json::json!(vram));
+            }
+        }
+    }
     let spec_str = serde_json::to_string(&spec).map_err(|e| e.to_string())?;
     let mut out: Vec<serde_json::Value> = Vec::new();
     let mut cb = |v: serde_json::Value| {
