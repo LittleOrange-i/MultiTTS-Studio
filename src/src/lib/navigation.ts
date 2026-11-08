@@ -106,6 +106,7 @@ const PLATFORM_DOT: Record<Platform, string> = {
   gsv: "bg-plat-gsv",
   index: "bg-plat-index",
   breeze: "bg-plat-breeze",
+  asr: "bg-plat-asr",
 };
 
 export interface EngineDot {

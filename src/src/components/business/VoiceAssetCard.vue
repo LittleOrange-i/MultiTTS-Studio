@@ -22,6 +22,7 @@ const platName = computed(
       gsv: "GSV",
       index: "Index",
       breeze: "Breeze",
+      asr: "ASR",
     })[props.voice.platform as Platform] ?? props.voice.platform,
 );
 
@@ -32,6 +33,7 @@ const platColor = computed(
       gsv: "text-plat-gsv border-plat-gsv/40",
       index: "text-plat-index border-plat-index/40",
       breeze: "text-plat-breeze border-plat-breeze/40",
+      asr: "text-plat-asr border-plat-asr/40",
     })[props.voice.platform as Platform] ?? "text-muted-foreground border-border",
 );
 
@@ -43,6 +45,7 @@ const waveColor = computed(
       gsv: "bg-plat-gsv/60",
       index: "bg-plat-index/60",
       breeze: "bg-plat-breeze/60",
+      asr: "bg-plat-asr/60",
     })[props.voice.platform as Platform] ?? "bg-primary/60",
 );
 

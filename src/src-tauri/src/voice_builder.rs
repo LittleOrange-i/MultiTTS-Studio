@@ -43,6 +43,9 @@ pub enum BuildEvent {
         /// 音区诊断（reference_f0 / model_best_f0 / gap_semitones / reachable）
         #[serde(skip_serializing_if = "Option::is_none")]
         pitch: Option<serde_json::Value>,
+        /// 交付态音色相似度 z 分数（finetune 路线；≥2.5 视为音色达标）
+        #[serde(skip_serializing_if = "Option::is_none")]
+        similarity_z: Option<f64>,
     },
     Error { message: String },
 }
@@ -62,6 +65,8 @@ pub struct BuildResult {
     pub verdict: Option<String>,
     /// 音区诊断
     pub pitch: Option<serde_json::Value>,
+    /// 交付态音色相似度 z 分数（finetune 路线；≥2.5 视为音色达标）
+    pub similarity_z: Option<f64>,
 }
 
 /// 数据目录：优先调用方传入，其次环境变量，最后用 `assets::app_data_dir()`。
@@ -281,6 +286,7 @@ fn event_from_json(v: &serde_json::Value) -> Option<BuildEvent> {
             seconds: v.get("seconds").and_then(|x| x.as_f64()).unwrap_or(0.0),
             verdict: v.get("verdict").and_then(|x| x.as_str()).map(String::from),
             pitch: v.get("pitch").cloned(),
+            similarity_z: v.get("similarity_z").and_then(|x| x.as_f64()),
         }),
         _ => None,
     }
@@ -346,13 +352,14 @@ pub async fn build_voice_model(
             if let Some(ev) = event_from_json(&v) {
                 if let BuildEvent::Done { model_dir, meta_path, speaker_id, sample_rate,
                                          n_speakers, score, preview_wav, seconds,
-                                         verdict, pitch } = &ev {
+                                         verdict, pitch, similarity_z } = &ev {
                     final_result = Some(BuildResult {
                         model_dir: model_dir.clone(), meta_path: meta_path.clone(),
                         speaker_id: *speaker_id, sample_rate: *sample_rate,
                         n_speakers: *n_speakers, score: *score,
                         preview_wav: preview_wav.clone(), seconds: *seconds,
                         verdict: verdict.clone(), pitch: pitch.clone(),
+                        similarity_z: *similarity_z,
                     });
                 }
                 if let BuildEvent::Error { message } = &ev {

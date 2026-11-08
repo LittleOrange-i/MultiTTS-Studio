@@ -911,6 +911,10 @@ export interface VoiceBuildSpec {
   epochs?: number;
   /** 微调 batch size（显存不足时调小） */
   batch_size?: number;
+  /** 语料句数（转译档位决定：极速 30 / 标准 60 / 高质量 100；后端默认 30） */
+  corpus_size?: number;
+  /** 是否把参考音频切片经 ASR 转写后混入微调集（默认开；ASR 未就绪时后端自动跳过） */
+  use_reference?: boolean;
 }
 
 export type BuildEvent =
@@ -962,10 +966,12 @@ export interface BuildResult {
   score: number;
   preview_wav: string | null;
   seconds: number;
-  /** 人话裁定：匹配良好 / 音区超出底模能力 / 底模无法表达该音色 */
+  /** 人话裁定：匹配良好 / 微调完成，音区与音色均已达目标 / 音区差距等 */
   verdict?: string | null;
   /** 音区诊断 */
   pitch?: PitchReport | null;
+  /** 交付态音色相似度 z 分数（finetune 路线；≥2.5 视为音色达标） */
+  similarity_z?: number | null;
 }
 
 export interface VoiceEngineProbe {

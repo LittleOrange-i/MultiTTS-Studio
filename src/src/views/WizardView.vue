@@ -618,30 +618,40 @@ const buildMode = ref<VoiceBuildMode>("finetune");
 type BuildTier = "fast" | "standard" | "quality";
 const buildTier = ref<BuildTier>("standard");
 // 预估按设备分档：GPU 实测标准档全程 6 分 36 秒（30 句语料 + 12 epochs），
-// 旧的"1~2 小时"是 CPU 时代的数据 —— 估算必须跟设备走，否则就是误导
-const TIERS: Record<BuildTier, { epochs: number; hint: { gpu: string; cpu: string } }> = {
+// 旧的"1~2 小时"是 CPU 时代的数据 —— 估算必须跟设备走，否则就是误导。
+// 语料分档（2026-11-08）：历史实验证明高音女声达标需 ≥100 句 + 30~50 epochs，
+// 极速档维持 30 句做快速验证，高质量档给足 100 句全量语料。
+const TIERS: Record<
+  BuildTier,
+  { epochs: number; corpusSize: number; hint: { gpu: string; cpu: string } }
+> = {
   fast: {
     epochs: 3,
+    corpusSize: 30,
     hint: {
-      gpu: "快速验证 · 约 3~8 分钟 · 音色初步成形",
-      cpu: "快速验证 · 约 20~40 分钟 · 音色初步成形",
+      gpu: "快速验证 · 约 5~10 分钟 · 音色初步成形",
+      cpu: "快速验证 · 约 30~60 分钟 · 音色初步成形",
     },
   },
   standard: {
     epochs: 12,
+    corpusSize: 60,
     hint: {
-      gpu: "标准转译 · 约 10~30 分钟 · 日常使用推荐",
-      cpu: "标准转译 · 约 1~2 小时 · 日常使用推荐",
+      gpu: "标准转译 · 约 15~40 分钟 · 日常使用推荐",
+      cpu: "标准转译 · 约 2~4 小时 · 日常使用推荐",
     },
   },
   quality: {
     epochs: 40,
+    corpusSize: 100,
     hint: {
-      gpu: "高质量 · 约 15~40 分钟 · 音区与相似度最接近",
-      cpu: "高质量 · 约 4~6 小时 · 音区与相似度最接近",
+      gpu: "高质量 · 约 35~80 分钟 · 全量语料，音区与音色最接近试听",
+      cpu: "高质量 · 约 5~10 小时 · 全量语料，音区与音色最接近试听",
     },
   },
 };
+/** 是否把参考音频（真声）经 ASR 转写后混入微调集（ASR 未就绪时后端自动跳过） */
+const useReference = ref(true);
 const sourceOptions = ref<VoiceSourceOption[]>([]);
 const engineProbe = ref<VoiceEngineProbe | null>(null);
 const building = ref(false);
@@ -753,6 +763,8 @@ async function startBuild(): Promise<boolean> {
         ref_audio: ref,
         source,
         epochs: TIERS[buildTier.value].epochs,
+        corpus_size: TIERS[buildTier.value].corpusSize,
+        use_reference: useReference.value,
         include_rule_far: true,
       },
       buildTaskId,
@@ -795,11 +807,13 @@ async function startBuild(): Promise<boolean> {
 
 /**
  * 裁定是否算成功：旧"声纹适配"路线的成功词是「匹配良好」，
- * 微调路线是「微调完成，音区已达目标」。其余（音区缺口等）一律视为不达标。
+ * 微调路线（音区 + 相似度双门槛）是「微调完成，音区与音色均已达目标」。
+ * 其余（音区缺口、相似度不足等）一律视为不达标 —— 注意用词必须与
+ * Python 侧 build.py 的裁定文案保持一致，非成功裁定不得含「均已达目标」。
  */
 function verdictOk(verdict: string | null | undefined): boolean {
   if (!verdict) return false;
-  return verdict.includes("匹配良好") || verdict.includes("已达目标");
+  return verdict.includes("匹配良好") || verdict.includes("均已达目标");
 }
 
 async function cancelBuild() {
@@ -1562,9 +1576,38 @@ void loadEngineCode();
                 </div>
                 <p class="text-2xs text-faint-foreground">
                   {{ TIERS[buildTier].hint[hasNvidiaGpu ? "gpu" : "cpu"] }} ——
-                  微调轮数越多音色越准；语料由 {{ meta?.name }} 按内置语料文本合成
-                  （固定 30 句，短句优先，GPU 上约 5 分钟合成完毕）。
+                  微调轮数与语料量共同决定音色贴合度（本档 {{ TIERS[buildTier].corpusSize }}
+                  句语料）；语料由 {{ meta?.name }} 按内置语料文本合成。
                 </p>
+              </div>
+
+              <!-- 真声入训：参考音频切片经本地 ASR 转写后混进微调集。
+                   语料是三大模型的"仿音"，参考音频是唯一真声 —— 2026-11-08 新增。
+                   ASR 模型未下载时后端自动跳过，绝不阻断转译。 -->
+              <div
+                class="flex items-center justify-between gap-3 border-t border-border-subtle pt-2.5"
+              >
+                <div class="space-y-0.5">
+                  <div class="text-xs text-foreground">参考音频也用于训练（真声入训）</div>
+                  <div class="text-2xs text-muted-foreground">
+                    试听的效果来自克隆模型，离线包则要重新学一遍音色 ——
+                    把你的参考音频经本地 ASR 转写后混进训练集，转译结果更贴试听。
+                    需在引擎中心下载「语音识别（ASR）」，未就绪时自动跳过。
+                  </div>
+                </div>
+                <button
+                  role="switch"
+                  :aria-checked="useReference"
+                  :disabled="building"
+                  class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border border-border-strong transi-feedback focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring disabled:opacity-50"
+                  :class="useReference ? 'bg-primary' : 'bg-muted'"
+                  @click="useReference = !useReference"
+                >
+                  <span
+                    class="inline-block size-3.5 rounded-full bg-card shadow-sm transition-transform duration-150"
+                    :class="useReference ? 'translate-x-[18px]' : 'translate-x-[2px]'"
+                  />
+                </button>
               </div>
 
               <div v-if="building" class="space-y-1.5">

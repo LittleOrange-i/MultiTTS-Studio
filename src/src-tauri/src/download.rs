@@ -86,6 +86,15 @@ const WEIGHT_REPOS: &[WeightRepo] = &[
         modelscope: Some("BreezeBlue/Breeze-TTS-2"),
         huggingface: Some("BreezeBlue/Breeze-TTS-2"),
     },
+    WeightRepo {
+        engine_id: "asr",
+        label: "语音识别（ASR）",
+        // sherpa-onnx 生态模型主要发布在 HuggingFace，魔搭社区未收录
+        modelscope: None,
+        // Paraformer-zh 离线 int8（约 230MB，Apache-2.0）：给参考音频切片补
+        // 转写，让真声混进微调训练集（asr.py 消费，缺它只降级不阻断）
+        huggingface: Some("csukuangfj/sherpa-onnx-paraformer-zh-2023-09-14"),
+    },
 ];
 
 /// 镜像人话名称（提示文案用）

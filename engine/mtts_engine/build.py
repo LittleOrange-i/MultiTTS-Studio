@@ -48,6 +48,61 @@ def _find_base_model(spec: dict) -> tuple[Path, Path]:
     )
 
 
+def _reference_asr_pairs(spec: dict, work_dir: Path, source_kind: str,
+                         pairs: list[tuple[str, str]],
+                         progress) -> list[tuple[str, str]]:
+    """参考音频切片 + ASR 转写 → 补全/追加「音频+文本」对。
+
+    - source.kind == "reference"：切片本身就是语料（文本恒空），原位补转写；
+    - 其它来源：语料是三大模型的"仿音"，参考音频是唯一真声 —— 单独 VAD
+      切片、落盘、转写后追加。
+    收录规则：转写文本 ≥2 个汉字才作为微调对；没拿到文本的切片仍保留在
+    音频列表里（目标声纹 / F0 统计用）。ASR 包或模型缺失、加载或逐句失败
+    一律降级为日志，绝不阻断构建（真声入训是增强项，不是必选项）。
+    """
+    if not bool(spec.get("use_reference", True)):
+        return pairs
+    from . import asr as asr_mod
+    from .audio_io import slice_reference
+
+    ref_audio = spec.get("ref_audio") or ""
+    if source_kind == "reference":
+        if not pairs:
+            return pairs
+        slice_paths = [p for p, _ in pairs]
+    elif ref_audio and Path(ref_audio).is_file():
+        clips, report = slice_reference(ref_audio, sr=16000)
+        log("info", f"参考音频切出 {len(clips)} 段有效人声；质检：{report['hint']}")
+        out_dir = work_dir / "corpus" / "reference"
+        slice_paths = [save_wav(out_dir / f"ref-{i:03d}.wav", c, 16000)
+                       for i, c in enumerate(clips)]
+        pairs = list(pairs) + [(p, "") for p in slice_paths]
+    else:
+        log("info", "未提供参考音频，跳过真声入训")
+        return pairs
+
+    recognizer = asr_mod.try_load(spec.get("data_dir"))
+    if recognizer is None:
+        log("warn", "ASR 未就绪（引擎中心 →「语音识别」未下载，或 sherpa-onnx 未安装）："
+                    "参考音频切片没有转写，仍会并入目标声纹统计，但进不了微调集")
+        return pairs
+
+    texts: dict[str, str] = {}
+    usable = 0
+    for i, p in enumerate(slice_paths):
+        progress(i + 1, len(slice_paths), f"参考音频转写 {i + 1}/{len(slice_paths)}")
+        try:
+            text = asr_mod.clean_text(recognizer.transcribe(decode(p, 16000)))
+        except Exception as e:  # 单段失败不拖垮整个构建
+            log("warn", f"切片 {Path(p).name} 转写失败（已跳过）：{e}")
+            continue
+        texts[p] = text
+        if len(text) >= 2:
+            usable += 1
+    log("info", f"参考音频转写：{usable}/{len(slice_paths)} 段拿到 ≥2 汉字的可用文本")
+    return [(p, texts.get(p) or (t or "")) for p, t in pairs]
+
+
 def run_build(spec: dict) -> dict:
     t_start = time.time()
     mode = spec.get("mode", "adapt")
@@ -70,7 +125,16 @@ def run_build(spec: dict) -> dict:
         raise RuntimeError(f"音色来源「{source.label}」不可用：{chk['reason']}")
 
     stage("source", f"从「{source.label}」提取目标音色…")
-    corpus_texts = CORPUS_TEXTS if source.kind != "reference" else []
+    corpus_texts: list[str] = []
+    if source.kind != "reference":
+        # 语料按转译档位取前 N 句（corpus_size 由前端档位下发：30/60/100）。
+        # 历史实验（.workbuddy 2026-11-06）：高音女声 365.9Hz 达标需要 ≥100 句
+        # + 30~50 epochs，30 句只够"初步成形"—— 这就是"语料过短"警告几乎必现
+        # 的根源。默认 30 保持向后兼容（CLI 旧调用不带 corpus_size）。
+        corpus_size = max(1, min(int(spec.get("corpus_size") or 30), len(CORPUS_TEXTS)))
+        corpus_texts = CORPUS_TEXTS[:corpus_size]
+        if corpus_size < len(CORPUS_TEXTS):
+            log("info", f"语料取前 {corpus_size}/{len(CORPUS_TEXTS)} 句（由转译档位决定）")
     # finetune 需要「音频 + 文本」配对；adapt/match 只需音频
     pairs = source.generate_pairs(corpus_texts, spec.get("ref_audio") or "",
                                   work_dir / "corpus",
@@ -83,6 +147,13 @@ def run_build(spec: dict) -> dict:
         pairs = [(p, "") for p in src_wavs]
     if not src_wavs:
         raise RuntimeError("没有获得任何可用的目标音色音频")
+    # ── 参考音频真声入训（ASR 转写）────────────────────────────
+    # 三大模型语料是"仿音"（克隆模型的再合成），用户参考音频是整条流水线里
+    # 唯一的真实目标音频。切片 + ASR 补转写后：有文本的切片作为「音频+文本」
+    # 对混进微调集；所有切片并入目标声纹 / F0 统计，锚点更真。
+    pairs = _reference_asr_pairs(spec, work_dir, source.kind, pairs,
+                                 lambda d, t, m, **kw: progress(d, t, m, **kw))
+    src_wavs = [p for p, _ in pairs]
     clips = [decode(p, 16000) for p in src_wavs]
     clips = [c for c in clips if c.size >= 8000]
     if not clips:
@@ -134,11 +205,10 @@ def run_build(spec: dict) -> dict:
         # 需要「音频 + 文本」配对；语料没有文本时（如纯参考音频切片）无法微调
         pair_rows = [(w, t) for w, t in pairs if t.strip()]
         if len(pair_rows) < 5:
-            raise RuntimeError(
-                f"微调需要带文本的语料对，当前只有 {len(pair_rows)} 条。"
-                "请把「音色来源」选为三大模型（IndexTTS / GPT-SoVITS / BreezeTTS）之一，"
-                "它们会按给定文本合成语料，天然带转写。"
-            )
+            hint = ("「参考音频」来源需要先在引擎中心下载「语音识别（ASR）」模型，"
+                    "为切片自动补转写后才能微调" if source.kind == "reference"
+                    else "请查看上方语料合成日志定位失败句")
+            raise RuntimeError(f"微调需要带文本的语料对，当前只有 {len(pair_rows)} 条。{hint}")
         ds_info = prepare_dataset([w for w, _ in pair_rows], work_dir / "dataset",
                                   base_dir, model_sr=model.sample_rate)
         # 文本 → 音素 id。
@@ -165,7 +235,13 @@ def run_build(spec: dict) -> dict:
                 f"（{skipped_corpus} 条语料被跳过、切段丢弃 {ds_info['dropped']} 段）。"
                 "请查看上方语料合成日志定位失败句。"
             )
-        filelist = build_filelist(rows, work_dir / "train.list", sid=0)
+        # ⚠️ 训练条件必须对准 new_sid（= model.n_speakers，本次微调新增的说话人
+        # 槽位）。此前写死 sid=0：所有 batch 的说话人条件都落在 emb_g 第 0 行，
+        # 新说话人那行整场训练拿不到一个梯度 —— 语料音色被学进"sid=0 方向"，
+        # 而探针 / 导出 / 交付包全部用 new_sid，等于一直在验收一个没训练过的
+        # 槽位。这是"转译音色不像试听、音区怎么自动续训都差一截"的根因
+        # （2026-11-08 修复；filelist 的 sid 会被 finetune 的 Dataset 原样读用）。
+        filelist = build_filelist(rows, work_dir / "train.list", sid=model.n_speakers)
         log("info", f"微调数据：{len(rows)} 条（{len(pair_rows) - skipped_corpus} 条语料切出 "
                     f"{ds_info['kept']} 段 / 丢弃 {ds_info['dropped']} 段）；"
                     f"音色语料中位基频 {ds_info['f0_median']:.1f}Hz")
@@ -174,13 +250,16 @@ def run_build(spec: dict) -> dict:
         if not g_pth.is_file():
             raise RuntimeError(f"找不到预训练权重 {g_pth}，无法微调")
         # 语料过短时**自动补强训练强度**，而不是微调完才裁定"语料不足"：
-        # 数据量与轮数共同决定音色贴合度，数据少就用轮数补（对用户透明、日志留痕）
+        # 数据量与轮数共同决定音色贴合度，数据少就用轮数补（对用户透明、日志留痕）。
+        # 补偿上限从 24 降到 12：sid 对准修复后训练效率大幅提高，且"极速"档
+        # 的卖点是快速验证 —— 之前 30 句语料恒 <180s，极速档被悄悄抬到 24 轮，
+        # 名不符实；档位语料已分档（60/100 句 ≥180s），此处只剩极速档会触发。
         corpus_seconds = sum(c.size / 16000 for c in clips)
         epochs = int(spec.get("epochs", 12))
-        if corpus_seconds < 180.0 and epochs < 24:
-            log("warn", f"语料仅 {corpus_seconds:.0f}s（<3 分钟）：自动把微调轮数由 "
-                        f"{epochs} 提升到 24 以补偿数据量")
-            epochs = 24
+        if corpus_seconds < 180.0 and epochs < 12:
+            log("warn", f"语料仅 {corpus_seconds:.0f}s（<3 分钟）：把微调轮数由 "
+                        f"{epochs} 提升到 12 以补偿数据量（更高档位语料 ≥60 句后不再触发）")
+            epochs = 12
         stage("finetune", f"微调 VITS（{epochs} epochs）…")
         ft = do_finetune(
             base_dir=base_dir,
@@ -331,6 +410,27 @@ def run_build(spec: dict) -> dict:
     preview = final.synth(preview_ids, speaker_id, noise_scale=0.667, noise_scale_w=0.8)
     preview_path = save_wav(work_dir / f"preview-{voice_code}.wav", preview, final.sample_rate)
 
+    # ── finetune 裁定终审：音区 + 相似度双门槛 ─────────────────
+    # 音区（F0）只说明"音高对上了"，不说明"音色像不像"。交付态复验给出了
+    # 合成声纹对目标声纹的校准 z 分数（随机配对 mu≈0，adapt 路线以 z≥3 为
+    # "实质改善"）；这里取 2.5 为达标线。裁定不达标就如实降级 —— 注意措辞：
+    # 前端 verdictOk 以「均已达目标」为成功词，非成功裁定里不能出现该子串。
+    verdict = opt.get("verdict", "")
+    similarity_z: float | None = None
+    if mode == "finetune" and ver.get("loadable") and ver.get("z") is not None:
+        similarity_z = float(ver["z"])
+        pitch_opt = opt.get("pitch") or {}
+        if pitch_opt.get("reachable") and similarity_z >= 2.5:
+            verdict = "微调完成，音区与音色均已达目标"
+        elif pitch_opt.get("reachable"):
+            verdict = (f"微调完成，音区达标但音色相似度不足（z={similarity_z:.2f}，"
+                       f"达标线 2.5）—— 增加语料（提高转译档位）或换更接近的参考音频")
+        else:
+            verdict = f"{verdict}；音色相似度 z={similarity_z:.2f}"
+        log("info" if "均已达目标" in verdict else "warn",
+            f"交付态相似度：z={similarity_z:.2f}"
+            f"（cos={float(ver.get('cosine') or 0):.4f}，达标线 2.5）")
+
     meta = {
         "voice_code": voice_code,
         "mode": mode,
@@ -354,7 +454,8 @@ def run_build(spec: dict) -> dict:
         "bank": bank_info,
         "calibration": calibration.describe(),
         "target_f0": round(float(target_f0), 1),
-        "verdict": opt.get("verdict", ""),
+        "similarity_z": similarity_z,
+        "verdict": verdict,
         "pitch": opt.get("pitch"),
         "seconds": round(time.time() - t_start, 1),
     }
@@ -370,7 +471,7 @@ def run_build(spec: dict) -> dict:
     done(model_dir=str(model_out), meta_path=str(meta_path), speaker_id=speaker_id,
          sample_rate=final.sample_rate, n_speakers=n_speakers,
          score=score, preview_wav=preview_path, seconds=meta["seconds"],
-         verdict=meta.get("verdict", ""), pitch=meta.get("pitch"),
+         verdict=verdict, pitch=meta.get("pitch"),
          calibration=meta.get("calibration"), target_f0=meta.get("target_f0"),
-         verification=meta.get("verification"))
+         similarity_z=similarity_z, verification=meta.get("verification"))
     return meta

@@ -72,8 +72,11 @@ pub const ENV_SPECS: &[EnvSpec] = &[EnvSpec {
     entry_script: Some("mt_synth.py"),
     engines: &["index"],
     cli: "",
-    // 日语 G2P：IndexTTS-2.5 构造时无条件初始化，缺了连中文都合成不了（见字段注释）
-    extra_packages: &["fugashi>=1.2.0", "unidic-lite>=1.0.0"],
+    // 日语 G2P：IndexTTS-2.5 构造时无条件初始化，缺了连中文都合成不了（见字段注释）。
+    // sherpa-onnx：本地 ASR（Paraformer-zh）运行时 —— 转译时给参考音频切片补转写，
+    // 让真声混进微调集（engine/mtts_engine/asr.py）。清单变化经内容校验标记触发补装，
+    // 旧环境不会因"入口脚本已存在"而短路漏装。
+    extra_packages: &["fugashi>=1.2.0", "unidic-lite>=1.0.0", "sherpa-onnx>=1.10.30"],
 }];
 
 /// 查找某引擎使用的环境规格
@@ -634,6 +637,7 @@ pub fn list_envs() -> Vec<EngineEnvInfo> {
 /// 却一直占着磁盘。这里按两条规则清理：
 /// - `envs/` 下名字不在规格内、但带 `pyvenv.cfg`（应用自建 venv 的标志）的目录；
 /// - `src/` 下名字不在规格内的源码目录。
+///
 /// 不碰权重、模型、材质等任何其它数据。
 pub fn cleanup_orphan_envs() -> Vec<String> {
     let spec_ids: Vec<&str> = ENV_SPECS.iter().map(|s| s.id).collect();

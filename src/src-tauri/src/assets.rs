@@ -116,6 +116,16 @@ const ENGINE_SPECS: &[EngineSpec] = &[
         cpu_capable: false,
         cpu_note: "官方未提供 CPU 推理路径，需要 GPU（Windows 下走 WSL2）",
     },
+    EngineSpec {
+        id: "asr",
+        dir_names: &["asr"],
+        license: "Apache-2.0",
+        // Paraformer-zh int8 走 ONNX Runtime CPU 推理，不占显存
+        recommend_vram_gb: 0,
+        requires_onnx_weights: true,
+        cpu_capable: true,
+        cpu_note: "纯 CPU 推理即可（int8 Paraformer 约 230MB）：给参考音频切片补转写，让真声混入微调训练集",
+    },
 ];
 
 /// 应用数据目录（用户在设置页可更改）。
@@ -147,6 +157,7 @@ pub fn weights_dir_name(engine_id: &str) -> &'static str {
         "gsv" => "gsv",
         "index" => "index-2.5",
         "breeze" => "breeze",
+        "asr" => "asr",
         _ => "unknown",
     }
 }

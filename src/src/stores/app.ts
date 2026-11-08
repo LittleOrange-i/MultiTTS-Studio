@@ -47,8 +47,8 @@ import {
   type EngineEnvInfo,
 } from "@/api";
 
-/** 平台类型（三平台适配架构：项目级单平台锁定） */
-export type Platform = "offline" | "gsv" | "index" | "breeze";
+/** 平台类型（三平台适配架构：项目级单平台锁定；asr 是引擎中心的辅助资产） */
+export type Platform = "offline" | "gsv" | "index" | "breeze" | "asr";
 
 export interface PlatformMeta {
   id: Platform;
@@ -119,6 +119,16 @@ export const PLATFORMS: PlatformMeta[] = [
     // 官方未提供 CPU 路径，Windows 下需 WSL2 —— 诚实标为不支持
     cpuCapable: false,
     cpuNote: "官方未提供 CPU 推理路径，需要 GPU（Windows 下走 WSL2）",
+  },
+  {
+    id: "asr",
+    name: "语音识别（ASR）",
+    tagline: "给参考音频切片补转写 · 真声混入微调训练，提升转译音色贴合度",
+    // 纯辅助资产：不作为创作平台（同 offline），只在引擎中心出现
+    creation: false,
+    recommendVram: 0,
+    cpuCapable: true,
+    cpuNote: "纯 CPU 推理即可（int8 Paraformer 约 230MB）",
   },
 ];
 
@@ -214,6 +224,7 @@ export const useAppStore = defineStore("app", () => {
     gsv: emptyDownload(),
     index: emptyDownload(),
     breeze: emptyDownload(),
+    asr: emptyDownload(),
   });
   /** 各引擎当前下载任务 id（供取消） */
   const downloadTaskIds = ref<Record<Platform, string>>({
@@ -221,6 +232,7 @@ export const useAppStore = defineStore("app", () => {
     gsv: "",
     index: "",
     breeze: "",
+    asr: "",
   });
 
   // ── 引擎运行环境（uv / Python / 隔离环境 / 依赖 / 权重，全部真实检测）──

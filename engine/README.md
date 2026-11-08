@@ -89,7 +89,7 @@ Rust 侧 `voice_builder.rs` 逐行翻译成 Tauri Channel 事件。
 
 | kind | 实现 | 前提 | 缺失时 |
 |---|---|---|---|
-| `reference` | 参考音频 VAD 切片（无转写，**不能微调**） | 无 | — |
+| `reference` | 参考音频 VAD 切片；接 ASR（`asr.py`）补转写后**可微调**（2026-11-08 起） | 无（微调需引擎中心下载「语音识别」模型） | 切片仍可用于声纹统计，微调报确切缺失 |
 | `gsv` | GPT-SoVITS 官方 api_v2 `/tts`（127.0.0.1:9880） | 本地启动 GSV 服务 | `check()` 返回原因，UI 置灰 |
 | `index` | IndexTTS-2.5 本地批量推理（Python 直调） | venv 依赖 + 官方 .pth 权重 | `check()` 给出确切安装步骤 |
 | `breeze` | BreezeTTS-2 官方 `/v1/audio/speech/batch`（multipart，PCM 返回）；支持 Voice Clone（参考音频+文字稿）与 **Voice Design（仅文字描述，零录音）** | 本地 `python -m breeze_infer.api <dir> --port 7860` | 同上 |
@@ -140,6 +140,24 @@ engine/
 「导出离线包」步骤（三档 epochs），成为离线包的唯一制作路线；
 剩余缺口（`G_AISHELL.pth` 获取与一次真跑验收）见
 `docs/开发文档-未实现功能与开发计划.md` §2。
+
+### 2026-11-08 转译质量修复（"不像试听"的根因）
+
+- **训练目标 bug（P0）**：`build.py` 的 filelist 写死 `sid=0`，而探针/导出/交付包
+  全用 `new_sid`（174）—— 新说话人嵌入行整场训练拿不到梯度，语料音色被学进
+  "sid=0 方向"，等于一直在验收一个没训练过的槽位。这就是"试听很接近、转译后
+  音色不像、音区怎么自动续训都差一截"的根因。已改为 `sid=model.n_speakers`。
+- **语料分档扩容**：`CORPUS_TEXTS` 30 → 100 句（数字读法/多音字对/疑问感叹语调），
+  档位取 `corpus_size`（极速 30 / 标准 60 / 高质量 100）。历史实验实测高音女声
+  （365.9Hz）音区达标需 ≥100 句 + 30~50 epochs；此前 30 句恒 <180s，"语料过短"
+  警告几乎必现。
+- **真声入训（ASR）**：语料是三大模型的"仿音"，用户参考音频是唯一真声。
+  新增 `mtts_engine/asr.py`（sherpa-onnx 离线 Paraformer-zh int8，引擎中心
+  「语音识别」条目下载，`sherpa-onnx` 随 TTS 环境 extra_packages 安装）给切片
+  补转写，≥2 汉字的切片混进微调集；所有切片并入目标声纹/F0 统计。ASR 未就绪
+  只降级为日志，绝不阻断构建。
+- **裁定双门槛**：finetune 最终裁定在音区之外加入交付态相似度 z（达标线 2.5），
+  成功词改为「微调完成，音区与音色均已达目标」（前端 `verdictOk` 同步）。
 
 ---
 

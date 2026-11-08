@@ -19,7 +19,7 @@ import { cn } from "@/lib/utils";
 const props = defineProps<{
   modelValue?: number; // 0-100
   class?: string;
-  platform?: "offline" | "gsv" | "index" | "breeze";
+  platform?: "offline" | "gsv" | "index" | "breeze" | "asr";
   /** 状态：done/running 显示填充；pending 显示灰色等待轨道 */
   status?: "running" | "pending" | "done";
   /** 禁用态：填充转中性灰 */

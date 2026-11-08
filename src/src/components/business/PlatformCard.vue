@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { Package, Target, Zap, Palette, ArrowRight, Info, Cpu } from "lucide-vue-next";
+import { Package, Target, Zap, Palette, AudioLines, ArrowRight, Info, Cpu } from "lucide-vue-next";
 import { useAppStore, type PlatformMeta } from "@/stores/app";
 import { meetsRecommendedVram } from "@/api";
 import Badge from "@/components/ui/Badge.vue";
@@ -25,6 +25,7 @@ const icons = {
   gsv: Target,
   index: Zap,
   breeze: Palette,
+  asr: AudioLines,
 } as const;
 
 const icon = computed(() => icons[props.meta.id]);
@@ -50,6 +51,7 @@ const topBar = computed(
       gsv: "bg-plat-gsv",
       index: "bg-plat-index",
       breeze: "bg-plat-breeze",
+      asr: "bg-plat-asr",
     })[props.meta.id],
 );
 
@@ -60,6 +62,7 @@ const iconColor = computed(
       gsv: "text-plat-gsv",
       index: "text-plat-index",
       breeze: "text-plat-breeze",
+      asr: "text-plat-asr",
     })[props.meta.id],
 );
 

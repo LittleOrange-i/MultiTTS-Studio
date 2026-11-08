@@ -77,6 +77,7 @@
   --color-plat-gsv: #514390;
   --color-plat-index: #14608f;
   --color-plat-breeze: #8a5f00;
+  --color-plat-asr: #33626b;
 
   /* ── 圆角（v4.0 TDesign 对齐）──
      TDesign radius 刻度：2 / 3 / 6 / 9 / 12px。控件默认 3px、卡片/弹层 6px。
@@ -210,6 +211,7 @@
   --color-plat-gsv: #9b8ada;
   --color-plat-index: #4fa3d1;
   --color-plat-breeze: #d9a441;
+  --color-plat-asr: #5aa8b0;
 
   /* 暗色：TDesign 深色主题同用平面 + 描边分层，阴影仅浮层 */
   --shadow-card: none;
