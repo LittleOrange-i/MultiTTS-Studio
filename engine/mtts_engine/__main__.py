@@ -83,7 +83,12 @@ def cmd_synth(args) -> None:
     spec = _parse_spec(args)
     model = VitsModel(spec["model"])
     base = Path(spec["model"]).parent
-    ids = TextFrontend(spec.get("model_dir") or base)(spec.get("text") or "今天天气很好，我们一起去公园散步吧。")
+    frontend = TextFrontend(
+        spec.get("model_dir") or base,
+        punctuation=model.meta.get("punctuation"),
+        add_blank=model.add_blank,
+    )
+    ids = frontend(spec.get("text") or "今天天气很好，我们一起去公园散步吧。")
     wav = model.synth(ids, int(spec.get("sid", 0)))
     out = save_wav(spec["out"], wav, model.sample_rate)
     done(out=out, sample_rate=model.sample_rate, samples=int(wav.size), n_speakers=model.n_speakers)

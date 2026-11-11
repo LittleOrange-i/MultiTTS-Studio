@@ -159,6 +159,28 @@ engine/
 - **裁定双门槛**：finetune 最终裁定在音区之外加入交付态相似度 z（达标线 2.5），
   成功词改为「微调完成，音区与音色均已达目标」（前端 `verdictOk` 同步）。
 
+### 2026-11-11 第三轮：音色失真根因修复
+
+- **sid 编码**：ONNX metadata `mtts_speaker_id` 改为写入**实际训练行**
+  （不再写死 `n_speakers-1`），并在交付态断言与训练 sid 一致；
+- **权重契约**：训练/导出前交叉校验 `config.json`、底模 ONNX metadata 与
+  `G_AISHELL.pth` 的采样率、谱维度、`gin_channels`、词表、说话人数；权重
+  缺失参数直接报错，不再静默保留随机初始化层；
+- **文本前端**：按 MultiTTS 内置 sherpa-onnx 的中文规则生成 token
+  （标点 `#0`、句末 `eos`+`sil`、空格 OOV、`add_blank` 逐句插 0），
+  与手机端逐 token 一致；
+- **说话人表**：`emb_g` 读取兼容 `raw_data`/`float_data`/fp16，烘焙时显式
+  写回 float32；
+- **交付验证**：4 种内容 × 3 档语速检查非静音/时长，并同步导出目录的
+  `config.json`（n_speakers/sampling_rate/add_blank）；
+- **语料 OOV**：ASR 文本含数字/英文等 lexicon 外字符时整条跳过，
+  避免「音频里有、音素里没有」的错位标签污染微调集；
+- **组包防错**：Rust 组包层校验调用方传入的 `speakerId` 必须等于 ONNX
+  记录的 `mtts_speaker_id`，不一致直接拒绝，避免“能导入但播错音色”。
+
+完整问题定位、修改说明与验证记录见
+[`analysis/离线语音包技术链路分析报告-2026-11-11.md`](../analysis/离线语音包技术链路分析报告-2026-11-11.md) §8。
+
 ---
 
 ## 6. 已验证结论（2026-11-06，本机）

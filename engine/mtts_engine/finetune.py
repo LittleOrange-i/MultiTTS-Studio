@@ -149,6 +149,165 @@ def _import_vendor(vendor_dir: Path):
         sys.modules["monotonic_align"] = stub
 
 
+def _checkpoint_contract(
+    hps,
+    sd: dict,
+    *,
+    vocab_size: int,
+    expected_n_speakers: int | None = None,
+    expected_sample_rate: int | None = None,
+    expected_add_blank: bool | None = None,
+) -> dict:
+    """校验 `config.json` / 底模 ONNX / `G_AISHELL.pth` 是否属于同一套 VITS。
+
+    这三份文件来自不同下载入口时，维度可能“看起来差不多、实际不匹配”：
+
+    - `config.json` 决定模型结构（filter_length、gin_channels、词表用法）；
+    - ONNX metadata 决定 `n_speakers` / `sample_rate` / `add_blank`；
+    - `G_AISHELL.pth` 的 `emb_g` 行数才是真实的说话人表。
+
+    旧实现直接 `load_state_dict(strict=False)`，错配时缺失/形状不符的层会被
+    静默跳过并保留随机初始化 —— 训练 loss 仍会下降、导出也能成功，但手机上
+    听到的是**完全失真**的音色。这里在训练前/导出前把契约钉死。
+    """
+    problems: list[str] = []
+    notes: list[str] = []
+
+    sample_rate = int(hps.data.sampling_rate)
+    spec_channels = int(hps.data.filter_length) // 2 + 1
+    gin = int(hps.model.gin_channels)
+    n_cfg = int(hps.data.n_speakers)
+    add_blank = bool(hps.data.add_blank)
+
+    if expected_sample_rate is not None and sample_rate != int(expected_sample_rate):
+        problems.append(
+            f"config.json 采样率 {sample_rate}Hz ≠ 底模 ONNX metadata "
+            f"{int(expected_sample_rate)}Hz"
+        )
+    if expected_add_blank is not None and add_blank != bool(expected_add_blank):
+        problems.append(
+            f"config.json add_blank={add_blank} ≠ 底模 ONNX metadata "
+            f"add_blank={bool(expected_add_blank)}"
+        )
+
+    emb = sd.get("emb_g.weight")
+    rows = 0
+    if emb is None:
+        problems.append("训练权重缺少 emb_g.weight（不是多说话人 VITS 检查点）")
+    else:
+        rows = int(emb.shape[0])
+        if int(emb.shape[1]) != gin:
+            problems.append(
+                f"G_AISHELL.pth 的 emb_g 维度 {int(emb.shape[1])} ≠ "
+                f"config gin_channels={gin}"
+            )
+        if rows < n_cfg:
+            problems.append(
+                f"G_AISHELL.pth 只有 {rows} 个说话人，但 config.json 声明 {n_cfg} 个"
+            )
+        if expected_n_speakers is not None:
+            want = int(expected_n_speakers)
+            if want > rows:
+                problems.append(
+                    f"底模 ONNX metadata n_speakers={want} 大于训练权重的 "
+                    f"emb_g 行数 {rows}（两份权重不是同一来源）"
+                )
+            elif want < rows:
+                notes.append(
+                    f"底模 ONNX metadata n_speakers={want} 小于训练权重的 "
+                    f"emb_g 行数 {rows}；新音色 sid 会覆盖现有行，"
+                    "请优先使用同一仓库的 ONNX 与 G_AISHELL.pth"
+                )
+
+    pre = sd.get("enc_q.pre.weight")
+    if pre is None:
+        problems.append("训练权重缺少 enc_q.pre.weight（不是完整 VITS 检查点）")
+    elif int(pre.shape[1]) != spec_channels:
+        problems.append(
+            f"G_AISHELL.pth 的线性谱维度 {int(pre.shape[1])} ≠ "
+            f"config filter_length//2+1={spec_channels}"
+        )
+
+    emb_p = sd.get("enc_p.emb.weight")
+    if emb_p is None:
+        problems.append("训练权重缺少 enc_p.emb.weight（文本词表不完整）")
+    elif int(emb_p.shape[0]) != int(vocab_size):
+        problems.append(
+            f"G_AISHELL.pth 的词表大小 {int(emb_p.shape[0])} ≠ "
+            f"vendor text.symbols={int(vocab_size)}"
+        )
+
+    dec = sd.get("dec.conv_pre.weight")
+    if dec is not None and int(dec.shape[1]) != int(hps.model.inter_channels):
+        problems.append(
+            f"G_AISHELL.pth 的 dec 输入通道 {int(dec.shape[1])} ≠ "
+            f"config inter_channels={int(hps.model.inter_channels)}"
+        )
+
+    if problems:
+        raise RuntimeError(
+            "底模/训练权重不兼容，继续训练或导出会保留随机初始化层，"
+            "最终音色必然严重失真：\n- "
+            + "\n- ".join(problems)
+            + "\n请在「引擎中心」重新下载同一来源的 vits-aishell3.onnx + "
+              "tokens.txt + lexicon.txt + config.json + G_AISHELL.pth。"
+        )
+    for n in notes:
+        log("warn", n)
+    return {
+        "n_speakers_in_ckpt": rows,
+        "sample_rate": sample_rate,
+        "spec_channels": spec_channels,
+        "gin_channels": gin,
+    }
+
+
+def _load_state_dict(net, sd: dict, *, context: str) -> None:
+    """`strict=False` 但**不接受缺失参数**：缺失即随机初始化，必然失真。"""
+    missing, unexpected = net.load_state_dict(sd, strict=False)
+    if missing:
+        raise RuntimeError(
+            f"{context}加载权重缺参数 {len(missing)} 个（示例：{sorted(missing)[:5]}）。"
+            "缺失层会保持随机初始化，导出后音色必然严重失真；请检查 "
+            "G_AISHELL.pth 与 config.json 是否来自同一仓库。"
+        )
+    if unexpected:
+        log("warn", f"{context}忽略 {len(unexpected)} 个多余参数："
+                    f"{sorted(unexpected)[:5]}")
+
+
+def build_export_metadata(
+    *,
+    n_speakers: int,
+    speaker_id: int,
+    sample_rate: int,
+    add_blank: bool,
+    punctuation: str = ", . : ; ! ? ， 。 ： ； ！ ？ 、",
+) -> dict:
+    """生成 ONNX metadata（纯函数，便于单测）。
+
+    ⚠️ `mtts_speaker_id` 必须写**本次实际训练的那一行**，不能写
+    `n_speakers-1`：底模 ONNX metadata 与 checkpoint 行数不一致时，
+    两者会指向不同的说话人，手机会播放一个从未训练过的底模音色。
+    """
+    n = int(n_speakers)
+    sid = int(speaker_id)
+    if n <= 0:
+        raise ValueError(f"n_speakers 必须为正数，当前 {n}")
+    if not 0 <= sid < n:
+        raise ValueError(f"speaker_id={sid} 越界（合法范围 0..{n - 1}）")
+    return {
+        "model_type": "vits",
+        "comment": "mtts-finetune-full",
+        "language": "Chinese",
+        "add_blank": int(bool(add_blank)),
+        "n_speakers": n,
+        "sample_rate": int(sample_rate),
+        "punctuation": punctuation,
+        "mtts_speaker_id": sid,
+    }
+
+
 def prepare_dataset(
     clips: list[str | Path],
     out_dir: str | Path,
@@ -158,6 +317,7 @@ def prepare_dataset(
     min_s: float = 1.0,
     max_s: float = 11.0,
     vad: bool = True,
+    frontend: TextFrontend | None = None,
 ) -> dict:
     """把语料 wav 转成 VITS 训练用的 filelist（`path|speaker_id|音素id序列`）。
 
@@ -173,7 +333,9 @@ def prepare_dataset(
     out_dir = Path(out_dir)
     wav_dir = out_dir / "wavs"
     wav_dir.mkdir(parents=True, exist_ok=True)
-    fe = TextFrontend(base_model_dir)
+    # 必须与调用方（训练 filelist / 探针 / 交付态复验）共用同一个前端实例：
+    # 标点、`#0`、`add_blank` 任何一项不同，训练与手机推理就不是同一特征空间。
+    fe = frontend or TextFrontend(base_model_dir)
 
     entries: list[tuple[str, str]] = []
     # 原始文件 → (落盘 wav 路径, 该文件切出的段数)。微调需要把文本与音频对齐，
@@ -259,10 +421,16 @@ def finetune(
     probe_ids: list[int] | None = None,
     device: str = "auto",
     freeze_text_encoder: bool = True,
+    expected_n_speakers: int | None = None,
+    expected_sample_rate: int | None = None,
+    expected_add_blank: bool | None = None,
 ) -> dict:
     """在 G_AISHELL.pth 上微调，新增第 `new_sid` 个说话人。
 
     只解冻与新说话人相关的通路 + 解码器低层，避免把底模原有音色训崩。
+
+    `expected_*` 来自底模 ONNX metadata：与 config.json / checkpoint 不一致时
+    直接报错，避免训练出一个“能出声但音色完全不对”的模型。
     """
     vendor = Path(vendor_dir)
     _import_vendor(vendor)
@@ -287,7 +455,25 @@ def finetune(
         cfg_path = vendor / "aishell3" / "config.json"
     hps = utils.get_hparams_from_file(str(cfg_path))
 
-    n_old = int(hps.data.n_speakers)
+    # resume_g_pth：上一轮微调权重（交付态复验不达标时自动续训用），
+    # 其 emb_g 已扩展到 n_new —— 下面的扩展逻辑对它幂等
+    ck = torch.load(str(resume_g_pth or g_pth), map_location="cpu", weights_only=False)
+    sd = ck.get("model", ck)
+
+    # 先校验三份文件的契约，再建模型：config 的层宽/词表一旦对不上，
+    # 后续 strict=False 会把不匹配的层留成随机初始化，导出后音色必然失真。
+    contract = _checkpoint_contract(
+        hps, sd, vocab_size=len(symbols),
+        expected_n_speakers=expected_n_speakers,
+        expected_sample_rate=expected_sample_rate,
+        expected_add_blank=expected_add_blank,
+    )
+    n_old = int(contract["n_speakers_in_ckpt"])
+    if new_sid < 0 or new_sid > n_old:
+        raise ValueError(
+            f"new_sid={new_sid} 非法：只允许在现有 {n_old} 个说话人之后追加一行"
+            f"（合法范围 0..{n_old}；等于 {n_old} 表示新增，小于 {n_old} 表示覆盖现有行）"
+        )
     n_new = max(n_old, new_sid + 1)
     net_g = models.SynthesizerTrn(
         len(symbols),
@@ -297,10 +483,6 @@ def finetune(
         **hps.model,
     ).to(dev)
 
-    # resume_g_pth：上一轮微调权重（交付态复验不达标时自动续训用），
-    # 其 emb_g 已扩展到 n_new —— 下面的扩展逻辑对它幂等
-    ck = torch.load(str(resume_g_pth or g_pth), map_location="cpu", weights_only=False)
-    sd = ck.get("model", ck)
     old_emb = sd["emb_g.weight"]
     if old_emb.shape[0] < n_new:
         # 新增行用**声纹最接近的底模说话人**热启动：起点音区/音色越近，
@@ -312,8 +494,8 @@ def finetune(
             src_row = old_emb[:1]
         pad = src_row.repeat(n_new - old_emb.shape[0], 1)
         sd["emb_g.weight"] = torch.cat([old_emb, pad], dim=0)
-    net_g.load_state_dict(sd, strict=False)
-    log("info", f"已加载预训练权重，说话人 {n_old} → {n_new}（新增 sid={new_sid}）")
+    _load_state_dict(net_g, sd, context=f"微调（{Path(resume_g_pth or g_pth).name}）")
+    log("info", f"已加载预训练权重，说话人 {n_old} → {n_new}（本次训练 sid={new_sid}）")
 
     # 冻结策略：文本编码器冻结，其余小学习率
     if freeze_text_encoder:
@@ -567,6 +749,7 @@ def export_full_onnx(
     out_onnx: str | Path,
     *,
     n_speakers: int,
+    speaker_id: int | None = None,
     opset: int = 13,
 ) -> dict:
     """把**完整微调权重**（dec/dp/flow 全在内）导出成 sherpa-onnx 可加载的 ONNX。
@@ -597,19 +780,34 @@ def export_full_onnx(
         cfg = vendor / "aishell3" / "config.json"
     hps = utils.get_hparams_from_file(str(cfg))
 
+    # 这里加载的就是调用方指定的 g_pth（闭环续训时已是最新微调权重）
+    ck = torch.load(str(g_pth), map_location="cpu", weights_only=False)
+    sd = ck.get("model", ck)
+    contract = _checkpoint_contract(hps, sd, vocab_size=len(symbols))
+    rows = int(contract["n_speakers_in_ckpt"])
+    n = int(n_speakers)
+    if rows != n:
+        raise RuntimeError(
+            f"导出说话人数 {n} ≠ 微调权重 emb_g 行数 {rows}："
+            "导出会丢行或保留随机行，手机端音色必然错位/失真"
+        )
+    # ⚠️ 必须显式记录本次训练的实际 sid。旧实现写死 `n_speakers-1`：
+    # 当底模 ONNX metadata 的说话人数少于 checkpoint 行数时，训练的是
+    # new_sid（如 172），metadata 却指向 174 —— 本地复验用 172（正常），
+    # 手机按 174 播放一个从未训练过的底模音色，表现为“音色完全偏离”。
+    sid_val = int(speaker_id if speaker_id is not None else n - 1)
+    if not 0 <= sid_val < n:
+        raise ValueError(f"speaker_id={sid_val} 越界（合法范围 0..{n - 1}）")
+
     net = models.SynthesizerTrn(
         len(symbols),
         hps.data.filter_length // 2 + 1,
         hps.train.segment_size // hps.data.hop_length,
-        n_speakers=int(n_speakers),
+        n_speakers=n,
         **hps.model,
     ).eval()
-
-    # 这里加载的就是调用方指定的 g_pth（闭环续训时已是最新微调权重）
-    ck = torch.load(str(g_pth), map_location="cpu", weights_only=False)
-    sd = ck.get("model", ck)
-    missing, unexpected = net.load_state_dict(sd, strict=False)
-    log("info", f"导出前加载权重：missing={len(missing)} unexpected={len(unexpected)}")
+    _load_state_dict(net, sd, context=f"ONNX 导出（{Path(g_pth).name}）")
+    log("info", f"导出前权重契约通过：{n} 说话人，本次 sid={sid_val}")
 
     class _Wrap(torch.nn.Module):
         def __init__(self, m):
@@ -629,7 +827,7 @@ def export_full_onnx(
     ns = torch.tensor([1.0])
     ls = torch.tensor([1.0])
     nw = torch.tensor([1.0])
-    sid = torch.tensor([int(n_speakers) - 1], dtype=torch.int64)
+    sid = torch.tensor([sid_val], dtype=torch.int64)
 
     out = Path(out_onnx)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -642,21 +840,54 @@ def export_full_onnx(
     )
 
     mo = onnx.load(str(out))
-    meta = {
-        "model_type": "vits",
-        "comment": "mtts-finetune-full",
-        "language": "Chinese",
-        "add_blank": int(hps.data.add_blank),
-        "n_speakers": int(n_speakers),
-        "sample_rate": int(hps.data.sampling_rate),
-        "punctuation": ", . : ; ! ? ， 。 ： ； ！ ？ 、",
-        # 组包器据此自动填 speakerId（新音色固定是最后一行）；
-        # 缺了这个标记时 Rust 侧只能退回 0 号说话人，手机上会是底模音色。
-        "mtts_speaker_id": int(n_speakers) - 1,
-    }
+    # 组包器据此自动填 speakerId。必须写**实际训练行** sid_val，不能写
+    # n_speakers-1（见本函数上方注释）。
+    meta = build_export_metadata(
+        n_speakers=n,
+        speaker_id=sid_val,
+        sample_rate=int(hps.data.sampling_rate),
+        add_blank=bool(hps.data.add_blank),
+    )
     for k, v in meta.items():
         e = mo.metadata_props.add()
         e.key = k
         e.value = str(v)
     onnx.save(mo, str(out))
+    # model_out 里的 config.json 是底模原文件复制来的（n_speakers 仍是 174）。
+    # 它不参与 sherpa 推理，但会被组包器原样打进 zip；下次把它当底模复用时会
+    # 触发“config 与 checkpoint 说话人数不一致”。这里同步成交付态。
+    _sync_config_json(
+        base, out.parent,
+        n_speakers=n,
+        sample_rate=int(hps.data.sampling_rate),
+        add_blank=bool(hps.data.add_blank),
+    )
     return {"onnx": str(out), "bytes": out.stat().st_size, "meta": meta}
+
+
+def _sync_config_json(
+    base: Path,
+    out_dir: Path,
+    *,
+    n_speakers: int,
+    sample_rate: int,
+    add_blank: bool,
+) -> None:
+    """把导出目录的 config.json 同步为交付态（保留其余超参数）。"""
+    src = Path(base) / "config.json"
+    if not src.is_file():
+        return
+    dst = Path(out_dir) / "config.json"
+    if not dst.is_file():
+        return
+    try:
+        cfg = json.loads(dst.read_text(encoding="utf-8"))
+        data = cfg.setdefault("data", {})
+        data["n_speakers"] = int(n_speakers)
+        data["sampling_rate"] = int(sample_rate)
+        data["add_blank"] = bool(add_blank)
+        tmp = dst.with_name(dst.name + ".tmp")
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, dst)
+    except Exception as e:  # noqa: BLE001 - 只是元数据一致性，不该阻断导出
+        log("warn", f"同步 config.json 失败（不影响 ONNX 推理）：{e}")

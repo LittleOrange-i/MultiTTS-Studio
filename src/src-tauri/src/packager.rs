@@ -1310,10 +1310,15 @@ pub fn onnx_metadata(path: &std::path::Path) -> std::collections::HashMap<String
     out
 }
 
-/// 解析本次打包应写入的实际参数：sample_rate、speaker_id、n_speakers。
-fn resolve_speaker_params(req: &PackRequest, model_root: &std::path::Path) -> (u32, String, Option<u32>) {
+/// 解析本次打包应写入的实际参数：sample_rate、speaker_id、n_speakers、
+/// 以及模型导出时记录的 `mtts_speaker_id`（用于一致性校验）。
+fn resolve_speaker_params(
+    req: &PackRequest,
+    model_root: &std::path::Path,
+) -> (u32, String, Option<u32>, Option<String>) {
     let mut sample_rate = req.sample_rate;
     let mut n_speakers: Option<u32> = None;
+    let mut recorded_sid: Option<String> = None;
     let mut speaker_id = req.speaker_id.clone().unwrap_or_else(|| "0".to_string());
 
     // 优先读主模型 model.onnx；旧实现取 read_dir 的第一个 .onnx，
@@ -1340,20 +1345,22 @@ fn resolve_speaker_params(req: &PackRequest, model_root: &std::path::Path) -> (u
             sample_rate = meta.get("sample_rate").and_then(|v| v.parse().ok()).unwrap_or(0);
         }
         n_speakers = meta.get("n_speakers").and_then(|v| v.parse().ok());
+        recorded_sid = meta
+            .get("mtts_speaker_id")
+            .filter(|s| s.parse::<u32>().is_ok())
+            .cloned();
         if req.speaker_id.is_none() {
-            // 本项目微调/适配产物会把新音色写在最后一行，并在 ONNX metadata
-            // 写入 mtts_speaker_id。没有该标记的第三方底模保持旧的 0 号缺省。
-            speaker_id = meta
-                .get("mtts_speaker_id")
-                .filter(|s| s.parse::<u32>().is_ok())
-                .cloned()
+            // 本项目微调/适配产物会把新音色写在 ONNX metadata。没有该标记的
+            // 第三方底模保持旧的 0 号缺省。
+            speaker_id = recorded_sid
+                .clone()
                 .unwrap_or_else(|| "0".to_string());
         }
     }
     if sample_rate == 0 {
         sample_rate = 8000;
     }
-    (sample_rate, speaker_id, n_speakers)
+    (sample_rate, speaker_id, n_speakers, recorded_sid)
 }
 
 /// README.txt 内容 —— 手机端三步图文（文档 §5 Step 5 要求"自动附一份"）
@@ -1398,7 +1405,12 @@ fn is_packaging_noise(rel: &Path) -> bool {
         // 试听产物（preview-*.wav / preview_*.wav）不应进包
         || rel
             .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase().starts_with("preview"))
+            .map(|n| {
+                let name = n.to_string_lossy().to_lowercase();
+                // README* 也不应进包：sherpa 加载器会读模型目录里的 README
+                // 判定 Kokoro/Kitten/Matcha 分支，混入无关说明可能走错分支。
+                name.starts_with("preview") || name.starts_with("readme")
+            })
             .unwrap_or(false)
 }
 
@@ -1526,7 +1538,21 @@ pub fn pack_offline_package(
 
     // ── 阶段 2：生成 config.yaml ──
     send_stage("config", "正在生成 config.yaml…");
-    let (sample_rate, speaker_id, n_speakers) = resolve_speaker_params(req, &model_root);
+    let (sample_rate, speaker_id, n_speakers, recorded_sid) =
+        resolve_speaker_params(req, &model_root);
+    // 音色参数一致性：调用方显式传入的 speakerId 必须与模型导出时记录的
+    // 实际训练行一致。不一致时宁可拒绝打包，也不产出“能导入但播放错误
+    // 说话人”的包（本地试听正常、手机上音色完全不对，极难排查）。
+    if let (Some(req_sid), Some(rec_sid)) = (req.speaker_id.as_deref(), recorded_sid.as_deref()) {
+        if req_sid.trim() != rec_sid.trim() {
+            return Err(format!(
+                "speakerId「{}」与模型导出时记录的 mtts_speaker_id「{}」不一致：\
+                 继续打包会让手机播放错误的说话人。请重新转译，或清空手动填写的 \
+                 speakerId，让后端使用模型记录值。",
+                req_sid, rec_sid
+            ));
+        }
+    }
     if let Some(n) = n_speakers {
         let sid: u32 = speaker_id.parse().unwrap_or(u32::MAX);
         if sid >= n {

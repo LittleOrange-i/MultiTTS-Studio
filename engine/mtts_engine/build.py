@@ -88,7 +88,13 @@ def _reference_asr_pairs(spec: dict, work_dir: Path, source_kind: str,
             return pairs
         slice_paths = [p for p, _ in pairs]
     elif ref_audio and Path(ref_audio).is_file():
-        clips, report = slice_reference(ref_audio, sr=16000)
+        # 真声入训是**增强项**：参考音频是音乐/噪声/过短时 slice_reference
+        # 会抛错，但三大模型语料本身仍可微调，绝不能因此让整个构建失败。
+        try:
+            clips, report = slice_reference(ref_audio, sr=16000)
+        except Exception as e:  # noqa: BLE001
+            log("warn", f"参考音频切片失败（{e}）；已跳过真声入训，改用纯三大模型语料")
+            return pairs
         log("info", f"参考音频切出 {len(clips)} 段有效人声；质检：{report['hint']}")
         out_dir = work_dir / "corpus" / "reference"
         slice_paths = [save_wav(out_dir / f"ref-{i:03d}.wav", c, 16000)
@@ -118,6 +124,47 @@ def _reference_asr_pairs(spec: dict, work_dir: Path, source_kind: str,
             usable += 1
     log("info", f"参考音频转写：{usable}/{len(slice_paths)} 段拿到 ≥2 汉字的可用文本")
     return [(p, texts.get(p) or (t or "")) for p, t in pairs]
+
+
+# 交付态回归语料：覆盖陈述、疑问、数字/量词、长句，配合不同 length_scale
+# 检查“换内容/换语速后是否仍然稳定出声”。真正逐个试听仍需人工，但静音、
+# 截断、模型结构损坏这类问题必须在构建阶段拦住。
+DELIVERY_TEXTS = [
+    CALIB_SENTENCES[0],
+    CALIB_SENTENCES[1],
+    "请把这份文件打印三份，下午交给我。",
+    "你吃晚饭了没有？",
+]
+
+
+def _delivery_probe(model: VitsModel, frontend: TextFrontend, speaker_id: int,
+                    speeds: tuple[float, ...] = (0.9, 1.0, 1.1)) -> dict:
+    """交付态多内容 × 多语速回归：返回实测时长/RMS/F0 与失败原因。"""
+    checks: list[dict] = []
+    problems: list[str] = []
+    for ti, text in enumerate(DELIVERY_TEXTS):
+        ids = frontend(text)
+        for speed in speeds:
+            wav = model.synth(ids, speaker_id, noise_scale=0.667,
+                              noise_scale_w=0.8, length_scale=float(speed))
+            rms = float(np.sqrt(np.mean(np.square(wav)))) if wav.size else 0.0
+            dur = float(wav.size) / max(1, model.sample_rate)
+            f0 = f0_median(wav, model.sample_rate)
+            ok = dur >= 0.25 and rms > 1e-5
+            checks.append({
+                "text_index": ti,
+                "length_scale": float(speed),
+                "duration_s": round(dur, 2),
+                "rms": round(rms, 6),
+                "f0": round(float(f0), 1),
+                "ok": bool(ok),
+            })
+            if not ok:
+                problems.append(
+                    f"第 {ti + 1} 句 @{speed:.1f}x 输出异常"
+                    f"（时长 {dur:.2f}s / rms {rms:.2e}）"
+                )
+    return {"ok": not problems, "checks": checks, "problems": problems}
 
 
 def run_build(spec: dict) -> dict:
@@ -197,7 +244,11 @@ def run_build(spec: dict) -> dict:
     log("info", f"声纹编码器：{encoder.describe()}")
 
     model = VitsModel(base_onnx, threads=int(spec.get("threads", 4)))
-    frontend = TextFrontend(base_dir)
+    # 文本前端必须与底模 ONNX 的 metadata 一致（punctuation/add_blank），
+    # 并且要和手机端 sherpa-onnx 的加载规则一致。
+    frontend = TextFrontend(base_dir,
+                            punctuation=model.meta.get("punctuation"),
+                            add_blank=model.add_blank)
     target, n_clips = target_embedding(encoder, clips, 16000, model.sample_rate)
     log("info", f"目标声纹来自 {n_clips} 段音频，共 {sum(c.size/16000 for c in clips):.1f}s")
 
@@ -246,7 +297,8 @@ def run_build(spec: dict) -> dict:
         # 再做 VAD 切段会把子段音频配上整句音素，造成训练标签错位。
         # 因此 TTS/ASR 语料按整条保存，不再二次 VAD 切段。
         ds_info = prepare_dataset([w for w, _ in pair_rows], work_dir / "dataset",
-                                  base_dir, model_sr=model.sample_rate, vad=False)
+                                  base_dir, model_sr=model.sample_rate, vad=False,
+                                  frontend=frontend)
         # 文本 → 音素 id。
         # ⚠️ prepare_dataset 会把音频**重命名**（dataset/wavs/clip0000_00.wav），
         # 必须用它返回的 mapping 对齐音频路径 —— 此前直接拼「原始文件名」，
@@ -260,6 +312,15 @@ def run_build(spec: dict) -> dict:
             if not segs:
                 skipped_corpus += 1
                 log("warn", f"语料 {Path(w).name} 没有可用切段（解码失败或过短），已跳过")
+                continue
+            # ASR 常把数字/英文原样输出，而底模 lexicon 只有汉字音素。
+            # 静默丢弃这些字符会让「音频内容」与「音素序列」错位，
+            # 比少几条语料更伤音色/韵律，因此整条跳过。
+            oov = frontend.oov_chars(t)
+            if oov:
+                skipped_corpus += 1
+                log("warn", f"语料「{t[:18]}…」含底模词表外字符 "
+                            f"{''.join(sorted(oov))[:12]}，已跳过（避免音素/音频错配）")
                 continue
             ids = frontend(t)
             if len(ids) > 4:
@@ -310,6 +371,11 @@ def run_build(spec: dict) -> dict:
             init_from_sid=best_sid,
             target_f0=target_f0,
             probe_ids=frontend(CALIB_SENTENCES[0]),
+            # 契约校验：底模 ONNX 的采样率/说话人数/add_blank 必须与
+            # config.json + G_AISHELL.pth 完全一致，否则拒绝训练。
+            expected_n_speakers=model.n_speakers,
+            expected_sample_rate=model.sample_rate,
+            expected_add_blank=model.add_blank,
         )
         # ── 交付态闭环：导出 → 复验音区 → 不达标自动续训（≤2 次）──
         # 训练内探针（torch 域）与交付态（ONNX）存在系统性偏差：前者曾报
@@ -318,20 +384,24 @@ def run_build(spec: dict) -> dict:
         from .finetune import export_full_onnx
         vendor_dir = Path(spec.get("vendor_dir") or (Path(__file__).resolve().parent.parent / "vendor" / "vits_chinese"))
 
-        def _export_and_verify(g_pth: str):
+        def _export_and_verify(g_pth: str, sid: int, total: int):
+            # speaker_id 必须同时传给导出器：它决定 ONNX metadata
+            # `mtts_speaker_id`，组包器据此写 config.yaml 的 speakerId。
             exp = export_full_onnx(
                 g_pth=g_pth, base_dir=base_dir, vendor_dir=vendor_dir,
-                out_onnx=out_onnx, n_speakers=n_speakers,
+                out_onnx=out_onnx, n_speakers=total, speaker_id=sid,
             )
             log("info", f"完整导出：{exp['bytes']/2**20:.1f} MiB，"
-                        f"n_speakers={exp['meta']['n_speakers']}，sr={exp['meta']['sample_rate']}")
+                        f"n_speakers={exp['meta']['n_speakers']}，"
+                        f"sid={exp['meta']['mtts_speaker_id']}，"
+                        f"sr={exp['meta']['sample_rate']}")
             vf = VitsModel(out_onnx)
-            w = vf.synth(frontend(CALIB_SENTENCES[0]), speaker_id, noise_scale=0.0, noise_scale_w=0.0)
+            w = vf.synth(frontend(CALIB_SENTENCES[0]), sid, noise_scale=0.0, noise_scale_w=0.0)
             gen_f0 = f0_median(w, vf.sample_rate)
             model_f0s = []
             _step = max(1, vf.n_speakers // 12)
-            for sid in range(0, vf.n_speakers, _step):
-                wv = vf.synth(frontend(CALIB_SENTENCES[0]), sid,
+            for probe_sid in range(0, vf.n_speakers, _step):
+                wv = vf.synth(frontend(CALIB_SENTENCES[0]), probe_sid,
                               noise_scale=0.0, noise_scale_w=0.0)
                 fv = f0_median(wv, vf.sample_rate)
                 if fv > 0:
@@ -344,7 +414,7 @@ def run_build(spec: dict) -> dict:
         speaker_id = ft["new_sid"]
         n_speakers = ft["n_speakers"]
         stage("export", "从微调权重完整导出 ONNX（dec/dp/flow 全在内）…")
-        exp, gen_f0, model_f0s = _export_and_verify(ft["g_pth"])
+        exp, gen_f0, model_f0s = _export_and_verify(ft["g_pth"], speaker_id, n_speakers)
         score = calibration.z(float(np.dot(W[best_sid], target)))
         pitch = pitch_report(target_f0, gen_f0, model_f0s or [gen_f0])
         # 交付态不达标：从上轮权重续训再复验（最多 2 次额外尝试，轮数逐次加倍）
@@ -368,9 +438,15 @@ def run_build(spec: dict) -> dict:
                 resume_g_pth=ft["g_pth"],
                 # 与首轮/交付态复验同源：同一句校准文本、同样的确定性采样
                 probe_ids=frontend(CALIB_SENTENCES[0]),
+                # 续训权重是上一轮产物：emb_g 已是扩展后的行数，不再拿底模
+                # metadata 的 n_speakers 做相等校验（否则每次续训都误报）。
+                expected_n_speakers=None,
+                expected_sample_rate=model.sample_rate,
+                expected_add_blank=model.add_blank,
             )
             ft = {**ft2, "losses": ft.get("losses", []) + ft2.get("losses", [])}
-            exp, gen_f0, model_f0s = _export_and_verify(ft["g_pth"])
+            exp, gen_f0, model_f0s = _export_and_verify(
+                ft["g_pth"], int(ft["new_sid"]), int(ft["n_speakers"]))
             pitch = pitch_report(target_f0, gen_f0, model_f0s or [gen_f0])
         opt = {"mode": "finetune", "score": round(score, 3), "cosine": 0.0,
                "baseline_score": round(score, 3), "improvement": 0.0,
@@ -438,9 +514,30 @@ def run_build(spec: dict) -> dict:
     stage("verify", "用交付态模型独立复验…")
     ver = verify_model(out_onnx, frontend, encoder, target, speaker_id, model.sample_rate,
                        calibration=calibration, target_f0=target_f0)
-    if not ver["loadable"]:
-        raise RuntimeError("交付态模型无法合成语音，构建失败")
+    if not ver["loadable"] or float(ver.get("rms") or 0.0) <= 1e-6:
+        raise RuntimeError("交付态模型无法合成有效语音（静音/空波形），构建失败")
     final = VitsModel(out_onnx)
+    # 交付态必须与训练时的音色参数一致：说话人表行数、导出时记录的 sid。
+    # 这两项任何一项错，手机就会播放别的底模音色 —— 本地试听却完全正常。
+    if mode == "finetune":
+        if int(final.n_speakers) != int(n_speakers):
+            raise RuntimeError(
+                f"交付态 n_speakers={final.n_speakers} 与训练结果 {n_speakers} 不一致"
+            )
+        meta_sid = final.meta.get("mtts_speaker_id")
+        if str(meta_sid) != str(int(speaker_id)):
+            raise RuntimeError(
+                f"交付态 mtts_speaker_id={meta_sid} 与训练 sid={speaker_id} 不一致；"
+                "组包后手机端会播放错误的说话人"
+            )
+    delivery = _delivery_probe(final, frontend, int(speaker_id))
+    if not delivery["ok"]:
+        raise RuntimeError(
+            "交付态多内容/多语速验证未通过（模型可能已损坏）："
+            + "；".join(delivery["problems"][:4])
+        )
+    log("info", f"交付态回归：{sum(1 for c in delivery['checks'] if c['ok'])}/"
+                f"{len(delivery['checks'])} 项通过（{len(DELIVERY_TEXTS)} 句 × 3 种语速）")
     preview_ids = frontend(preview_text)
     preview = final.synth(preview_ids, speaker_id, noise_scale=0.667, noise_scale_w=0.8)
     preview_path = save_wav(work_dir / f"preview-{voice_code}.wav", preview, final.sample_rate)
@@ -484,6 +581,7 @@ def run_build(spec: dict) -> dict:
         "source_seconds": round(sum(c.size / 16000 for c in clips), 2),
         "optimization": opt,
         "verification": ver,
+        "delivery_checks": delivery,
         "preview_wav": preview_path,
         "preview_text": preview_text,
         "bank": bank_info,

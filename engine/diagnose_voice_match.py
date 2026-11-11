@@ -66,7 +66,9 @@ def cepstral_feat(w, sr, model_sr=8000, n_mfcc=20):
                              fmin=60, fmax=min(3800, model_sr // 2 - 100))
     m = m - m.mean(axis=1, keepdims=True)
     d = librosa.feature.delta(m)
-    v = np.concatenate([m.mean(1), m.std(1), d.mean(1)]).astype(np.float32)
+    # 与 metrics.cepstral_embedding 完全一致：CMN 后 m.mean(1) 恒为 0，
+    # 保留它只会引入 20 个无效维度，让诊断与生产度量产生偏差。
+    v = np.concatenate([m.std(1), d.mean(1)]).astype(np.float32)
     v = (v - v.mean()) / (v.std() + 1e-9)
     return v / (np.linalg.norm(v) + 1e-8)
 
@@ -92,7 +94,8 @@ def main() -> int:
     onnx_path = onnx_files[0]
     print(f"使用模型：{onnx_path.name}")
     m = VitsModel(onnx_path)
-    fe = TextFrontend(base)
+    fe = TextFrontend(base, punctuation=m.meta.get("punctuation"),
+                      add_blank=m.add_blank)
     print(f"底模：{m.n_speakers} 说话人 / {m.sample_rate} Hz / add_blank={m.add_blank}")
 
     # ── 1. 参考音频音高 ──

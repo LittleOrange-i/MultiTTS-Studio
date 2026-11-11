@@ -134,8 +134,10 @@ def zip_package(model_dir: Path, out_zip: Path, engine: str, code: str, voice_na
             continue
         if p.suffix.lower() in (".md", ".gitattributes"):
             continue
-        # 试听产物不进包（MultiTTS 只认模型与 G2P 资源）
-        if p.name.startswith("preview"):
+        # 试听产物不进包（MultiTTS 只认模型与 G2P 资源）。
+        # README* 同样排除：sherpa 加载器会读模型目录里的 README 判定
+        # Kokoro/Kitten/Matcha 分支，无关说明可能让 VITS 走错分支。
+        if p.name.lower().startswith("preview") or p.name.lower().startswith("readme"):
             continue
         files.append((f"{engine}/{code}/{rel.as_posix()}", p))
 

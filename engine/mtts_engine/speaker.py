@@ -43,7 +43,7 @@ class SpeakerEncoder:
         if prefer in ("auto", "cepstral"):
             self.kind = "cepstral"
             from .metrics import cepstral_dim
-            self.dim = cepstral_dim(20)  # mean20 + std20 + delta_mean20 = 60
+            self.dim = cepstral_dim(20)  # std20 + delta_mean20 = 40（CMN 后均值维恒为 0，已剔除）
             log("info", "声纹编码器：CMN 倒谱（8k 窄带下的默认选择，见 metrics.cepstral_embedding）")
             return
         if prefer in ("auto", "wavlm"):
