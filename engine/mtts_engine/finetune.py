@@ -67,6 +67,23 @@ from .metrics import f0_median
 from .util import log, progress, stage
 from .vits import TextFrontend
 
+# ── 训练目标项的权重与梯度裁剪（必须与上游 vits_chinese/losses.py + train.py 同量级）──
+#
+# 上游 `train.py`：
+#     loss_gen_all = loss_gen + loss_fm + loss_mel + loss_dur + loss_kl
+# 其中 `losses.kl_loss` 内部先 `torch.sum(kl * z_mask)` **再除以 `torch.sum(z_mask)`**，
+# 是「按遮蔽元素数的均值」；`loss_mel = F.l1_loss(...) * c_mel` 也是均值尺度。
+# 两者因此可比（实测上游同批数据：mel≈40 / kl≈172 / dur≈3），梯度不会互相压制。
+#
+# `DUR_LOSS_WEIGHT`：`SynthesizerTrn.forward` 内部的 `l_length` 已经除过 `sum(x_mask)`，
+# 上游直接以 1.0 相加；写成 1e-4 会让时长预测器（dp）几乎收不到梯度，
+# 语速与韵律只能沿用底模 —— 转译后「语速不对/韵律平」的根源之一。
+# `GRAD_CLIP_NORM`：上游对生成器**不做裁剪**（`clip_grad_value_(net_g.parameters(), None)`）。
+# 旧实现固定裁到 1.0，而 KL 未归一化时梯度范数达 1e5 级，等于把有效学习率压到 1e-6，
+# 解码器（决定音色）几乎学不动；对微调保留一个宽松的上限，只抑制热身期的尖峰。
+DUR_LOSS_WEIGHT = 1.0
+GRAD_CLIP_NORM = 10.0
+
 
 def _import_vendor(vendor_dir: Path):
     """把 vendored vits_chinese 加进 sys.path，并为 monotonic_align 打桩。
@@ -685,12 +702,21 @@ def finetune(
             )
             # 个别帧的均差×窄先验会把元素推到 1e6 级、主导整个 batch —— 限幅保梯度方向
             kl_elem = torch.clamp(kl_elem, max=100.0)
-            loss_kl = torch.sum(kl_elem * y_mask) * c_kl
-            loss = loss_mel + loss_dur * 1e-4 + loss_kl
+            # ⚠️ 关键修复：必须按「遮蔽元素数」归一化。
+            # 旧实现是裸 `torch.sum(kl_elem * y_mask)`（= B×H×T 全量求和），
+            # 与同样是均值尺度的 mel 项差了 3~4 个数量级。实测同一批数据：
+            #   loss_mel≈40，loss_kl≈1.7e5（占比 99.98%），KL 梯度是 mel 的 3369 倍。
+            # 后果：整个优化方向由 KL 主导（只训 enc_q/emb_g），而决定**音色**的
+            # 解码器 dec 只拿到 0.03% 的梯度，再叠加固定裁剪到 1.0，等于完全学不动
+            # —— 这正是「音区勉强对上、音色与目标完全不符、听感发闷发抖」的根因。
+            # 上游 `losses.kl_loss` 的写法是 `sum(kl * z_mask) / sum(z_mask)`，
+            # 这里与其对齐（同样以 y_mask 的帧数做分母）。
+            loss_kl = torch.sum(kl_elem * y_mask) / (y_mask.sum() + 1e-6) * c_kl
+            loss = loss_mel + loss_dur * DUR_LOSS_WEIGHT + loss_kl
 
             opt.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+            torch.nn.utils.clip_grad_norm_(trainable, GRAD_CLIP_NORM)
             opt.step()
             run += float(loss.item())
             nb += 1
