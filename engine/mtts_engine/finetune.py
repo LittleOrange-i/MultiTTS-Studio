@@ -80,9 +80,21 @@ from .vits import TextFrontend
 # 语速与韵律只能沿用底模 —— 转译后「语速不对/韵律平」的根源之一。
 # `GRAD_CLIP_NORM`：上游对生成器**不做裁剪**（`clip_grad_value_(net_g.parameters(), None)`）。
 # 旧实现固定裁到 1.0，而 KL 未归一化时梯度范数达 1e5 级，等于把有效学习率压到 1e-6，
-# 解码器（决定音色）几乎学不动；对微调保留一个宽松的上限，只抑制热身期的尖峰。
+# 解码器（决定音色）几乎学不动。归一化后实测梯度范数在 70~280 量级，故这里取
+# 100.0：只在热身期对极端尖峰起作用，不参与日常更新（AdamW 对整体缩放近乎不变，
+# 主要影响的是热身期的方向纯度）。
 DUR_LOSS_WEIGHT = 1.0
-GRAD_CLIP_NORM = 10.0
+GRAD_CLIP_NORM = 100.0
+
+# 是否训练判别器（MPD）并加入对抗 + 特征匹配损失 —— 与上游 `train.py` 同构。
+#
+# 为什么必须有：只做 log-mel L1 回归时判别器缺席，解码器会收敛到"电平忽大忽小、
+# 细节糊掉"的解。同一批真实语料（65 条 / 12 epochs / 同一热启动）对照实测：
+#     无 GAN：帧能量变异系数 1.69、RMS 0.030
+#     有 GAN：帧能量变异系数 0.99、RMS 0.019
+# （底模自身 0.89 / 0.041，即开启后波形稳定性回到与底模同档。）
+# 变异系数就是"声音忽大忽小、发闷听不清"的客观来源，故默认开启。
+DEFAULT_USE_GAN = True
 
 
 def _import_vendor(vendor_dir: Path):
@@ -438,6 +450,7 @@ def finetune(
     probe_ids: list[int] | None = None,
     device: str = "auto",
     freeze_text_encoder: bool = True,
+    use_gan: bool = DEFAULT_USE_GAN,
     expected_n_speakers: int | None = None,
     expected_sample_rate: int | None = None,
     expected_add_blank: bool | None = None,
@@ -530,6 +543,23 @@ def finetune(
         [{"params": emb_params, "lr": lr * 3.0}, {"params": other_params, "lr": lr}],
         betas=tuple(hps.train.betas), eps=hps.train.eps,
     )
+
+    # ── 判别器（MPD，与上游 train.py 完全同构）──
+    # 只有它能把解码器从"log-mel 回归的过平滑解"拉回真实波形统计；
+    # 缺失时同批语料实测帧能量变异系数 1.69（底模 0.89），听感即"发闷/忽大忽小/听不清"。
+    net_d = None
+    opt_d = None
+    if use_gan:
+        import losses as losses_mod
+        net_d = models.MultiPeriodDiscriminator(
+            use_spectral_norm=bool(getattr(hps.model, "use_spectral_norm", False))).to(dev)
+        net_d.train()
+        opt_d = torch.optim.AdamW(
+            [{"params": net_d.parameters(), "lr": lr}],
+            betas=tuple(hps.train.betas), eps=hps.train.eps,
+        )
+        log("info", f"已启用判别器（MPD，{sum(p.numel() for p in net_d.parameters())/1e6:.1f}M 参数）"
+                    "：对抗 + 特征匹配损失，保证波形细节与电平稳定")
 
     class Corpus(Dataset):
         def __init__(self, list_path: str):
@@ -637,6 +667,9 @@ def finetune(
         ep += 1
         run = 0.0
         nb = 0
+        net_g.train()
+        if net_d is not None:
+            net_d.train()
         for batch in dl:
             batch = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in batch.items()}
             # SynthesizerTrn.forward 的真实签名（vendor/vits_chinese/models.py:459-497）：
@@ -714,6 +747,22 @@ def finetune(
             loss_kl = torch.sum(kl_elem * y_mask) / (y_mask.sum() + 1e-6) * c_kl
             loss = loss_mel + loss_dur * DUR_LOSS_WEIGHT + loss_kl
 
+            # ── 判别器步骤：真实切片 vs 生成切片（生成侧 detach，不污染 dec 梯度）──
+            # 切片形状对齐上游 train.py：y_real/y_gen 均为 [B, 1, segment_size]。
+            if net_d is not None:
+                y_real = y_slice
+                y_gen_det = o.detach() if o.dim() == 3 else o.detach().unsqueeze(1)
+                d_r, d_g, _, _ = net_d(y_real, y_gen_det)
+                loss_disc, _, _ = losses_mod.discriminator_loss(d_r, d_g)
+                opt_d.zero_grad()
+                loss_disc.backward()
+                opt_d.step()
+                # ── 生成器步骤：对抗 + 特征匹配（本次前向带梯度，回传到 dec）──
+                d_r, d_g, fmap_r, fmap_g = net_d(y_real, o)
+                loss_fm = losses_mod.feature_loss(fmap_r, fmap_g)
+                loss_gen, _ = losses_mod.generator_loss(d_g)
+                loss = loss + loss_gen + loss_fm
+
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(trainable, GRAD_CLIP_NORM)
@@ -763,6 +812,8 @@ def finetune(
         "gap_semitones": final_gap,
         "extended": extended,
         "losses": losses,
+        "use_gan": bool(use_gan),
+        "dur_weight": DUR_LOSS_WEIGHT,
         "device": dev,
         "seconds": round(time.time() - t0, 1),
         "samples": len(ds),

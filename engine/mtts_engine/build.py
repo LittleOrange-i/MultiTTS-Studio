@@ -138,10 +138,20 @@ DELIVERY_TEXTS = [
 
 
 def _delivery_probe(model: VitsModel, frontend: TextFrontend, speaker_id: int,
-                    speeds: tuple[float, ...] = (0.9, 1.0, 1.1)) -> dict:
-    """交付态多内容 × 多语速回归：返回实测时长/RMS/F0 与失败原因。"""
+                    speeds: tuple[float, ...] = (0.9, 1.0, 1.1),
+                    *, ref_rms: float = 0.0) -> dict:
+    """交付态多内容 × 多语速回归：返回实测时长/RMS/F0 与失败原因。
+
+    `ref_rms` 给定时（调用方传目标语料的实测电平），额外校验「输出电平是否与目标
+    同档」。这一条是 2026-11-11 补的：此前的门槛只有 `rms > 1e-5`（≈只要不是
+    全静音就算过），而真实的坏模型输出 RMS 0.0087（仅为目标 0.041 的 1/5）却
+    全部通过 —— 听感就是「声音极小、发闷、听不清」。电平由 log-mel L1 直接约束，
+    正常收敛必然落在目标附近，故 4 倍带宽足够严、也不易误杀。
+    """
     checks: list[dict] = []
     problems: list[str] = []
+    lo = ref_rms / 4.0 if ref_rms > 0 else 0.0
+    hi = ref_rms * 4.0 if ref_rms > 0 else 0.0
     for ti, text in enumerate(DELIVERY_TEXTS):
         ids = frontend(text)
         for speed in speeds:
@@ -150,7 +160,7 @@ def _delivery_probe(model: VitsModel, frontend: TextFrontend, speaker_id: int,
             rms = float(np.sqrt(np.mean(np.square(wav)))) if wav.size else 0.0
             dur = float(wav.size) / max(1, model.sample_rate)
             f0 = f0_median(wav, model.sample_rate)
-            ok = dur >= 0.25 and rms > 1e-5
+            ok = dur >= 0.25 and rms > 1e-5 and (ref_rms <= 0 or lo <= rms <= hi)
             checks.append({
                 "text_index": ti,
                 "length_scale": float(speed),
@@ -160,11 +170,12 @@ def _delivery_probe(model: VitsModel, frontend: TextFrontend, speaker_id: int,
                 "ok": bool(ok),
             })
             if not ok:
-                problems.append(
-                    f"第 {ti + 1} 句 @{speed:.1f}x 输出异常"
-                    f"（时长 {dur:.2f}s / rms {rms:.2e}）"
-                )
-    return {"ok": not problems, "checks": checks, "problems": problems}
+                reason = (f"时长 {dur:.2f}s / rms {rms:.2e}"
+                          + (f"（目标电平 {ref_rms:.3f}，合理区间 {lo:.3f}~{hi:.3f}）"
+                             if ref_rms > 0 else ""))
+                problems.append(f"第 {ti + 1} 句 @{speed:.1f}x 输出异常（{reason}）")
+    return {"ok": not problems, "checks": checks, "problems": problems,
+            "ref_rms": round(float(ref_rms), 5)}
 
 
 def run_build(spec: dict) -> dict:
@@ -366,6 +377,9 @@ def run_build(spec: dict) -> dict:
             batch_size=int(spec.get("batch_size", 4)),
             lr=float(spec.get("lr", 2e-4)),
             device=spec.get("device", "auto"),
+            # 判别器（对抗 + 特征匹配）：缺它时解码器电平/细节不稳定（实测帧能量
+            # 变异系数 1.69 → 开启后 0.99，底模 0.89），默认开启。
+            use_gan=bool(spec.get("use_gan", True)),
             # 热启动 + 音区探针：新说话人嵌入以声纹最接近的底模说话人为起点，
             # 训练中真实合成量 F0 对齐参考（达标提前收敛，不足自动延长）
             init_from_sid=best_sid,
@@ -434,6 +448,7 @@ def run_build(spec: dict) -> dict:
                 new_sid=model.n_speakers, epochs=_more,
                 batch_size=int(spec.get("batch_size", 4)),
                 lr=float(spec.get("lr", 2e-4)), device=spec.get("device", "auto"),
+                use_gan=bool(spec.get("use_gan", True)),
                 init_from_sid=best_sid, target_f0=target_f0,
                 resume_g_pth=ft["g_pth"],
                 # 与首轮/交付态复验同源：同一句校准文本、同样的确定性采样
@@ -530,7 +545,9 @@ def run_build(spec: dict) -> dict:
                 f"交付态 mtts_speaker_id={meta_sid} 与训练 sid={speaker_id} 不一致；"
                 "组包后手机端会播放错误的说话人"
             )
-    delivery = _delivery_probe(final, frontend, int(speaker_id))
+    # 目标语料的实测电平作为交付态电平基准（clips 在作用域内，是目标音色的真声/仿音）
+    ref_rms = float(np.sqrt(np.mean(np.square(np.concatenate(clips))))) if clips else 0.0
+    delivery = _delivery_probe(final, frontend, int(speaker_id), ref_rms=ref_rms)
     if not delivery["ok"]:
         raise RuntimeError(
             "交付态多内容/多语速验证未通过（模型可能已损坏）："
