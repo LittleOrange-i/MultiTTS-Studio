@@ -29,6 +29,7 @@ import {
   XCircle,
 } from "lucide-vue-next";
 import { PLATFORMS, useAppStore, type Platform } from "@/stores/app";
+import { useBuildLogStore } from "@/stores/buildLog";
 import {
   buildVoiceModel,
   cancelOfflinePack,
@@ -89,6 +90,8 @@ import { cn } from "@/lib/utils";
 const route = useRoute();
 const router = useRouter();
 const store = useAppStore();
+/** 构建日志（实时会话）：写入门户在 startBuild 的事件回调，展示在「构建日志」页 */
+const buildLog = useBuildLogStore();
 
 const platform = computed(() => route.params.platform as Platform);
 const meta = computed(() => PLATFORMS.find((p) => p.id === platform.value));
@@ -776,6 +779,9 @@ async function startBuild(): Promise<boolean> {
   buildResult.value = null;
   buildFinalText.value = "";
   buildElapsed.value = 0;
+  // 开启一条实时会话：此后每个 Channel 事件都会进「构建日志」页，
+  // 向导页只展示进度，完整证据（含 detail 与 stderr）留给日志页。
+  buildLog.start(buildTaskId, voiceCode.value || "voice");
   buildTimer = setInterval(() => {
     buildElapsed.value += 1;
   }, 1000);
@@ -805,6 +811,8 @@ async function startBuild(): Promise<boolean> {
       },
       buildTaskId,
       (e: BuildEvent) => {
+        // 先写日志再更新界面：即使下面的分支抛错，事件也已留证
+        buildLog.pushEvent(e);
         if (e.type === "stage") {
           buildStage.value = e.message;
         } else if (e.type === "progress") {
@@ -831,6 +839,8 @@ async function startBuild(): Promise<boolean> {
   } catch (err) {
     buildError.value = err instanceof Error ? err.message : String(err);
     buildFinalText.value = `转译未完成（用时 ${buildElapsedText.value}）`;
+    // Rust 命令本身失败（如找不到 Python）不会有 error 事件，这里补一条终态
+    buildLog.fail(buildError.value);
     return false;
   } finally {
     if (buildTimer) {
@@ -838,6 +848,8 @@ async function startBuild(): Promise<boolean> {
       buildTimer = null;
     }
     building.value = false;
+    // 正常结束时收尾；出错时 fail 已把会话标记为 finished
+    buildLog.stop(`转译结束（用时 ${buildElapsedText.value}）`);
   }
 }
 
@@ -853,6 +865,7 @@ function verdictOk(verdict: string | null | undefined): boolean {
 }
 
 async function cancelBuild() {
+  buildLog.stop("用户取消构建（已请求终止子进程）");
   await cancelVoiceBuild(buildTaskId);
 }
 

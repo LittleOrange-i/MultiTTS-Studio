@@ -35,6 +35,7 @@ const commands = computed<Cmd[]>(() => {
     { group: "跳转", label: "素材库", hint: "扫描本地素材", run: () => router.push("/materials") },
     { group: "跳转", label: "音色库", hint: "我的音色资产", run: () => router.push("/voices") },
     { group: "跳转", label: "训练监控", hint: "资源与训练", run: () => router.push("/training") },
+    { group: "跳转", label: "构建日志", hint: "离线包制作全过程", run: () => router.push("/logs") },
     { group: "跳转", label: "设置", hint: "引擎/设备", run: () => router.push("/settings") },
   ];
   const plats: Cmd[] = PLATFORMS

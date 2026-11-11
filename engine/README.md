@@ -222,3 +222,46 @@ engine/
 - 组包：Rust `packager::pack_offline_package` 用 `speaker_id` / `sample_rate=0`（自动读
   ONNX metadata）产出 zip，并通过 `validate_package_zip`；真机导入成功（2026-11-06 第四轮修复后）。
 - 真机**音色质量**未达标（音区/相似度），这就是 finetune 转译路线成为唯一路线的原因。
+
+---
+
+## 7. 构建日志（排障证据链，2026-11-11 新增）
+
+离线包制作跨 Rust 编排层、Python 引擎与三方服务，此前只有 stdout 的进度事件被
+转成界面进度，**子进程 stderr 被直接丢弃**（`Stdio::null()`）—— Python traceback、
+第三方库告警、进程被系统杀掉的线索全部不可见，排障只能靠猜。
+
+现在每次构建都会落盘一份完整日志：
+
+```
+<data_dir>/logs/build/YYYYMMDD-HHMMSS-<音色编码>-<task前8位>.jsonl
+```
+
+每行一条 JSON 记录（`build_log::BuildLogRecord`），包含：
+
+| 字段 | 含义 |
+|---|---|
+| `ts` / `elapsed_ms` | 绝对时间（UTC）与相对构建开始的耗时 |
+| `level` | info / warn / error / debug |
+| `kind` | lifecycle / spec / stage / progress / log / stderr / stdout / result / done / error |
+| `message` | 人话文案 |
+| `detail` | 结构化附加信息（参数、度量、路径、traceback…） |
+
+覆盖的关键证据：
+
+1. **参数快照**：完整 spec（模式、档位、语料量、参考音频、数据目录）与解释器/引擎路径；
+2. **阶段边界**：每一步的开始与结束，用于判断"卡在哪一环"；
+3. **逐轮训练指标**：`finetune` 每个 epoch 的 mel / kl / dur / gan / fm 分项与
+   裁剪前梯度范数（`metrics` 字段）—— 上一轮定位"KL 占 99.98%、解码器学不动"
+   正是靠这组数；
+4. **子进程 stderr**：逐行记录并按内容推断级别，异常行同时实时推到界面；
+5. **非 JSON stdout**：第三方库直接 print 的内容也原样留证；
+6. **结论**：退出码、总耗时、产出摘要。
+
+前端入口：侧边栏「系统 → 构建日志」（`/logs`）。页面同时支持
+**实时会话**（本应用会话内的事件，向导页发起构建时即开始累积）与
+**历史文件**（应用重启后仍可回放），支持级别筛选、关键词搜索与结构化数据展开。
+
+实现位置：`src/src-tauri/src/build_log.rs`（写入/列表/读取，含单元测试）、
+`voice_builder.rs`（编排层接入与 stderr 捕获）、`src/src/stores/buildLog.ts`（实时缓冲）。
+

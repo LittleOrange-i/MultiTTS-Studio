@@ -86,6 +86,13 @@ const router = createRouter({
       meta: { inspector: "hidden", keepAlive: true },  // 音色库：筛选与选中态保留
     },
     {
+      path: "/logs",
+      name: "logs",
+      component: () => import("@/views/BuildLogView.vue"),
+      // 页面自带右栏内容（来源统计 / 排障提示 / 日志目录）
+      meta: { inspector: "own", keepAlive: true },  // 日志页：筛选条件与选中文件值得保留
+    },
+    {
       path: "/proxy",
       name: "proxy",
       component: () => import("@/views/ProxyView.vue"),

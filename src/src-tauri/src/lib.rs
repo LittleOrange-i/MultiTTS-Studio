@@ -14,6 +14,7 @@
 // 模块公开：供集成测试 / 自证示例 / 后续 Rust 内部模块直接调用；
 // 下方 `#[tauri::command]` 函数只是这些能力的 IPC 薄封装。
 pub mod assets;
+pub mod build_log;
 pub mod download;
 pub mod hardware;
 pub mod packager;
@@ -696,6 +697,9 @@ pub fn run() {
             voice_builder::build_voice_model,
             voice_builder::cancel_voice_build,
             voice_builder::synth_voice_preview,
+            build_log::list_build_logs,
+            build_log::read_build_log,
+            build_log::build_log_dir,
         ])
         .run(tauri::generate_context!())
         .expect("启动 MultiTTS Studio 失败");

@@ -1,6 +1,7 @@
 import type { Component } from "vue";
 import {
   AudioLines,
+  FileText,
   FolderOpen,
   Globe,
   Home,
@@ -94,6 +95,9 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     title: "系统",
     items: [
+      // 「构建日志」记录离线语音包制作全过程（参数/阶段/逐轮指标/stderr/退出状态），
+      // 落盘在 `<data_dir>/logs/build/*.jsonl`，是排障的主要证据来源。
+      { label: "构建日志", fullName: "构建日志", icon: FileText, to: "/logs" },
       { label: "代理", fullName: "网络代理", icon: Globe, to: "/proxy" },
       { label: "设置", fullName: "设置", icon: Settings, to: "/settings" },
     ],

@@ -47,7 +47,15 @@ pub enum BuildEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         similarity_z: Option<f64>,
     },
-    Error { message: String },
+    Error {
+        message: String,
+        /// Python 侧返回的 traceback（`__main__.py` 的异常出口已携带）。
+        ///
+        /// 此前 Rust 只取 `message`，traceback 被**静默丢弃**，排障时看不到
+        /// 出错函数与行号 —— 这是"只能靠猜"的直接来源之一。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        traceback: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,10 +75,16 @@ pub struct BuildResult {
     pub pitch: Option<serde_json::Value>,
     /// 交付态音色相似度 z 分数（finetune 路线；≥2.5 视为音色达标）
     pub similarity_z: Option<f64>,
+    /// 本次构建的日志文件（`logs/build/*.jsonl`）；日志不可用时为 None。
+    /// 前端据此直接跳转「构建日志」页定位问题。
+    pub log_path: Option<String>,
 }
 
 /// 数据目录：优先调用方传入，其次环境变量，最后用 `assets::app_data_dir()`。
-fn data_dir(override_dir: Option<&str>) -> PathBuf {
+///
+/// `pub(crate)`：`build_log` 模块需要与构建产物一致的数据目录口径，
+/// 复用同一实现避免两处各算一套导致"日志写这儿、构建写那儿"。
+pub(crate) fn data_dir(override_dir: Option<&str>) -> PathBuf {
     if let Some(d) = override_dir {
         if !d.trim().is_empty() {
             return PathBuf::from(d.trim());
@@ -290,6 +304,26 @@ fn list_voice_sources_blocking(spec: serde_json::Value) -> Result<Vec<serde_json
     Ok(out)
 }
 
+/// 把 JSONL 事件里**除协议字段外**的附加键打包成 detail。
+///
+/// Python 侧 `log(..., **extra)` 会把度量、路径、分数等结构化信息一并写进事件
+/// （例如每 epoch 的 `metrics`）。协议层（Channel）只需 level/message，
+/// 但这些附加字段正是排障时要查的证据，必须原样落进日志文件。
+fn extra_detail(v: &serde_json::Value, reserved: &[&str]) -> Option<serde_json::Value> {
+    let obj = v.as_object()?;
+    let mut out = serde_json::Map::new();
+    for (k, val) in obj {
+        if !reserved.contains(&k.as_str()) {
+            out.insert(k.clone(), val.clone());
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(out))
+    }
+}
+
 fn event_from_json(v: &serde_json::Value) -> Option<BuildEvent> {
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     match v.get("type").and_then(|t| t.as_str())? {
@@ -301,7 +335,11 @@ fn event_from_json(v: &serde_json::Value) -> Option<BuildEvent> {
             message: s("message"),
         }),
         "log" => Some(BuildEvent::Log { level: s("level"), message: s("message") }),
-        "error" => Some(BuildEvent::Error { message: s("message") }),
+        "error" => Some(BuildEvent::Error {
+            message: s("message"),
+            // Python `__main__.py` 的异常出口会带上 traceback，必须原样保留
+            traceback: v.get("traceback").and_then(|x| x.as_str()).map(String::from),
+        }),
         "done" => Some(BuildEvent::Done {
             model_dir: s("model_dir"),
             meta_path: v.get("meta_path").and_then(|x| x.as_str()).map(String::from),
@@ -320,6 +358,10 @@ fn event_from_json(v: &serde_json::Value) -> Option<BuildEvent> {
 }
 
 /// 启动一次音色模型构建（长任务，进度走 Channel）。
+///
+/// **日志**：本函数会把构建参数、环境路径、全部进度事件、子进程 stderr、
+/// 退出状态与耗时写入 `<data_dir>/logs/build/*.jsonl`（见 `build_log` 模块）。
+/// 日志只读不阻断：目录不可写时自动降级，构建照常进行。
 #[tauri::command]
 pub async fn build_voice_model(
     mut spec: serde_json::Value,
@@ -328,8 +370,50 @@ pub async fn build_voice_model(
     on_event: Channel<BuildEvent>,
 ) -> Result<BuildResult, String> {
     let data = data_dir(spec.get("data_dir").and_then(|v| v.as_str()));
-    let python = resolve_python(&data)?;
-    let engine = engine_dir()?;
+    let voice_code = spec
+        .get("voice_code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("voice")
+        .to_string();
+    // 日志写入器先建：后面任何一步失败（找 Python、找引擎目录、启动子进程）
+    // 都能留下可复现的证据，而不是只回给前端一行错误。
+    let log = Arc::new(crate::build_log::BuildLogWriter::create_or_disabled(
+        &data, &voice_code, &task_id, &spec,
+    ));
+    let log_path = {
+        let p = log.path();
+        if p.as_os_str().is_empty() {
+            None
+        } else {
+            Some(p.to_string_lossy().into_owned())
+        }
+    };
+    let python = match resolve_python(&data) {
+        Ok(p) => p,
+        Err(e) => {
+            log.finish("failed:python", &e, None);
+            return Err(e);
+        }
+    };
+    let engine = match engine_dir() {
+        Ok(p) => p,
+        Err(e) => {
+            log.finish("failed:engine", &e, None);
+            return Err(e);
+        }
+    };
+    log.push(
+        "info",
+        "lifecycle",
+        "构建环境已定位",
+        Some(serde_json::json!({
+            "python": python.to_string_lossy(),
+            "engine_dir": engine.to_string_lossy(),
+            "data_dir": data.to_string_lossy(),
+            "voice_code": voice_code,
+            "task_id": task_id,
+        })),
+    );
     // 把数据目录、work_dir、编码器缓存补成绝对路径，避免 Python 侧相对路径歧义
     if spec.get("data_dir").is_none() {
         spec["data_dir"] = serde_json::json!(data.to_string_lossy());
@@ -350,6 +434,19 @@ pub async fn build_voice_model(
         std::fs::write(&f, spec_str).map_err(|e| format!("写入构建参数失败：{e}"))?;
         f
     };
+    log.push(
+        "info",
+        "spec",
+        "构建参数已落盘",
+        Some(serde_json::json!({
+            "spec_file": spec_file.to_string_lossy(),
+            "mode": spec.get("mode"),
+            "epochs": spec.get("epochs"),
+            "corpus_size": spec.get("corpus_size"),
+            "ref_audio": spec.get("ref_audio"),
+            "source": spec.get("source"),
+        })),
+    );
 
     let pid = Arc::new(AtomicU32::new(0));
     {
@@ -357,7 +454,9 @@ pub async fn build_voice_model(
         map.insert(task_id.clone(), Arc::clone(&pid));
     }
 
+    let log_for_task = Arc::clone(&log);
     let result = tokio::task::spawn_blocking(move || -> Result<BuildResult, String> {
+        let log = log_for_task;
         let mut cmd = Command::new(&python);
         cmd.arg("-m").arg("mtts_engine").arg("build")
             .arg("--data-dir").arg(&data)
@@ -367,16 +466,99 @@ pub async fn build_voice_model(
         cmd.env("PYTHONIOENCODING", "utf-8");
         cmd.env("MTTS_DATA_DIR", &data);
         cmd.env("HF_HUB_DISABLE_SYMLINKS_WARNING", "1");
-        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+        // stderr 必须接管：Python 的 traceback、第三方库告警、被系统杀进程的线索
+        // 全在这里。旧实现用 `Stdio::null()` 直接丢弃，是排障只能靠猜的主因。
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         hide_console(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| format!("启动构建失败：{e}"))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("启动构建失败：{e}");
+                log.finish("failed:spawn", &msg, None);
+                return Err(msg);
+            }
+        };
         pid.store(child.id(), Ordering::Relaxed);
         let stdout = child.stdout.take().ok_or("无法读取构建输出")?;
+        // stderr 单独线程读取：与 stdout 并发消费，避免管道写满把子进程卡死
+        let stderr_handle = child.stderr.take().map(|err| {
+            let log = Arc::clone(&log);
+            let ch = on_event.clone();
+            std::thread::spawn(move || {
+                for_each_line_lossy(BufReader::new(err), |line| {
+                    if line.trim().is_empty() {
+                        return;
+                    }
+                    let lower = line.to_lowercase();
+                    // 级别推断：异常行升为 error/warn，其余按 debug 落盘（不推 UI，避免刷屏）
+                    let level = if lower.contains("traceback")
+                        || lower.contains("error")
+                        || lower.contains("exception")
+                        || line.contains("错误")
+                        || line.contains("失败")
+                    {
+                        "error"
+                    } else if lower.contains("warning")
+                        || lower.contains("warn")
+                        || line.contains("警告")
+                        || line.contains("已跳过")
+                    {
+                        "warn"
+                    } else {
+                        "debug"
+                    };
+                    log.push(level, "stderr", &line, None);
+                    if level != "debug" {
+                        let _ = ch.send(BuildEvent::Log {
+                            level: level.to_string(),
+                            message: line,
+                        });
+                    }
+                });
+            })
+        });
         let mut final_result: Option<BuildResult> = None;
         let mut error: Option<String> = None;
         for_each_line_lossy(BufReader::new(stdout), |line| {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { return };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                // stdout 上的非 JSON 行（第三方库直接 print、进度条等）同样留证
+                if !line.trim().is_empty() {
+                    log.push("debug", "stdout", &line, None);
+                }
+                return;
+            };
             if let Some(ev) = event_from_json(&v) {
+                // ── 落盘（进度带节流，见 BuildLogWriter::push_progress）──
+                match &ev {
+                    BuildEvent::Stage { stage, message } => {
+                        log.push("info", "stage", message, Some(serde_json::json!({ "stage": stage })));
+                    }
+                    BuildEvent::Progress { done, total, percent, message } => {
+                        log.push_progress(
+                            "progress",
+                            *percent,
+                            &format!("{message}（{done}/{total}）"),
+                        );
+                    }
+                    BuildEvent::Log { level, message } => {
+                        // 附加字段（如每 epoch 的 metrics）一并落盘，供日志页做筛选/对比
+                        log.push(
+                            level,
+                            "log",
+                            message,
+                            extra_detail(&v, &["type", "level", "message"]),
+                        );
+                    }
+                    BuildEvent::Error { message, traceback } => {
+                        log.push(
+                            "error",
+                            "error",
+                            message,
+                            traceback.as_ref().map(|t| serde_json::json!({ "traceback": t })),
+                        );
+                    }
+                    BuildEvent::Done { .. } => {}
+                }
                 if let BuildEvent::Done { model_dir, meta_path, speaker_id, sample_rate,
                                          n_speakers, score, preview_wav, seconds,
                                          verdict, pitch, similarity_z } = &ev {
@@ -387,22 +569,65 @@ pub async fn build_voice_model(
                         preview_wav: preview_wav.clone(), seconds: *seconds,
                         verdict: verdict.clone(), pitch: pitch.clone(),
                         similarity_z: *similarity_z,
+                        log_path: log_path.clone(),
                     });
+                    log.push(
+                        "info",
+                        "result",
+                        "构建产出摘要",
+                        Some(serde_json::json!({
+                            "model_dir": model_dir,
+                            "speaker_id": speaker_id,
+                            "sample_rate": sample_rate,
+                            "n_speakers": n_speakers,
+                            "score": score,
+                            "similarity_z": similarity_z,
+                            "verdict": verdict,
+                            "seconds": seconds,
+                        })),
+                    );
                 }
-                if let BuildEvent::Error { message } = &ev {
+                if let BuildEvent::Error { message, .. } = &ev {
                     error = Some(message.clone());
                 }
                 let _ = on_event.send(ev);
             }
         });
-        let status = child.wait().map_err(|e| format!("等待构建进程失败：{e}"))?;
-        if let Some(e) = error {
-            return Err(e);
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
         }
-        if !status.success() {
-            return Err(format!("构建进程异常退出（{status}）"));
+        let status = match child.wait() {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("等待构建进程失败：{e}");
+                log.finish("failed:wait", &msg, None);
+                return Err(msg);
+            }
+        };
+        let outcome = if let Some(e) = error {
+            Err(e)
+        } else if !status.success() {
+            Err(format!("构建进程异常退出（{status}）"))
+        } else {
+            final_result.ok_or_else(|| "构建未产出模型目录".to_string())
+        };
+        match &outcome {
+            Ok(r) => log.finish(
+                "success",
+                &format!("构建完成，用时 {:.0}s", r.seconds),
+                Some(serde_json::json!({
+                    "model_dir": r.model_dir,
+                    "speaker_id": r.speaker_id,
+                    "n_speakers": r.n_speakers,
+                })),
+            ),
+            Err(e) => log.finish(
+                "failed",
+                e,
+                Some(serde_json::json!({ "exit_status": status.to_string() })),
+            ),
         }
-        final_result.ok_or_else(|| "构建未产出模型目录".into())
+        outcome
     })
     .await
     .map_err(|e| format!("构建任务异常：{e}"))?;

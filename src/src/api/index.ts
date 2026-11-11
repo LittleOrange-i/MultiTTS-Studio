@@ -943,7 +943,7 @@ export type BuildEvent =
       verdict?: string;
       pitch?: PitchReport;
     }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string; traceback?: string };
 
 /** 音区诊断：判断参考音频的音高是否落在底模能力内 */
 export interface PitchReport {
@@ -981,6 +981,75 @@ export interface BuildResult {
   pitch?: PitchReport | null;
   /** 交付态音色相似度 z 分数（finetune 路线；≥2.5 视为音色达标） */
   similarity_z?: number | null;
+  /** 本次构建的日志文件路径（`logs/build/*.jsonl`）；不可用时为 null */
+  log_path?: string | null;
+}
+
+// ============================================================
+// 构建日志（离线语音包制作全过程留证）
+// ============================================================
+
+/** 构建日志中的一条记录（与 Rust `build_log::BuildLogRecord` 对齐） */
+export interface BuildLogRecord {
+  /** 写入时刻（RFC3339） */
+  ts: string;
+  /** 相对构建开始的毫秒数 */
+  elapsed_ms: number;
+  level: "info" | "warn" | "error" | "debug" | string;
+  /** lifecycle/spec/stage/progress/log/stderr/stdout/result/done/error */
+  kind: string;
+  message: string;
+  /** 结构化附加信息（度量、路径、分数、traceback 等） */
+  detail?: Record<string, unknown> | null;
+}
+
+/** 历史日志文件摘要 */
+export interface BuildLogFile {
+  name: string;
+  path: string;
+  size_bytes: number;
+  /** Unix 秒时间戳（字符串），前端换算本地时间 */
+  modified: string;
+  voice_code: string;
+  task_id: string;
+  started_at: string;
+  lines: number;
+  error_count: number;
+  warn_count: number;
+  finished: boolean;
+  duration_s: number;
+  summary: string;
+}
+
+/** 日志读取结果（只返回尾部，避免超大文件卡死） */
+export interface BuildLogPage {
+  records: BuildLogRecord[];
+  total: number;
+  skipped: number;
+  path: string;
+}
+
+/** 列出历史构建日志（新→旧） */
+export async function listBuildLogs(dataDir?: string): Promise<BuildLogFile[]> {
+  return call<BuildLogFile[]>("list_build_logs", { dataDirOverride: dataDir ?? null }, []);
+}
+
+/** 读取单个构建日志（默认尾部 5000 条） */
+export async function readBuildLog(
+  path: string,
+  dataDir?: string,
+  limit = 5000,
+): Promise<BuildLogPage | null> {
+  return call<BuildLogPage | null>(
+    "read_build_log",
+    { path, dataDirOverride: dataDir ?? null, limit },
+    null,
+  );
+}
+
+/** 构建日志目录（用于展示位置） */
+export async function getBuildLogDir(dataDir?: string): Promise<string> {
+  return call<string>("build_log_dir", { dataDirOverride: dataDir ?? null }, "");
 }
 
 export interface VoiceEngineProbe {

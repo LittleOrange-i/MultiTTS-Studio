@@ -478,12 +478,41 @@ def finetune(
     if device == "auto":
         dev = "cuda" if torch.cuda.is_available() else "cpu"
     log("info", f"微调设备：{dev}")
+    # 硬件快照：显存不足/被其他进程占用会直接表现为 OOM 或被迫小 batch，
+    # 事后排障必须能看到当时的真实值（否则只能看结果猜）。
+    if str(dev).startswith("cuda") and torch.cuda.is_available():
+        try:
+            free_b, total_b = torch.cuda.mem_get_info()
+            log("info", f"GPU：{torch.cuda.get_device_name(0)}；"
+                        f"显存可用 {free_b / 2**30:.1f}GB / 共 {total_b / 2**30:.1f}GB")
+        except Exception as e:  # noqa: BLE001 —— 日志增强项，失败绝不影响训练
+            log("warn", f"读取显存信息失败（不影响训练）：{e}")
 
     cfg_path = Path(base_dir) / "config.json"
     if not cfg_path.is_file():
         # zh-ll / 官方 aishell3 的 config 未必随包下载，退回到内置默认
         cfg_path = vendor / "aishell3" / "config.json"
     hps = utils.get_hparams_from_file(str(cfg_path))
+    # 训练计划快照：学习率 / 批大小 / 损失权重 / GAN 开关必须能事后复现，
+    # 否则"这次为什么没学像"只能靠猜（`train_plan` 会原样落进构建日志）。
+    log("info",
+        f"训练计划：epochs={epochs} batch={batch_size} lr={lr} "
+        f"c_mel={getattr(hps.train, 'c_mel', '?')} "
+        f"c_kl={getattr(hps.train, 'c_kl', '?')} "
+        f"segment={getattr(hps.train, 'segment_size', '?')} "
+        f"GAN={'on' if use_gan else 'off'}",
+        train_plan={
+            "epochs": epochs,
+            "batch_size": batch_size,
+            "lr": lr,
+            "c_mel": getattr(hps.train, "c_mel", None),
+            "c_kl": getattr(hps.train, "c_kl", None),
+            "segment_size": getattr(hps.train, "segment_size", None),
+            "gan": bool(use_gan),
+            "dur_loss_weight": DUR_LOSS_WEIGHT,
+            "grad_clip": GRAD_CLIP_NORM,
+            "config": str(cfg_path),
+        })
 
     # resume_g_pth：上一轮微调权重（交付态复验不达标时自动续训用），
     # 其 emb_g 已扩展到 n_new —— 下面的扩展逻辑对它幂等
@@ -667,6 +696,10 @@ def finetune(
         ep += 1
         run = 0.0
         nb = 0
+        # 分项累计：只用于日志。
+        # 排查"音色不符"时必须看到各损失项的占比与梯度量级，而不是只有一个总 loss
+        # —— 上一轮定位「KL 占 99.98%、解码器只拿到 0.03% 梯度」正是靠这组数据。
+        acc = {"mel": 0.0, "kl": 0.0, "dur": 0.0, "gen": 0.0, "fm": 0.0, "grad": 0.0}
         net_g.train()
         if net_d is not None:
             net_d.train()
@@ -765,15 +798,31 @@ def finetune(
 
             opt.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(trainable, GRAD_CLIP_NORM)
+            # 记录裁剪前的总梯度范数：它是"解码器是否真的被更新"的直接证据
+            grad_norm = torch.nn.utils.clip_grad_norm_(trainable, GRAD_CLIP_NORM)
             opt.step()
             run += float(loss.item())
             nb += 1
-        avg = run / max(1, nb)
+            acc["mel"] += float(loss_mel.item())
+            acc["kl"] += float(loss_kl.item())
+            acc["dur"] += float(loss_dur.item())
+            acc["grad"] += float(grad_norm)
+            if net_d is not None:
+                acc["gen"] += float(loss_gen.item())
+                acc["fm"] += float(loss_fm.item())
+        denom = max(1, nb)
+        avg = run / denom
+        metrics = {k: round(v / denom, 4) for k, v in acc.items()}
         losses.append(round(avg, 4))
         progress(ep, max_epochs,
                  f"微调 epoch {ep}/{max_epochs}（目标 {epochs}，音区达标即止）  loss={avg:.4f}")
-        log("info", f"epoch {ep}/{max_epochs}  loss={avg:.4f}  用时 {time.time()-t0:.0f}s")
+        # 结构化指标随日志一起落盘（`metrics` 字段），供「构建日志」页筛选与对比
+        log("info",
+            f"epoch {ep}/{max_epochs}  loss={avg:.4f}"
+            f"（mel {metrics['mel']:.2f} / kl {metrics['kl']:.2f} / dur {metrics['dur']:.3f}"
+            f" / gan {metrics['gen']:.3f}+fm {metrics['fm']:.3f} / grad {metrics['grad']:.1f}）"
+            f"  用时 {time.time()-t0:.0f}s",
+            metrics=metrics)
         # 音区探针：达标提前收敛；到目标轮数仍不达标则自动延长一次（用轮数补数据）
         if target_f0 > 0 and (ep % probe_every == 0 or ep == epochs):
             final_gap = _probe_gap()
