@@ -94,11 +94,23 @@ def run(cmd: list[str], *, capture: bool = True, check: bool = True, text: bool 
     )
 
 
-def sha256_file(path: str | Path, limit: int = 1 << 20) -> str:
-    """只对文件头做哈希（用于缓存键，避免读 116MB 全文件）。"""
+def sha256_file(path: str | Path, limit: int | None = None) -> str:
+    """流式计算文件哈希（用于缓存键）。
+
+    默认全文件；`limit` 仅用于确实只需要头部特征且能接受碰撞风险的场景。
+    旧实现只读头 1MB，模型中部权重变化而大小不变时会错误复用旧声纹库。
+    """
     h = hashlib.sha256()
+    remaining = limit
     with open(path, "rb") as f:
-        h.update(f.read(limit))
+        while remaining is None or remaining > 0:
+            n = 1 << 20 if remaining is None else min(1 << 20, remaining)
+            chunk = f.read(n)
+            if not chunk:
+                break
+            h.update(chunk)
+            if remaining is not None:
+                remaining -= len(chunk)
     h.update(str(Path(path).stat().st_size).encode())
     return h.hexdigest()[:24]
 

@@ -88,46 +88,53 @@ def _import_vendor(vendor_dir: Path):
             """纯 PyTorch 版最大路径（training-time alignment）。
 
             与 Cython 版语义一致：在 [b, t_t, t_s] 上求单调最大路径。
-            为速度考虑，这里用 CPU 上的 DP（语料不大时开销可接受）。
+            DP 按 (j,k) 对所有 batch 同时计算，避免逐样本的 Python 三重循环
+            —— 这是没有 Cython 扩展时最主要的训练开销之一。
             """
             import torch
             neg = neg_cent.detach().cpu().numpy()
             m = mask.detach().cpu().numpy()
             b, t_t, t_s = neg.shape
             path = np.zeros((b, t_t, t_s), dtype=np.int32)
+            t_t_max = m[:, :, 0].sum(axis=1).astype(np.int64)
+            t_s_max = m[:, 0, :].sum(axis=1).astype(np.int64)
+            # DP：value[:, j, k] = 到 (j,k) 的最优累积（batch 维一起算）
+            val = np.full((b, t_t, t_s), -1e18, dtype=np.float64)
+            ptr = np.zeros((b, t_t, t_s), dtype=np.int8)
+            val[:, 0, 0] = neg[:, 0, 0]
+            for j in range(t_t):
+                for k in range(t_s):
+                    if j == 0 and k == 0:
+                        continue
+                    best = np.full(b, -1e18, dtype=np.float64)
+                    arg = np.zeros(b, dtype=np.int8)
+                    if j > 0:
+                        v = val[:, j - 1, k]
+                        upd = v > best
+                        best[upd] = v[upd]
+                        arg[upd] = 0
+                    if k > 0:
+                        v = val[:, j, k - 1]
+                        upd = v > best
+                        best[upd] = v[upd]
+                        arg[upd] = 1
+                    if j > 0 and k > 0:
+                        v = val[:, j - 1, k - 1]
+                        upd = v > best
+                        best[upd] = v[upd]
+                        arg[upd] = 2
+                    val[:, j, k] = best + neg[:, j, k]
+                    ptr[:, j, k] = arg
+            # 回溯仍是逐样本的，但只做 O(t_t+t_s) 步
             for i in range(b):
-                t_t_max = int(m[i, :, 0].sum())
-                t_s_max = int(m[i, 0, :].sum())
-                if t_t_max == 0 or t_s_max == 0:
+                tt = int(t_t_max[i])
+                ts = int(t_s_max[i])
+                if tt == 0 or ts == 0:
                     continue
-                # DP：value[j, k] = 到 (j,k) 的最优累积
-                val = np.full((t_t_max, t_s_max), -1e18, dtype=np.float64)
-                ptr = np.zeros((t_t_max, t_s_max), dtype=np.int8)
-                val[0, 0] = neg[i, 0, 0]
-                for j in range(t_t_max):
-                    for k in range(t_s_max):
-                        if j == 0 and k == 0:
-                            continue
-                        best, arg = -1e18, 0
-                        if j > 0:
-                            v = val[j - 1, k]
-                            if v > best:
-                                best, arg = v, 0
-                        if k > 0:
-                            v = val[j, k - 1]
-                            if v > best:
-                                best, arg = v, 1
-                        if j > 0 and k > 0:
-                            v = val[j - 1, k - 1]
-                            if v > best:
-                                best, arg = v, 2
-                        val[j, k] = best + neg[i, j, k]
-                        ptr[j, k] = arg
-                # 回溯
-                j, k = t_t_max - 1, t_s_max - 1
+                j, k = tt - 1, ts - 1
                 while j > 0 or k > 0:
                     path[i, j, k] = 1
-                    a = ptr[j, k]
+                    a = ptr[i, j, k]
                     if a == 0:
                         j -= 1
                     elif a == 1:
@@ -150,11 +157,15 @@ def prepare_dataset(
     model_sr: int = 8000,
     min_s: float = 1.0,
     max_s: float = 11.0,
+    vad: bool = True,
 ) -> dict:
     """把语料 wav 转成 VITS 训练用的 filelist（`path|speaker_id|音素id序列`）。
 
     音素化复用底模的 lexicon/tokens —— **符号表必须与底模一致**，
     否则导出的 ONNX 在手机上读不出字。
+
+    `vad=False` 时整条音频作为一段保存：调用方已经保证“一条音频对应完整
+    文本”（TTS 单句 / 参考音频切片），再做 VAD 切段会把子段配上整句音素。
     """
     from .audio_io import decode, energy_vad, resample
     from .audio_io import save_wav
@@ -177,10 +188,18 @@ def prepare_dataset(
             log("warn", f"跳过无法解码的语料 {c}：{e}")
             dropped += 1
             continue
-        # 按 VAD 切段，避免长音频里有静音/杂音
-        segs = energy_vad(w, 16000, min_seg_s=max(min_s, 0.8), max_seg_s=max_s)
-        if not segs:
-            segs = [(0.0, min(len(w) / 16000, max_s))]
+        if vad:
+            # 按 VAD 切段，避免长音频里有静音/杂音
+            segs = energy_vad(w, 16000, min_seg_s=max(min_s, 0.8), max_seg_s=max_s)
+            if not segs:
+                segs = [(0.0, min(len(w) / 16000, max_s))]
+        else:
+            # 调用方已保证“整条音频 ↔ 完整文本”，不能再切段。
+            dur = len(w) / 16000
+            if dur < min_s or dur > max_s:
+                dropped += 1
+                continue
+            segs = [(0.0, dur)]
         for si, (a, b) in enumerate(segs):
             seg = w[int(a * 16000): int(b * 16000)]
             dur = seg.size / 16000
@@ -396,7 +415,9 @@ def finetune(
             o = out[0] if isinstance(out, tuple) else out
             f0 = _f0_median(o.squeeze(0).cpu().numpy(), hps.data.sampling_rate)
             if f0 <= 0 or target_f0 <= 0:
-                return 0.0
+                # 测不出 F0 不等于“差 0 半音”。返回一个大哨兵值，避免触发
+                # “音区达标”提前收敛（静音/纯噪声模型也会走这条路径）。
+                return 999.0
             return abs(_semitones(f0, target_f0))
         finally:
             if was_training:
@@ -404,7 +425,8 @@ def finetune(
 
     t0 = time.time()
     losses = []
-    max_epochs = max(epochs, epochs * 2)
+    # 只有存在有效目标 F0 时才需要“自动延长”；否则双倍轮数只是白跑。
+    max_epochs = epochs * 2 if target_f0 > 0 else epochs
     probe_every = max(3, epochs // 4)
     final_gap: float | None = None
     extended = False
@@ -628,6 +650,9 @@ def export_full_onnx(
         "n_speakers": int(n_speakers),
         "sample_rate": int(hps.data.sampling_rate),
         "punctuation": ", . : ; ! ? ， 。 ： ； ！ ？ 、",
+        # 组包器据此自动填 speakerId（新音色固定是最后一行）；
+        # 缺了这个标记时 Rust 侧只能退回 0 号说话人，手机上会是底模音色。
+        "mtts_speaker_id": int(n_speakers) - 1,
     }
     for k, v in meta.items():
         e = mo.metadata_props.add()

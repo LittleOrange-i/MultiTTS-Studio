@@ -35,6 +35,7 @@ import {
   cancelSynthTts,
   cancelVoiceBuild,
   fetchDataFileBytes,
+  fetchOfflineTrainingWeight,
   fetchSherpaEngineCode,
   formatBytes,
   isTauri,
@@ -569,6 +570,8 @@ async function saveVoiceProfile() {
 /** 引擎代号：已静态实证为 sherpa，仍允许覆盖以兼容其它版本 */
 const engineCode = ref("");
 const engineCodeTouched = ref(false);
+/** 引擎代号会进入 config.yaml 顶层键与 zip 路径，必须与 Rust 侧校验一致 */
+const engineCodeValid = computed(() => /^[A-Za-z0-9_]+$/.test(engineCode.value));
 
 const packing = ref(false);
 const packPercent = ref(0);
@@ -597,6 +600,9 @@ async function pickModelDir() {
   const d = await pickDirectory("选择模型目录（含 model.onnx 与 tokens.txt）");
   if (!d) return;
   modelDir.value = d;
+  // 手动换目录后，上一次构建的 speaker_id/sample_rate 不再对应当前模型；
+  // 清空后由后端从 ONNX metadata（mtts_speaker_id/sample_rate）重新推断。
+  buildResult.value = null;
   await runPrecheck();
 }
 
@@ -629,24 +635,24 @@ const TIERS: Record<
     epochs: 3,
     corpusSize: 30,
     hint: {
-      gpu: "快速验证 · 约 5~10 分钟 · 音色初步成形",
-      cpu: "快速验证 · 约 30~60 分钟 · 音色初步成形",
+      gpu: "快速验证 · 耗时随显卡/模型服务速度变化 · 音色初步成形",
+      cpu: "快速验证 · CPU 较慢 · 音色初步成形",
     },
   },
   standard: {
     epochs: 12,
     corpusSize: 60,
     hint: {
-      gpu: "标准转译 · 约 15~40 分钟 · 日常使用推荐",
-      cpu: "标准转译 · 约 2~4 小时 · 日常使用推荐",
+      gpu: "标准转译 · 耗时随显卡/模型服务速度变化 · 日常使用推荐",
+      cpu: "标准转译 · CPU 很慢 · 日常使用推荐",
     },
   },
   quality: {
     epochs: 40,
     corpusSize: 100,
     hint: {
-      gpu: "高质量 · 约 35~80 分钟 · 全量语料，音区与音色最接近试听",
-      cpu: "高质量 · 约 5~10 小时 · 全量语料，音区与音色最接近试听",
+      gpu: "高质量 · 全量语料 · 音色最接近试听（耗时最长）",
+      cpu: "高质量 · CPU 很慢 · 音色最接近试听",
     },
   },
 };
@@ -654,6 +660,15 @@ const TIERS: Record<
 const useReference = ref(true);
 const sourceOptions = ref<VoiceSourceOption[]>([]);
 const engineProbe = ref<VoiceEngineProbe | null>(null);
+/** 微调训练权重是否就位（null = 旧版探测未返回该字段，不阻断） */
+const trainWeightReady = computed<boolean | null>(() => {
+  const bm = engineProbe.value?.probe?.base_model as Record<string, unknown> | undefined;
+  if (!bm || bm.ok === false) return null;
+  return typeof bm.train_weight === "boolean" ? bm.train_weight : null;
+});
+const trainWeightDownloading = ref(false);
+const trainWeightPercent = ref(0);
+const trainWeightTaskId = `offline-weight-${Date.now()}`;
 const building = ref(false);
 const buildPercent = ref(0);
 const buildStage = ref("");
@@ -691,7 +706,9 @@ const ownSource = computed(
 const engineReady = computed(() => {
   const p = engineProbe.value?.probe;
   const bm = p?.base_model as Record<string, unknown> | undefined;
-  return !!p && !!bm && bm.ok !== false && !String(bm.error || "");
+  if (!p || !bm || bm.ok === false || String(bm.error || "")) return false;
+  // 微调路线必须同时有 G_AISHELL.pth；旧版探测没有该字段时保持兼容。
+  return trainWeightReady.value !== false;
 });
 
 async function loadVoiceEngine() {
@@ -704,6 +721,25 @@ async function loadVoiceEngine() {
   ]);
   engineProbe.value = probe;
   sourceOptions.value = sources;
+}
+
+/** 只补齐 G_AISHELL.pth（约 477MB），避免为单个文件重下整仓 */
+async function fetchTrainingWeight() {
+  if (!isTauri() || trainWeightDownloading.value) return;
+  trainWeightDownloading.value = true;
+  trainWeightPercent.value = 0;
+  try {
+    await fetchOfflineTrainingWeight(trainWeightTaskId, (e) => {
+      if (e.kind === "progress") trainWeightPercent.value = e.percent;
+      if (e.kind === "error") toast.error(e.message);
+    });
+    toast.success("微调训练权重已补齐");
+    await loadVoiceEngine();
+  } catch (err) {
+    toast.error(`补齐训练权重失败：${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    trainWeightDownloading.value = false;
+  }
 }
 
 /**
@@ -826,6 +862,10 @@ async function generatePackage() {
     toast.error("请先完成「命名与头像」，填写合法的音色代号");
     return;
   }
+  if (!engineCodeValid.value) {
+    toast.error("引擎代号非法：只允许字母、数字、下划线，且不能为空");
+    return;
+  }
   if (!buildResult.value) {
     const ok = await startBuild();
     if (!ok) return;
@@ -856,7 +896,8 @@ async function playBuildPreview() {
 }
 
 const packReady = computed(
-  () => !!modelDir.value && codeValid.value && voiceName.value.trim().length > 0
+  () => !!modelDir.value && codeValid.value && engineCodeValid.value
+    && voiceName.value.trim().length > 0
     && !packing.value && !building.value,
 );
 
@@ -1529,6 +1570,24 @@ void loadEngineCode();
                       离线包底模（VITS + G2P 资源）
                     </span>
                   </span>
+                  <span
+                    v-if="trainWeightReady === false"
+                    class="flex items-center gap-1 text-2xs"
+                  >
+                    <component :is="XCircle" class="size-3 shrink-0 text-warning" />
+                    <button
+                      type="button"
+                      class="text-warning underline underline-offset-2 disabled:opacity-60"
+                      :disabled="trainWeightDownloading"
+                      @click="fetchTrainingWeight"
+                    >
+                      {{
+                        trainWeightDownloading
+                          ? `补齐微调权重 ${trainWeightPercent.toFixed(0)}%`
+                          : "补齐微调训练权重 G_AISHELL.pth（477MB）"
+                      }}
+                    </button>
+                  </span>
                   <span class="flex items-center gap-1 text-2xs">
                     <component
                       :is="(ownSource?.available ?? false) ? CheckCircle2 : XCircle"
@@ -1782,6 +1841,10 @@ void loadEngineCode();
                 <span class="font-mono">{{ voiceName || "音色名" }}.zip</span>」；
                 已经转译过模型时可直接打包。
               </div>
+              <p class="text-2xs text-warning">
+                注意：包内 engines.yaml 会整体替换手机端引擎表（逆向实证 K6.d.i：DELETE ALL + INSERT）。
+                导入后仅保留 sherpa 引擎入口，请确认后再导入。
+              </p>
 
               <div v-if="packing" class="space-y-1.5">
                 <Progress :model-value="packPercent" status="running" />

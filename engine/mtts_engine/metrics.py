@@ -85,14 +85,15 @@ def calibrate_from_bank(W: np.ndarray) -> BankCalibration:
 
 
 def f0_median(wav: np.ndarray, sr: int, fmin: float = 60.0, fmax: float = 600.0) -> float:
-    """基频中位数（Hz）。用 pyin，失败返回 0。"""
+    """基频中位数（Hz）。用 yin（比 pyin 快一个量级），失败返回 0。"""
     try:
         import librosa
-        f0, _, _ = librosa.pyin(
+        # 优化循环里会调用数百次；pyin 的概率路径太慢，yin 足够做中位数统计。
+        f0 = librosa.yin(
             np.asarray(wav, np.float32).reshape(-1),
             fmin=fmin, fmax=fmax, sr=sr, frame_length=1024,
         )
-        v = f0[~np.isnan(f0)]
+        v = f0[np.isfinite(f0) & (f0 > 0)]
         return float(np.median(v)) if v.size > 20 else 0.0
     except Exception:  # noqa: BLE001
         return 0.0
@@ -139,14 +140,16 @@ def cepstral_embedding(wav: np.ndarray, sr: int, model_sr: int = 8000) -> np.nda
     )
     m = m - m.mean(axis=1, keepdims=True)  # CMN：去掉信道/音量
     d = librosa.feature.delta(m)
-    v = np.concatenate([m.mean(1), m.std(1), d.mean(1)]).astype(np.float32)
+    # CMN 之后 m.mean(1) 恒约为 0，保留它只会引入 20 个无效维度；
+    # 真正有区分度的是谱包络的离散度（std）与时变斜率（delta mean）。
+    v = np.concatenate([m.std(1), d.mean(1)]).astype(np.float32)
     v = (v - v.mean()) / (v.std() + 1e-9)
     return (v / (np.linalg.norm(v) + 1e-8)).astype(np.float32)
 
 
 def cepstral_dim(n_mfcc: int = 20) -> int:
-    """倒谱特征维度：mean(n) + std(n) + delta_mean(n)。"""
-    return int(n_mfcc) * 3
+    """倒谱特征维度：std(n) + delta_mean(n)。"""
+    return int(n_mfcc) * 2
 
 
 def semitones(a: float, b: float) -> float:
@@ -160,8 +163,26 @@ def pitch_report(ref_f0: float, model_f0: float, candidates: list[float]) -> dic
     """如实报告音区能力差距，并给出可执行建议。"""
     lo = min(candidates) if candidates else model_f0
     hi = max(candidates) if candidates else model_f0
-    gap = semitones(model_f0, ref_f0) if model_f0 > 0 and ref_f0 > 0 else 0.0
-    reachable = 0.0 <= gap <= 2.0
+
+    # F0=0 表示“没测出来”（气声/音乐/静音），不是“差 0 半音”。
+    # 旧实现把 0 Hz 当作完全匹配，会让静音模型或无法测 F0 的参考音频
+    # 直接通过音区门槛，从而错误宣布“音区已达目标”。
+    if ref_f0 <= 0 or model_f0 <= 0:
+        return {
+            "reference_f0": round(max(ref_f0, 0.0), 1),
+            "model_best_f0": round(max(model_f0, 0.0), 1),
+            "model_range": [round(lo, 1), round(hi, 1)],
+            "gap_semitones": 0.0,
+            "in_range": False,
+            "reachable": False,
+            "verdict": "音区未测出（参考或合成 F0 为 0），不能判定达标",
+        }
+
+    # 正数 = 合成音高低于参考；负数 = 合成音高高于参考。
+    # 判定用绝对值：略高和略低都属于“对齐”，不能只接受低的一侧。
+    gap = semitones(model_f0, ref_f0)
+    gap_abs = abs(gap)
+    reachable = gap_abs <= 2.0
     # 能力可达（参考音区落在底模说话人范围）≠ 本次实现（合成落点对准参考）。
     # 混为一谈会出现自相矛盾的裁定：范围 252~401Hz 明明覆盖参考 364Hz，
     # 却说"底模无法表达该音区" —— 实际是训练不足，落点没到位。
@@ -175,8 +196,9 @@ def pitch_report(ref_f0: float, model_f0: float, candidates: list[float]) -> dic
         verdict = (f"参考音频音区低于底模范围（{lo:.0f}~{hi:.0f}Hz）—— "
                    "建议换音区更接近的参考音频")
     else:
+        direction = "偏低" if gap > 0 else "偏高"
         verdict = (f"底模范围（{lo:.0f}~{hi:.0f}Hz）覆盖参考音区，"
-                   f"但本次合成落在 {model_f0:.0f}Hz（差 {gap:.1f} 半音）—— "
+                   f"但本次合成{direction} {gap_abs:.1f} 半音 —— "
                    "属训练不足，提高转译档位/轮数可继续对齐")
     return {
         "reference_f0": round(ref_f0, 1),

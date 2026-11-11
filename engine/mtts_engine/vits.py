@@ -89,9 +89,12 @@ class VitsModel:
         so.intra_op_num_threads = max(1, int(threads))
         so.log_severity_level = 3
         self.ort_opts = so
-        self.probe_session = ort.InferenceSession(str(self.path), sess_options=so,
-                                                  providers=["CPUExecutionProvider"])
-        self.meta = dict(self.probe_session.get_modelmeta().custom_metadata_map)
+        # 只用一个临时会话读 metadata；读完立即释放，避免常驻两个 ORT 会话
+        # （每个会话都会持有完整模型权重，内存接近翻倍）。
+        probe_session = ort.InferenceSession(str(self.path), sess_options=so,
+                                             providers=["CPUExecutionProvider"])
+        self.meta = dict(probe_session.get_modelmeta().custom_metadata_map)
+        del probe_session
         self.sample_rate = int(self.meta.get("sample_rate", 8000))
         self.n_speakers = int(self.meta.get("n_speakers", 0))
         self.add_blank = int(self.meta.get("add_blank", 0)) != 0
@@ -169,14 +172,17 @@ class VitsModel:
                 found = True
         if not found:
             model.metadata_props.add(key="n_speakers", value=str(new_table.shape[0]))
+        # 记录新音色所在行，供 Rust 组包器自动填写 speakerId。
+        merged_meta = {"mtts_speaker_id": str(new_table.shape[0] - 1)}
         if extra_meta:
-            for k, v in extra_meta.items():
-                for prop in model.metadata_props:
-                    if prop.key == k:
-                        prop.value = str(v)
-                        break
-                else:
-                    model.metadata_props.add(key=k, value=str(v))
+            merged_meta.update(extra_meta)
+        for k, v in merged_meta.items():
+            for prop in model.metadata_props:
+                if prop.key == k:
+                    prop.value = str(v)
+                    break
+            else:
+                model.metadata_props.add(key=k, value=str(v))
         out = Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         onnx.save(model, str(out))

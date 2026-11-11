@@ -46,7 +46,9 @@ def bandlimit(wav: np.ndarray, src_sr: int, cutoff_sr: int = 8000, work_sr: int 
 
     这样参考音频与 8k 合成语音在频带上可比，声纹余弦相似度才有意义。
     """
-    if src_sr == work_sr and cutoff_sr >= work_sr / 2:
+    # 只有模型带宽不低于源采样率时才无需重采样。模型 8k、源 16k 时
+    # cutoff=8000 并不代表“已经 8k 带宽”——必须降到 8k 再升回 16k。
+    if src_sr == work_sr and cutoff_sr >= src_sr:
         return np.asarray(wav, np.float32)
     low = resample(np.asarray(wav, np.float32), src_sr, cutoff_sr)
     return resample(low, cutoff_sr, work_sr)
@@ -151,5 +153,13 @@ def slice_reference(path: str | Path, sr: int = 16000, max_segments: int = 12):
         if seg.size >= sr * 0.8:
             clips.append(seg)
     if not clips:
+        # 一个有效片段都没切出时，整段音频可能是纯音乐/噪声；直接把它当
+        # 参考样本会拖慢 F0/ASR/训练，而且大概率学不到人声。限制最长 30s，
+        # 超过则明确失败，让用户换一段干净人声。
+        if len(wav) / sr > 30.0:
+            raise RuntimeError(
+                "未检测到有效人声片段，且音频超过 30 秒；请换一段 10 秒以上、"
+                "无背景音乐的清晰人声"
+            )
         clips = [wav]
     return clips, report

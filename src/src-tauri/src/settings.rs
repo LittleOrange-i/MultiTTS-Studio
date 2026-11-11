@@ -695,6 +695,17 @@ fn copy_recursive(
         if meta.is_dir() {
             copy_recursive(&path, &target, state, on_progress)?;
         } else if meta.is_file() {
+            // 目标已有同名文件时不做静默覆盖：大小相同视为上次迁移的同一文件，
+            // 大小不同则直接报错，让用户选择空目录或手动清理。
+            if let Ok(existing) = std::fs::metadata(&target) {
+                if existing.is_file() && existing.len() == meta.len() {
+                    continue;
+                }
+                return Err(format!(
+                    "目标目录已存在同名文件且大小不同：{}。请换一个空目录或先手动处理该文件",
+                    target.display()
+                ));
+            }
             std::fs::copy(&path, &target)
                 .map_err(|e| format!("复制 {} 失败：{e}", path.display()))?;
             state.files_done += 1;

@@ -242,12 +242,14 @@ struct DlCtx {
 // ============================================================
 
 /// 构造 HTTP 客户端。
-/// 只设连接超时——整体 timeout 会误杀 GB 级大文件下载。
+/// 不设整体 timeout（会误杀 GB 级大文件），只设连接超时与单次读超时。
 /// 代理来自设置（手动 / 环境变量 / 系统代理），避免"开了代理却没被代理到"。
 fn http_client() -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .user_agent("MultiTTS-Studio/0.1 (Tauri desktop)")
         .connect_timeout(std::time::Duration::from_secs(30))
+        // 单次读超时：半开连接不会永久挂起；GB 级文件仍可持续收到数据。
+        .read_timeout(std::time::Duration::from_secs(120))
         .pool_max_idle_per_host(MAX_CONNECTIONS);
     if let Some(proxy) = crate::settings::resolve_proxy() {
         builder = builder.proxy(
@@ -419,8 +421,8 @@ fn encode_path(path: &str) -> String {
     out
 }
 
-/// 磁盘空间预检：目标目录所在卷可用空间需大于总下载量的 1.1 倍
-fn ensure_disk_space(target_dir: &Path, needed_bytes: u64) -> Result<(), String> {
+/// 磁盘空间预检：总下载量 + 最大单文件（分片与合并文件并存的峰值）
+fn ensure_disk_space(target_dir: &Path, needed_bytes: u64, max_file_bytes: u64) -> Result<(), String> {
     use sysinfo::Disks;
 
     let disks = Disks::new_with_refreshed_list();
@@ -441,7 +443,8 @@ fn ensure_disk_space(target_dir: &Path, needed_bytes: u64) -> Result<(), String>
     let Some((available, _)) = best else {
         return Ok(()); // 找不到对应卷就不阻断（不可据此编造结论）
     };
-    let need = (needed_bytes as f64 * 1.1) as u64;
+    // 分片文件与合并后的 .part 会同时存在，峰值≈总下载量 + 最大单文件。
+    let need = needed_bytes.saturating_add(max_file_bytes);
     if available < need {
         return Err(format!(
             "目标磁盘剩余空间不足：需要约 {:.1}GB，可用 {:.1}GB",
@@ -472,6 +475,31 @@ fn emit_progress(ctx: &DlCtx) {
         files_total: ctx.files_total,
         percent,
     });
+}
+
+/// 把远端清单里的相对路径规范化为安全的本地相对路径。
+///
+/// 拒绝绝对路径、盘符前缀与 `..`，防止被投毒的镜像仓把文件写到模型目录之外。
+fn safe_rel_path(path: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let p = Path::new(path);
+    if p.as_os_str().is_empty() {
+        return Err("远端文件路径为空".to_string());
+    }
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::Normal(s) => out.push(s),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("远端文件路径非法（含 .. 或绝对路径）：{path}"));
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(format!("远端文件路径非法：{path}"));
+    }
+    Ok(out)
 }
 
 /// 文件基础名（用于派生临时文件名）
@@ -681,7 +709,7 @@ async fn download_chunk_to(
 
 /// 分片并发下载：复用已存在的完整分片，只补下缺失部分，最后顺序合并
 async fn download_chunked(ctx: &DlCtx, url: &str, file: &RemoteFile, size: u64) -> Result<(), String> {
-    let dst = ctx.root.join(&file.path);
+    let dst = ctx.root.join(safe_rel_path(&file.path)?);
     let chunk_size = choose_chunk_size(size);
     let total_chunks = size.div_ceil(chunk_size) as u32;
 
@@ -716,7 +744,28 @@ async fn download_chunked(ctx: &DlCtx, url: &str, file: &RemoteFile, size: u64) 
             let tmp = chunk_tmp_path(&dst, index);
             let final_path = chunk_path(&dst, index);
             set.spawn(async move {
-                download_chunk_to(&task_ctx, &task_url, &tmp, &final_path, start, end, index).await
+                // 瞬时网络抖动不应让整个 GB 级下载失败：每个分片最多 3 次，
+                // 取消时立即停止重试。
+                let mut last_err = String::new();
+                for attempt in 0..3u32 {
+                    match download_chunk_to(&task_ctx, &task_url, &tmp, &final_path,
+                                            start, end, index).await {
+                        Ok(()) => return Ok(()),
+                        Err(e) => {
+                            last_err = e;
+                            if task_ctx.control.is_cancelled() {
+                                break;
+                            }
+                            if attempt < 2 {
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    500 * (attempt as u64 + 1),
+                                ))
+                                .await;
+                            }
+                        }
+                    }
+                }
+                Err(last_err)
             });
         }
         while let Some(joined) = set.join_next().await {
@@ -877,15 +926,27 @@ async fn verify_part(part: &Path, file: &RemoteFile) -> Result<(), String> {
 
 /// 下载单个文件（返回 true 表示命中"已存在且大小一致"被跳过）
 async fn download_file(ctx: &DlCtx, file: &RemoteFile, index: u32) -> Result<bool, String> {
-    let dst = ctx.root.join(&file.path);
+    let dst = ctx.root.join(safe_rel_path(&file.path)?);
 
-    // 已存在的文件：比对大小即可（下载完成的文件在流程内已过哈希校验）
+    // 已存在的文件：大小一致且（有哈希时）哈希一致才复用。
+    // 旧实现只看大小，镜像未提供哈希或文件同尺寸损坏时会被当成有效缓存。
     if let Ok(meta) = std::fs::metadata(&dst) {
         if meta.is_file() && (file.size == 0 || meta.len() == file.size) {
-            ctx.bytes_done.fetch_add(meta.len(), Ordering::Relaxed);
-            ctx.files_done.fetch_add(1, Ordering::Relaxed);
-            emit_progress(ctx);
-            return Ok(true);
+            let mut reusable = true;
+            if let Some(expected) = file.sha256.clone() {
+                let path = dst.clone();
+                match tokio::task::spawn_blocking(move || sha256_of_file(&path)).await {
+                    Ok(Ok(actual)) if actual.eq_ignore_ascii_case(&expected) => {}
+                    _ => reusable = false,
+                }
+            }
+            if reusable {
+                ctx.bytes_done.fetch_add(meta.len(), Ordering::Relaxed);
+                ctx.files_done.fetch_add(1, Ordering::Relaxed);
+                emit_progress(ctx);
+                return Ok(true);
+            }
+            let _ = std::fs::remove_file(&dst);
         }
     }
 
@@ -932,6 +993,29 @@ async fn download_file(ctx: &DlCtx, file: &RemoteFile, index: u32) -> Result<boo
     Ok(false)
 }
 
+/// 单文件下载重试（分片内部已有重试；这里兜住探测/单连接流的瞬时失败）。
+async fn download_file_retry(ctx: &DlCtx, file: &RemoteFile, index: u32) -> Result<bool, String> {
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        match download_file(ctx, file, index).await {
+            Ok(skipped) => return Ok(skipped),
+            Err(e) => {
+                last_err = e;
+                if ctx.control.is_cancelled() {
+                    break;
+                }
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        500 * (attempt as u64 + 1),
+                    ))
+                    .await;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 /// 下载全部文件：大文件逐个独占并发（跑满分片），小文件批量并发
 async fn download_all(ctx: &DlCtx, files: &[RemoteFile]) -> Result<(), String> {
     let (mut big, small): (Vec<&RemoteFile>, Vec<&RemoteFile>) =
@@ -941,7 +1025,7 @@ async fn download_all(ctx: &DlCtx, files: &[RemoteFile]) -> Result<(), String> {
 
     let mut index: u32 = 0;
     for file in big {
-        download_file(ctx, file, index).await?;
+        download_file_retry(ctx, file, index).await?;
         index += 1;
     }
 
@@ -952,7 +1036,7 @@ async fn download_all(ctx: &DlCtx, files: &[RemoteFile]) -> Result<(), String> {
             let task_file = (*file).clone();
             let task_index = index;
             index += 1;
-            set.spawn(async move { download_file(&task_ctx, &task_file, task_index).await });
+            set.spawn(async move { download_file_retry(&task_ctx, &task_file, task_index).await });
         }
         while let Some(joined) = set.join_next().await {
             match joined {
@@ -1000,7 +1084,8 @@ pub async fn download_weights(
     }
 
     let bytes_total: u64 = files.iter().map(|f| f.size).sum();
-    ensure_disk_space(&root, bytes_total)?;
+    let max_file = files.iter().map(|f| f.size).max().unwrap_or(0);
+    ensure_disk_space(&root, bytes_total, max_file)?;
 
     // 重新开始下载即视为"未完成"，先撤销上一次的完成标记
     let marker = root.join(WEIGHTS_COMPLETE_MARKER);
@@ -1095,7 +1180,8 @@ pub async fn download_offline_training_weight(
     }
 
     let bytes_total: u64 = files.iter().map(|f| f.size).sum();
-    ensure_disk_space(&root, bytes_total)?;
+    let max_file = files.iter().map(|f| f.size).max().unwrap_or(0);
+    ensure_disk_space(&root, bytes_total, max_file)?;
 
     let _ = on_event.send(DownloadEvent::Started {
         engine_id: "offline".to_string(),
@@ -1211,6 +1297,16 @@ mod tests {
         assert_eq!(normalize_sha256(Some("")), None, "空串应视为无哈希");
         assert_eq!(normalize_sha256(Some("abc123")), None, "长度不足应视为无哈希");
         assert_eq!(normalize_sha256(None), None);
+    }
+
+    #[test]
+    fn safe_rel_path_rejects_traversal_and_absolute() {
+        assert!(safe_rel_path("../evil.bin").is_err());
+        assert!(safe_rel_path("a/../../evil.bin").is_err());
+        assert!(safe_rel_path("/abs/evil.bin").is_err());
+        assert!(safe_rel_path("").is_err());
+        assert_eq!(safe_rel_path("a/b.bin").unwrap(), PathBuf::from("a/b.bin"));
+        assert_eq!(safe_rel_path("./a/b.bin").unwrap(), PathBuf::from("a/b.bin"));
     }
 
     #[test]

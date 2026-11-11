@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -32,6 +33,11 @@ from mtts_engine.util import done, fail, log, stage  # noqa: E402
 SPEAKER_TAG = "!!org.nobody.multitts.tts.speaker.Speaker"
 ENGINE_TAG = "!!org.nobody.multitts.tts.engine.EngineConfig"
 ENGINE_NAMES = {"sherpa": "Sherpa ONNX", "bdetts": "BDeTTS", "xiaomi": "小米语音", "sougou": "搜狗TTS"}
+
+
+def verdict_ok(verdict: str | None) -> bool:
+    """与前端 verdictOk 一致：匹配良好 / 均已达目标都算成功。"""
+    return bool(verdict) and ("匹配良好" in verdict or "均已达目标" in verdict)
 
 
 def yaml_str(v: str) -> str:
@@ -66,12 +72,12 @@ def build_config(engine: str, code: str, name: str, sid: int, sample_rate: int,
         f"{engine}:",
         f"- {SPEAKER_TAG}",
         f"  avatar: {yaml_str(avatar) if avatar else 'null'}",
-        f"  code: {code}",
+        f"  code: {yaml_str(code)}",
         f"  desc: {yaml_str(desc) if desc else 'null'}",
         "  extendUI: ''",
         f"  gender: {gender}",
         "  locale: zh-CN",
-        f"  name: {name}",
+        f"  name: {yaml_str(name)}",
         "  note: null",
         f"  param: {yaml_str(param)}",
         f"  sampleRate: {sample_rate}",
@@ -227,6 +233,9 @@ def main() -> int:
     if not audio.is_file():
         fail(f"参考音频不存在：{audio}")
         return 1
+    if not re.fullmatch(r"[A-Za-z0-9_]+", args.engine):
+        fail(f"引擎代号「{args.engine}」非法：只允许字母、数字、下划线")
+        return 1
     code = args.code or "".join(c for c in args.name.lower() if c.isalnum() and c.isascii()) or "voice"
     code = "".join(c for c in code if c.isalnum() or c in "_-") or "voice"
     data = Path(args.data_dir) if args.data_dir else Path.home() / "Desktop" / "MultiTTS-Studio"
@@ -272,7 +281,7 @@ def main() -> int:
     verdict = meta.get("verdict") or opt.get("verdict") or ""
     pitch = meta.get("pitch")
     # 如实告警：音区或相似度不达标时不能让用户以为"做得很好"
-    if verdict and verdict != "匹配良好":
+    if verdict and not verdict_ok(verdict):
         log("warn", f"音色质量裁定：{verdict}")
         if pitch and not pitch.get("reachable", True):
             log("warn", pitch.get("verdict", ""))
@@ -285,7 +294,7 @@ def main() -> int:
          verdict=verdict, pitch=pitch, calibration=meta.get("calibration"),
          target_f0=meta.get("target_f0"), verification=meta.get("verification"))
     print(f"\n✅ 离线语音包已生成：{out_zip}", file=sys.stderr)
-    if verdict and verdict != "匹配良好":
+    if verdict and not verdict_ok(verdict):
         print(f"⚠️  但音色质量不达标：{verdict}", file=sys.stderr)
     print("   传到手机 → MultiTTS「⋮ → 导入数据」选这个 zip（不要解压）", file=sys.stderr)
     return 0

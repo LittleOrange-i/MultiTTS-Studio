@@ -25,7 +25,7 @@ dirs = "7"
 # 权重下载：异步 HTTP（rustls 避免 Windows schannel / Linux openssl 依赖）
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "webpki-roots", "json"] }
 # fs/io-util：流式写盘；rt：分片与多文件并发任务；sync：下载并发闸门
-tokio = { version = "1", features = ["fs", "io-util", "rt", "sync"] }
+tokio = { version = "1", features = ["fs", "io-util", "rt", "sync", "time"] }
 # 下载完整性校验（SHA-256）
 sha2 = "0.10"
 # 解压自带运行时组件（uv 压缩包）

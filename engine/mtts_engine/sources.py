@@ -219,10 +219,13 @@ class IndexTtsSource(CorpusSource):
         if explicit:
             candidates.append(explicit)
         candidates.append(str(data / "runtimes/envs/pytorch-tts-py310/Scripts/python.exe"))
+        # 只使用应用自建环境或 PATH 中的解释器；不再硬编码 C:/Python3xx。
+        # 系统 Python 的 torchaudio 版本不可控（实测 >=2.9 走 TorchCodec，
+        # DLL 缺失时每句合成必失败），硬编码路径容易把用户带进这个坑。
+        env_py = os.environ.get("MTTS_PYTHON")
+        if env_py:
+            candidates.append(env_py)
         import shutil as _sh
-        for c in (r"C:/Python312/python.exe", r"C:/Python311/python.exe",
-                  r"C:/Python310/python.exe"):
-            candidates.append(c)
         for n in ("python", "python3"):
             w = _sh.which(n)
             if w:
@@ -424,10 +427,16 @@ class HttpTtsSource(CorpusSource):
 
     def check(self) -> dict:
         try:
+            import urllib.error
             import urllib.request
             base = self.endpoint.split("/tts")[0]
-            with urllib.request.urlopen(base, timeout=3) as r:
-                ok = r.status < 500
+            try:
+                with urllib.request.urlopen(base, timeout=3) as r:
+                    ok = r.status < 500
+            except urllib.error.HTTPError as e:
+                # 服务已在监听但根路径没有路由（GSV api_v2 只定义 /tts）时，
+                # urllib 会把 404 抛成异常。4xx 说明进程活着，不能当成“未启动”。
+                ok = e.code < 500
             return {"available": ok, "reason": "" if ok else "服务返回异常",
                     "details": {"endpoint": self.endpoint}}
         except Exception as e:  # noqa: BLE001
@@ -472,6 +481,13 @@ class HttpTtsSource(CorpusSource):
 
     def generate(self, texts, ref_audio, out_dir, progress_fn):
         import urllib.request
+        # GSV 零样本克隆必须有参考文本；空 prompt_text 会导致服务端克隆失败
+        # 或产出与参考音色无关的音频。这里提前给出可执行的错误，而不是逐句失败。
+        if self.kind == "gsv" and not self.ref_text.strip():
+            raise RuntimeError(
+                "GPT-SoVITS 零样本克隆需要参考音频对应的文字稿（ref_text）；"
+                "请在向导的「参考文本」中填写这段音频逐字说了什么"
+            )
         root = Path(out_dir) / self.kind
         root.mkdir(parents=True, exist_ok=True)
         # ⚠️ 必须按**原始下标**记录产物：任一句失败后，用「成功列表」的下标去索引
@@ -487,7 +503,9 @@ class HttpTtsSource(CorpusSource):
             try:
                 with urllib.request.urlopen(req, timeout=180) as resp:
                     data = resp.read()
-                if not data.startswith(b"RIFF") and len(data) < 1000:
+                # 必须校验 RIFF 魔数：长度 >=1000 的 HTML/JSON 错误页也可能带 200，
+                # 旧条件会把它们当 WAV 落盘，随后在解码阶段拖垮整个构建。
+                if not data.startswith(b"RIFF"):
                     raise RuntimeError(data[:200].decode("utf-8", "replace"))
                 p = root / f"{self.kind}-{i:04d}.wav"
                 p.write_bytes(data)
@@ -629,6 +647,10 @@ class BreezeTtsSource(CorpusSource):
         if self.seed is not None:
             data["seed"] = str(self.seed)
         paths: list[str] = []
+        # 只有拿到 X-Segment-Bytes 并成功分段时，paths[i] 才与 texts[i] 一一对应。
+        # 降级为整批单文件时没有逐句对应关系，文本必须留空（只参与声纹/F0，
+        # 不能进微调集），否则整段音频会被错误标注成 texts[0]。
+        segmented = False
         try:
             resp = requests.post(self.batch_endpoint, data=data, files=files, timeout=3600)
             if resp.status_code == 409:
@@ -644,16 +666,19 @@ class BreezeTtsSource(CorpusSource):
                     paths.append(self._pcm_to_wav(pcm[offset:offset + n], p))
                     offset += n
                     progress_fn(i + 1, len(texts), f"Breeze 语料合成 {i+1}/{len(texts)}")
+                segmented = True
             else:
-                # 分段头缺失/不匹配：只能拿到整体 PCM，如实降级为单文件
-                log("warn", "未返回有效的 X-Segment-Bytes 分段头，整批语料将保存为单个 wav")
+                # 分段头缺失/不匹配：只能拿到整体 PCM，如实降级为单文件；
+                # 该文件没有逐句文本对应关系，_last_pairs 的文本留空。
+                log("warn", "未返回有效的 X-Segment-Bytes 分段头，整批语料将保存为单个 wav；"
+                            "该文件只参与声纹/F0，不进入微调集")
                 p = root / f"{self.kind}-0000.wav"
                 paths.append(self._pcm_to_wav(pcm, p))
                 progress_fn(1, 1, "Breeze 语料合成 1/1")
         finally:
             for f in files.values():
                 f.close()
-        self._last_pairs = [(p, texts[i] if i < len(paths) and i < len(texts) else "")
+        self._last_pairs = [(p, texts[i] if segmented and i < len(paths) and i < len(texts) else "")
                             for i, p in enumerate(paths)]
         return paths
 

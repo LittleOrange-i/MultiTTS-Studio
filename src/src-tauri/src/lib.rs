@@ -33,8 +33,11 @@ use tauri::ipc::Channel;
 /// 采集完整硬件快照（GPU/CPU/内存/磁盘）。
 /// 前端启动时调用一次，之后按需刷新。
 #[tauri::command]
-fn get_hardware_info() -> HardwareInfo {
-    hardware::collect_hardware_info()
+async fn get_hardware_info() -> HardwareInfo {
+    // 硬件采集会 spawn nvidia-smi / 枚举磁盘，不能占用 Tauri IPC 线程。
+    tauri::async_runtime::spawn_blocking(hardware::collect_hardware_info)
+        .await
+        .unwrap_or_else(|_| hardware::collect_hardware_info())
 }
 
 /// 轻量资源占用（CPU 使用率、内存），供状态栏低频轮询。

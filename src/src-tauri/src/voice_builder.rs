@@ -112,7 +112,15 @@ fn resolve_python(data: &Path) -> Result<PathBuf, String> {
         candidates.push(PathBuf::from(p));
     }
     candidates.push(data.join("runtimes/envs/pytorch-tts-py310/Scripts/python.exe"));
-    candidates.push(data.join("runtimes/python/cpython-3.10.22-windows-x86_64-none/python.exe"));
+    // uv 安装的 Python 补丁版本会变化，按目录发现而不是硬编码 3.10.22。
+    if let Ok(entries) = std::fs::read_dir(data.join("runtimes").join("python")) {
+        for e in entries.flatten() {
+            let p = e.path().join("python.exe");
+            if p.is_file() {
+                candidates.push(p);
+            }
+        }
+    }
     for p in [r"C:\Python312\python.exe", r"C:\Python311\python.exe", r"C:\Python310\python.exe"] {
         candidates.push(PathBuf::from(p));
     }
@@ -128,7 +136,10 @@ fn resolve_python(data: &Path) -> Result<PathBuf, String> {
             continue;
         }
         let ok = Command::new(&c)
-            .args(["-c", "import numpy,scipy,soundfile,onnx,onnxruntime,transformers"])
+            .args([
+                "-c",
+                "import numpy,scipy,soundfile,onnx,onnxruntime,transformers,torch,librosa",
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -138,7 +149,7 @@ fn resolve_python(data: &Path) -> Result<PathBuf, String> {
             return Ok(c);
         }
     }
-    Err("找不到带齐依赖（numpy/scipy/soundfile/onnx/onnxruntime/transformers）的 Python。请设置 MTTS_PYTHON 指向解释器。".into())
+    Err("找不到带齐依赖（numpy/scipy/soundfile/onnx/onnxruntime/transformers/torch/librosa）的 Python。请设置 MTTS_PYTHON 指向解释器。".into())
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -159,6 +170,22 @@ fn hide_console(cmd: &mut Command) {
     let _ = cmd;
 }
 
+/// 逐行读取子进程输出，遇到非法 UTF-8 用替换字符继续，而不是静默停止。
+fn for_each_line_lossy<R: BufRead>(mut reader: R, mut f: impl FnMut(String)) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let s = String::from_utf8_lossy(&buf);
+                f(s.trim_end_matches(['\r', '\n']).to_string());
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 fn run_json_command(python: &Path, engine: &Path, args: &[String], data: &Path,
                     on_line: &mut dyn FnMut(serde_json::Value)) -> Result<(), String> {
     let mut cmd = Command::new(python);
@@ -173,11 +200,11 @@ fn run_json_command(python: &Path, engine: &Path, args: &[String], data: &Path,
     hide_console(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("启动 Python 引擎失败：{e}"))?;
     let stdout = child.stdout.take().ok_or("无法读取引擎输出")?;
-    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+    for_each_line_lossy(BufReader::new(stdout), |line| {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
             on_line(v);
         }
-    }
+    });
     let _ = child.wait();
     Ok(())
 }
@@ -347,8 +374,8 @@ pub async fn build_voice_model(
         let stdout = child.stdout.take().ok_or("无法读取构建输出")?;
         let mut final_result: Option<BuildResult> = None;
         let mut error: Option<String> = None;
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+        for_each_line_lossy(BufReader::new(stdout), |line| {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { return };
             if let Some(ev) = event_from_json(&v) {
                 if let BuildEvent::Done { model_dir, meta_path, speaker_id, sample_rate,
                                          n_speakers, score, preview_wav, seconds,
@@ -367,7 +394,7 @@ pub async fn build_voice_model(
                 }
                 let _ = on_event.send(ev);
             }
-        }
+        });
         let status = child.wait().map_err(|e| format!("等待构建进程失败：{e}"))?;
         if let Some(e) = error {
             return Err(e);

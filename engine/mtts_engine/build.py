@@ -131,6 +131,13 @@ def run_build(spec: dict) -> dict:
     cache_dir = Path(spec.get("cache_dir") or (work_dir / "cache"))
     model_out = Path(spec.get("model_out") or (work_dir / "models" / voice_code)).resolve()
     model_out.mkdir(parents=True, exist_ok=True)
+    # 清理上一次构建残留的 ONNX：否则组包器会在一个目录里看到多个 .onnx，
+    # 设备侧扫描到哪个模型不确定（可能加载旧音色）。
+    for stale in model_out.glob("*.onnx"):
+        try:
+            stale.unlink()
+        except OSError:
+            pass
 
     stage("probe", "检查底模与音色来源…")
     base_dir, base_onnx = _find_base_model(spec, require_train_weight=(mode == "finetune"))
@@ -171,10 +178,19 @@ def run_build(spec: dict) -> dict:
     pairs = _reference_asr_pairs(spec, work_dir, source.kind, pairs,
                                  lambda d, t, m, **kw: progress(d, t, m, **kw))
     src_wavs = [p for p, _ in pairs]
-    clips = [decode(p, 16000) for p in src_wavs]
-    clips = [c for c in clips if c.size >= 8000]
+    # 逐文件解码：单条语料损坏（服务端错误页、截断文件）只丢弃该条，
+    # 不再让整个构建失败。坏文件会在日志里列出，便于定位来源。
+    clips = []
+    for p in src_wavs:
+        try:
+            c = decode(p, 16000)
+        except Exception as e:  # noqa: BLE001
+            log("warn", f"语料解码失败，已跳过 {Path(p).name}：{e}")
+            continue
+        if c.size >= 8000:
+            clips.append(c)
     if not clips:
-        raise RuntimeError("目标音色音频解码后为空")
+        raise RuntimeError("目标音色音频解码后为空（所有来源文件都无法解码或过短）")
 
     stage("encoder", "加载声纹编码器…")
     encoder = SpeakerEncoder(cache_dir=spec.get("encoder_cache"), prefer=spec.get("encoder", "auto"))
@@ -226,14 +242,17 @@ def run_build(spec: dict) -> dict:
                     "为切片自动补转写后才能微调" if source.kind == "reference"
                     else "请查看上方语料合成日志定位失败句")
             raise RuntimeError(f"微调需要带文本的语料对，当前只有 {len(pair_rows)} 条。{hint}")
+        # 这里的每个 pair_rows 条目本身已经是“一句话/一个参考切片 + 完整文本”；
+        # 再做 VAD 切段会把子段音频配上整句音素，造成训练标签错位。
+        # 因此 TTS/ASR 语料按整条保存，不再二次 VAD 切段。
         ds_info = prepare_dataset([w for w, _ in pair_rows], work_dir / "dataset",
-                                  base_dir, model_sr=model.sample_rate)
+                                  base_dir, model_sr=model.sample_rate, vad=False)
         # 文本 → 音素 id。
-        # ⚠️ prepare_dataset 会 VAD 切段并**重命名**（dataset/wavs/clip0000_00.wav），
+        # ⚠️ prepare_dataset 会把音频**重命名**（dataset/wavs/clip0000_00.wav），
         # 必须用它返回的 mapping 对齐音频路径 —— 此前直接拼「原始文件名」，
         # filelist 引用了一批从未存在的 dataset/wavs/index-*.wav，
         # 微调一读就报 LibsndfileError（2026-11-07 用户实测 index-0006.wav）。
-        # 切段共享整句文本：语料句 3~6s 通常单段；多段时 VAD 只去静音，语义不变。
+        # vad=False：每个条目已经是“整句音频 + 整句文本”，不能再切段。
         rows = []
         skipped_corpus = 0
         for w, t in pair_rows:
@@ -266,17 +285,14 @@ def run_build(spec: dict) -> dict:
         g_pth = base_dir / "G_AISHELL.pth"
         if not g_pth.is_file():
             raise RuntimeError(f"找不到预训练权重 {g_pth}，无法微调")
-        # 语料过短时**自动补强训练强度**，而不是微调完才裁定"语料不足"：
-        # 数据量与轮数共同决定音色贴合度，数据少就用轮数补（对用户透明、日志留痕）。
-        # 补偿上限从 24 降到 12：sid 对准修复后训练效率大幅提高，且"极速"档
-        # 的卖点是快速验证 —— 之前 30 句语料恒 <180s，极速档被悄悄抬到 24 轮，
-        # 名不符实；档位语料已分档（60/100 句 ≥180s），此处只剩极速档会触发。
+        # 语料过短时只如实告警，不再**静默改写**用户选择的轮数：
+        # 极速档明确承诺 3 轮，偷偷抬到 12 会让 UI 时间估计与日志自相矛盾。
+        # 真正的质量兜底由 finetune() 的音区探针/自动延长负责。
         corpus_seconds = sum(c.size / 16000 for c in clips)
         epochs = int(spec.get("epochs", 12))
         if corpus_seconds < 180.0 and epochs < 12:
-            log("warn", f"语料仅 {corpus_seconds:.0f}s（<3 分钟）：把微调轮数由 "
-                        f"{epochs} 提升到 12 以补偿数据量（更高档位语料 ≥60 句后不再触发）")
-            epochs = 12
+            log("warn", f"语料仅 {corpus_seconds:.0f}s（<3 分钟），当前档位 {epochs} 轮；"
+                        "音色可能只初步成形，音区不达标时训练会自动延长")
         stage("finetune", f"微调 VITS（{epochs} epochs）…")
         ft = do_finetune(
             base_dir=base_dir,
@@ -336,10 +352,11 @@ def run_build(spec: dict) -> dict:
         while (not pitch["reachable"] and target_f0 > 0 and _extra < 2):
             _extra += 1
             _more = max(12, epochs)
-            log("warn", f"交付态复验音区差 {pitch['gap_semitones']:.1f} 半音"
+            _gap_abs = abs(float(pitch["gap_semitones"]))
+            log("warn", f"交付态复验音区差 {_gap_abs:.1f} 半音"
                         f"（参考音区在底模范围内，属训练不足）："
                         f"自动续训第 {_extra} 次（+{_more} 轮）…")
-            progress(min(99, int(pitch["gap_semitones"] * 10)), 100,
+            progress(min(99, int(_gap_abs * 10)), 100,
                      f"音区未对齐，自动续训（第 {_extra} 次，+{_more} 轮）…")
             ft2 = do_finetune(
                 base_dir=base_dir, g_pth=g_pth, vendor_dir=vendor_dir,
@@ -349,6 +366,8 @@ def run_build(spec: dict) -> dict:
                 lr=float(spec.get("lr", 2e-4)), device=spec.get("device", "auto"),
                 init_from_sid=best_sid, target_f0=target_f0,
                 resume_g_pth=ft["g_pth"],
+                # 与首轮/交付态复验同源：同一句校准文本、同样的确定性采样
+                probe_ids=frontend(CALIB_SENTENCES[0]),
             )
             ft = {**ft2, "losses": ft.get("losses", []) + ft2.get("losses", [])}
             exp, gen_f0, model_f0s = _export_and_verify(ft["g_pth"])
@@ -360,9 +379,8 @@ def run_build(spec: dict) -> dict:
                "pitch": pitch,
                "f0_generated": round(gen_f0, 1),
                "verdict": ("微调完成，音区已达目标" if pitch["reachable"]
-                           else f"微调完成（含 {_extra} 次自动续训），但与参考音区仍有 "
-                                f"{pitch['gap_semitones']:.1f} 半音差距 —— 建议换音区更接近"
-                                "的参考音频，或延长语料后重试"),
+                           else f"微调完成（含 {_extra} 次自动续训），但音区未达标："
+                                f"{pitch.get('verdict') or '未测出参考/合成音区'}"),
                "finetune": {k: v for k, v in ft.items() if k != "losses"},
                "losses": ft.get("losses", [])}
         log("info", f"微调完成：{ft['samples']} 条样本 / {ft['epochs']} epochs / "

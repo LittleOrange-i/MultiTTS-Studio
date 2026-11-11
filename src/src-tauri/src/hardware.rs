@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use sysinfo::{Disks, System};
 
 /// 单个 GPU 的检测结果。
@@ -119,6 +120,16 @@ fn names_match(a: &str, b: &str) -> bool {
     !na.is_empty() && !nb.is_empty() && (na == nb || na.contains(&nb) || nb.contains(&na))
 }
 
+/// 带超时执行外部命令：nvidia-smi 在驱动异常时可能永久挂起。
+/// 超时后返回 None；后台线程会在进程退出后自行结束。
+fn output_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(cmd.output());
+    });
+    rx.recv_timeout(timeout).ok().and_then(|r| r.ok())
+}
+
 /// L1：`nvidia-smi` —— NVIDIA 专用，可拿到显存总量与实时占用。
 fn detect_gpus_nvidia_smi() -> Vec<GpuInfo> {
     // Windows 下 nvidia-smi 常不在 PATH（默认位于 System32 或 NVSMI 目录），逐一尝试
@@ -136,26 +147,33 @@ fn detect_gpus_nvidia_smi() -> Vec<GpuInfo> {
     };
 
     for exe in candidates {
-        let out = Command::new(&exe)
-            .args([
-                "--query-gpu=name,memory.total,memory.used",
-                "--format=csv,noheader,nounits",
-            ])
-            .output();
-        let Ok(out) = out else { continue };
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--query-gpu=name,memory.total,memory.used",
+            "--format=csv,noheader,nounits",
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let Some(out) = output_with_timeout(cmd, Duration::from_secs(5)) else {
+            continue;
+        };
         if !out.status.success() {
             continue;
         }
         let text = String::from_utf8_lossy(&out.stdout);
         let mut list = Vec::new();
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let parts: Vec<&str> = line.split(',').map(str::trim).collect();
-            if parts.is_empty() {
+            // 从右往左拆：显卡名本身可能含逗号，只有最后两个字段是数值。
+            let mut it = line.rsplitn(3, ',').map(str::trim);
+            let used = it.next().and_then(|s| s.parse::<u64>().ok());
+            let total = it.next().and_then(|s| s.parse::<u64>().ok());
+            let name = it.next().unwrap_or("").to_string();
+            if name.is_empty() {
                 continue;
             }
-            let name = parts[0].to_string();
-            let total = parts.get(1).and_then(|s| s.parse::<u64>().ok());
-            let used = parts.get(2).and_then(|s| s.parse::<u64>().ok());
             list.push(GpuInfo {
                 name,
                 vram_total_mb: total,

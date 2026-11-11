@@ -2060,13 +2060,12 @@ fn run_uv_with(
     let tally_out = Arc::clone(&tally);
     let h1 = stdout.map(|s| {
         std::thread::spawn(move || {
-            use std::io::BufRead;
-            for line in std::io::BufReader::new(s).lines().map_while(Result::ok) {
+            for_each_line_lossy(std::io::BufReader::new(s), |line| {
                 if emit_progress {
                     feed_progress(&tally_out, &line, &ev_out);
                 }
                 let _ = ev_out.send(RuntimeEvent::Log { line });
-            }
+            });
         })
     });
 
@@ -2074,14 +2073,13 @@ fn run_uv_with(
     let tally_err = Arc::clone(&tally);
     let h2 = stderr.map(|s| {
         std::thread::spawn(move || {
-            use std::io::BufRead;
-            for line in std::io::BufReader::new(s).lines().map_while(Result::ok) {
+            for_each_line_lossy(std::io::BufReader::new(s), |line| {
                 // uv 的进度行实际走 stderr（见上方说明）
                 if emit_progress {
                     feed_progress(&tally_err, &line, &ev_err);
                 }
                 let _ = ev_err.send(RuntimeEvent::Log { line });
-            }
+            });
         })
     });
 
@@ -2227,27 +2225,36 @@ fn has_nvidia_gpu_cached() -> bool {
 /// 用户自己启动的服务里，工作台代码够不着运行参数，但可以按显存告诉用户
 /// "该用哪档启动参数"（如 Breeze 的 eager 7.7GiB vs fast path 14.4GiB）。
 pub fn nvidia_vram_gb_cached() -> Option<f64> {
-    static CACHE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
-    *CACHE.get_or_init(|| {
-        let mut cmd = Command::new("nvidia-smi");
-        cmd.args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-        let out = cmd.output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mib: u64 = text.lines().next()?.trim().parse().ok()?;
-        if mib == 0 {
-            return None;
-        }
-        Some((mib as f64 / 1024.0 * 10.0).round() / 10.0)
-    })
+    // 只缓存成功结果；首次失败（驱动未就绪/瞬时错误）不写入缓存，
+    // 否则整个进程生命周期都会误报“无 N 卡/未知显存”。
+    static CACHE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    if let Some(v) = CACHE.get() {
+        return Some(*v);
+    }
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    // 多卡时取显存最大者，避免读到非推理卡/核显所在的首行。
+    let mib = text
+        .lines()
+        .filter_map(|l| l.trim().parse::<u64>().ok())
+        .max()?;
+    if mib == 0 {
+        return None;
+    }
+    let gb = (mib as f64 / 1024.0 * 10.0).round() / 10.0;
+    let _ = CACHE.set(gb);
+    Some(gb)
 }
 
 /// 当前机器期望的 torch 规格（与 [`install_pytorch`] 的安装结果一一对应）。
@@ -2616,6 +2623,23 @@ pub fn cancel_synth() {
     }
 }
 
+/// 逐行读取子进程输出，遇到非法 UTF-8 用替换字符继续，而不是静默停止。
+/// `lines().map_while(Result::ok)` 会在首个坏字节处结束，子进程可能因管道写满而卡死。
+fn for_each_line_lossy<R: std::io::BufRead>(mut reader: R, mut f: impl FnMut(String)) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let s = String::from_utf8_lossy(&buf);
+                f(s.trim_end_matches(['\r', '\n']).to_string());
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 pub async fn synthesize(
     engine_id: &str,
     ref_audio: String,
@@ -2726,21 +2750,19 @@ pub async fn synthesize(
         let ev_out = log_ev.clone();
         let h1 = stdout.map(|s| {
             std::thread::spawn(move || {
-                use std::io::BufRead;
                 let mut lines = Vec::new();
-                for line in std::io::BufReader::new(s).lines().map_while(Result::ok) {
+                for_each_line_lossy(std::io::BufReader::new(s), |line| {
                     let _ = ev_out.send(SynthEvent::Log { line: line.clone() });
                     lines.push(line);
-                }
+                });
                 lines
             })
         });
         let ev_err = log_ev.clone();
         let h2 = stderr.map(|s| {
             std::thread::spawn(move || {
-                use std::io::BufRead;
                 let mut lines = Vec::new();
-                for line in std::io::BufReader::new(s).lines().map_while(Result::ok) {
+                for_each_line_lossy(std::io::BufReader::new(s), |line| {
                     // tqdm 进度条帧 → 专门的 Progress 事件（真实步数百分比），
                     // 不进日志事件流（每 ~100ms 重绘一次会刷爆日志框）；
                     // 落盘的 .log 仍保留完整帧（lines 原样收集）
@@ -2750,7 +2772,7 @@ pub async fn synthesize(
                         let _ = ev_err.send(SynthEvent::Log { line: line.clone() });
                     }
                     lines.push(line);
-                }
+                });
                 lines
             })
         });

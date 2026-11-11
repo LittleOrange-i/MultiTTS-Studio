@@ -582,6 +582,15 @@ export async function downloadEngineWeights(
   await callStrict<null>("download_engine_weights", { engineId, taskId, onEvent: channel }, null);
 }
 
+/** 只补齐离线微调训练权重 G_AISHELL.pth（约 477MB），复用下载进度事件 */
+export async function fetchOfflineTrainingWeight(
+  taskId: string,
+  onEvent: (e: DownloadEvent) => void,
+): Promise<void> {
+  const channel = await makeChannel<DownloadEvent>(onEvent);
+  await callStrict<null>("fetch_offline_training_weight", { taskId, onEvent: channel }, null);
+}
+
 /** 取消进行中的下载任务（keepPartial 决定是否保留已下载分片；失败可忽略：任务可能已结束） */
 export async function cancelEngineDownload(
   taskId: string,

@@ -192,6 +192,34 @@ fn has_onnx_file(dir: &Path, depth: u8) -> bool {
     false
 }
 
+/// 目录内是否存在除完成标记以外的真实文件（非 ONNX 引擎就绪判据）。
+fn has_payload_file(dir: &Path, depth: u8) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if has_payload_file(&path, depth - 1) {
+                return true;
+            }
+        } else if path
+            .file_name()
+            .map(|n| {
+                let s = n.to_string_lossy();
+                s != WEIGHTS_COMPLETE_MARKER && !s.starts_with('.')
+            })
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// ONNX 推理包所需的权重是否可用：候选目录里必须真的有 ONNX 图
 /// （仅凭"目录非空"会误判——官方 PyTorch 权重目录同样有子目录与文件）
 pub fn has_onnx_weights(engine_id: &str) -> bool {
@@ -203,11 +231,12 @@ pub fn has_onnx_weights(engine_id: &str) -> bool {
 /// 「权重是否可用于推理」的**唯一口径**。
 ///
 /// 只有走 ONNX 推理的引擎（`requires_onnx_weights`）才要求目录里真有 .onnx 图；
-/// GSV / IndexTTS / BreezeTTS 用的是官方 PyTorch 权重，有完成标记即可。
+/// GSV / IndexTTS / BreezeTTS 用的是官方 PyTorch 权重：完成标记之外还要
+/// 至少存在关键文件/真实文件，避免用户删权重后仍显示“已就绪”。
 /// `detect_engine` 与 `runtime::status` 都调用它，避免设置页与向导给出矛盾结论
 /// （回归测试：`runtime::tests::weights_ready_agrees_with_assets_layer`）。
 pub fn inference_weights_ready(engine_id: &str) -> bool {
-    let (marked, _, _) = detect_weights(engine_id);
+    let (marked, weights_path, _) = detect_weights(engine_id);
     if !marked {
         return false;
     }
@@ -216,7 +245,20 @@ pub fn inference_weights_ready(engine_id: &str) -> bool {
         .find(|s| s.id == engine_id)
         .map(|s| s.requires_onnx_weights)
         .unwrap_or(false);
-    !requires_onnx || has_onnx_weights(engine_id)
+    if requires_onnx {
+        return has_onnx_weights(engine_id);
+    }
+    // 非 ONNX 引擎不能只看完成标记：用户手动删掉权重后标记仍在，
+    // UI 会一直显示“已就绪”。至少检查关键文件（index）或目录内仍有真实文件。
+    let Some(dir) = weights_path.map(PathBuf::from) else {
+        return false;
+    };
+    match engine_id {
+        "index" => ["gpt.pth", "s2mel.pth", "codec.pth"]
+            .iter()
+            .all(|name| dir.join(name).is_file()),
+        _ => has_payload_file(&dir, 3),
+    }
 }
 
 /// 权重目录候选：标准位置 `models/<name>`，并兼容历史落点 `engines/<id>`
