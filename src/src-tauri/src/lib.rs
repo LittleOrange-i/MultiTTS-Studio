@@ -282,6 +282,34 @@ fn cancel_engine_download(
     }
 }
 
+/// 只补齐「离线微调训练权重」`G_AISHELL.pth`（约 477MB）到 `models/offline/`。
+///
+/// `offline` 整仓下载已自带该文件；此命令用于历史/手工/分次安装后**单独补拉**，
+/// 避免为了一个文件重下 1.8GB 整仓。进度事件与普通下载同构（复用 DownloadEvent）。
+#[tauri::command]
+async fn fetch_offline_training_weight(
+    task_id: String,
+    on_event: Channel<DownloadEvent>,
+    tasks: tauri::State<'_, DownloadTasks>,
+) -> Result<(), String> {
+    let keep_partial = settings::settings_snapshot().keep_partial_downloads;
+    let control = Arc::new(DownloadControl::new(keep_partial));
+    {
+        let mut map = tasks
+            .0
+            .lock()
+            .map_err(|_| "下载任务表已损坏".to_string())?;
+        map.insert(task_id.clone(), control.clone());
+    }
+
+    let result = download::download_offline_training_weight(control, on_event).await;
+
+    if let Ok(mut map) = tasks.0.lock() {
+        map.remove(&task_id);
+    }
+    result
+}
+
 /// 查询某引擎的运行环境状态（uv / Python / 环境 / 依赖 / 权重，全部真实文件检测）。
 #[tauri::command]
 fn get_engine_env_status(engine_id: String) -> EngineEnvStatus {
@@ -641,6 +669,7 @@ pub fn run() {
             set_keep_partial_downloads,
             download_engine_weights,
             cancel_engine_download,
+            fetch_offline_training_weight,
             get_engine_env_status,
             list_engine_envs,
             remove_engine_env,

@@ -21,7 +21,7 @@ from .util import done, log, progress, stage
 from .vits import TextFrontend, VitsModel, copy_model_resources
 
 
-def _find_base_model(spec: dict) -> tuple[Path, Path]:
+def _find_base_model(spec: dict, *, require_train_weight: bool = False) -> tuple[Path, Path]:
     candidates = []
     if spec.get("base_model_dir"):
         candidates.append(Path(spec["base_model_dir"]))
@@ -33,6 +33,7 @@ def _find_base_model(spec: dict) -> tuple[Path, Path]:
             # 16kHz 备选底模（音质更好、音区更宽，但说话人数少）
             Path(data) / "engines" / "zh-ll",
         ]
+    valid: list[tuple[Path, Path]] = []
     for d in candidates:
         if not d.is_dir():
             continue
@@ -41,11 +42,27 @@ def _find_base_model(spec: dict) -> tuple[Path, Path]:
         fp = [p for p in onnx if "int8" not in p.name.lower()]
         pick = fp[0] if fp else (onnx[0] if onnx else None)
         if pick and (d / "tokens.txt").is_file() and (d / "lexicon.txt").is_file():
-            return d, pick
-    raise RuntimeError(
-        "找不到 AISHELL3 底模（需要 vits-aishell3.onnx / tokens.txt / lexicon.txt）。"
-        "请先在「引擎中心」下载离线引擎权重，或设置 base_model_dir。"
-    )
+            valid.append((d, pick))
+    if not valid:
+        raise RuntimeError(
+            "找不到 AISHELL3 底模（需要 vits-aishell3.onnx / tokens.txt / lexicon.txt）。"
+            "请先在「引擎中心」下载离线引擎权重，或设置 base_model_dir。"
+        )
+    if require_train_weight:
+        # finetune 路线除 ONNX 外还硬需训练权重 G_AISHELL.pth。若候选里有的目录带、
+        # 有的不带（例如历史遗留的 engines/offline 只有 ONNX），必须优先选带权重的那个
+        # —— 旧实现恒取「第一个有 ONNX 的目录」，会挑中缺 .pth 的目录而在后面报错。
+        with_pth = [(d, p) for d, p in valid if (d / "G_AISHELL.pth").is_file()]
+        if with_pth:
+            return with_pth[0]
+        dirs = "、".join(str(d) for d, _ in valid)
+        raise RuntimeError(
+            "微调需要训练权重 G_AISHELL.pth（约 477MB），但在候选底模目录里都没找到："
+            f"{dirs}。请在「引擎中心 → 离线语音包」重新下载"
+            "（HuggingFace 仓库 csukuangfj/vits-zh-aishell3 自带该文件，随整仓下载），"
+            "或用「补齐微调训练权重」只单独下拉该文件。"
+        )
+    return valid[0]
 
 
 def _reference_asr_pairs(spec: dict, work_dir: Path, source_kind: str,
@@ -116,7 +133,7 @@ def run_build(spec: dict) -> dict:
     model_out.mkdir(parents=True, exist_ok=True)
 
     stage("probe", "检查底模与音色来源…")
-    base_dir, base_onnx = _find_base_model(spec)
+    base_dir, base_onnx = _find_base_model(spec, require_train_weight=(mode == "finetune"))
     log("info", f"底模目录：{base_dir}；使用 {base_onnx.name}")
 
     source = build_source(spec)

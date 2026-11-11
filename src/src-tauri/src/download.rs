@@ -1058,6 +1058,81 @@ pub async fn download_weights(
     Ok(())
 }
 
+/// 只补齐「离线微调训练权重」`G_AISHELL.pth`（约 477MB），落到 `models/offline/`。
+///
+/// ## 为什么要单独提供
+///
+/// `offline` 引擎整仓下载（`csukuangfj/vits-zh-aishell3`，约 1.8GB）**自带**该文件
+/// （实测 477,726,001 B / LFS sha256 `dc4a83…`），因此正常情况下 finetune 不缺它。
+/// 但以下场景会让 `models/offline` 缺 `G_AISHELL.pth` 而 finetune 报错：
+/// 老版本下载器拉过的半量数据、手工摆放的 ONNX 目录、或用户删过该大文件。
+/// 此命令只拉这一个文件（可断点续传、已存在且大小一致则跳过），避免重下整仓。
+pub async fn download_offline_training_weight(
+    control: Arc<DownloadControl>,
+    on_event: Channel<DownloadEvent>,
+) -> Result<(), String> {
+    const TRAIN_WEIGHT: &str = "G_AISHELL.pth";
+    let mirror = settings::settings_snapshot().download_mirror;
+    let repo = resolve_repo("offline", mirror)?;
+    let root = crate::assets::weights_dir("offline");
+    std::fs::create_dir_all(&root).map_err(|e| format!("创建权重目录失败：{e}"))?;
+
+    let client = http_client()?;
+    let files: Vec<RemoteFile> = list_files(&client, mirror, repo)
+        .await?
+        .into_iter()
+        .filter(|f| f.path == TRAIN_WEIGHT)
+        .collect();
+    if files.is_empty() {
+        let msg = format!(
+            "{repo} 未提供 {TRAIN_WEIGHT}（镜像：{}）",
+            mirror_label(mirror)
+        );
+        let _ = on_event.send(DownloadEvent::Error {
+            message: msg.clone(),
+        });
+        return Err(msg);
+    }
+
+    let bytes_total: u64 = files.iter().map(|f| f.size).sum();
+    ensure_disk_space(&root, bytes_total)?;
+
+    let _ = on_event.send(DownloadEvent::Started {
+        engine_id: "offline".to_string(),
+        files_total: files.len() as u32,
+        bytes_total,
+    });
+
+    let ctx = DlCtx {
+        client,
+        mirror,
+        repo: repo.to_string(),
+        root: root.clone(),
+        control: control.clone(),
+        permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        bytes_done: Arc::new(AtomicU64::new(0)),
+        files_done: Arc::new(AtomicU32::new(0)),
+        files_total: files.len() as u32,
+        bytes_total,
+        on_event: on_event.clone(),
+    };
+
+    if let Err(e) = download_all(&ctx, &files).await {
+        if control.is_cancelled() && !control.keep_partial() {
+            cleanup_engine_partials(&root);
+        }
+        let _ = on_event.send(DownloadEvent::Error {
+            message: e.clone(),
+        });
+        return Err(e);
+    }
+
+    let _ = on_event.send(DownloadEvent::Finished {
+        engine_id: "offline".to_string(),
+    });
+    Ok(())
+}
+
 /// 当前镜像下的下载清单（只做本地映射表判定，不联网）
 pub fn catalog() -> Vec<DownloadCatalogItem> {
     let mirror = settings::settings_snapshot().download_mirror;

@@ -299,14 +299,26 @@ impl ParamJson {
 // YAML 标量格式化（最小但正确的规则集）
 // ============================================================
 
-/// 浮点格式化：整数时省略小数点（`1` 而非 `1.0`），与样本一致
+/// 浮点格式化：**始终带小数点**（`1.0` 而非 `1`），与金标准样本一致。
+///
+/// 依据（两条独立证据）：
+/// 1. `fixtures/larktts.config.yaml` 的 `speed: 1.0` / `volume: 1.0` / `pitch: 1.0`
+///    —— 真实包在这些 float 字段上一律写带小数的形式；
+/// 2. 逆向报告 §4.2：这些字段在 Java 侧按 `((Double)…).floatValue()` 强转，
+///    YAML 里写成整数（`1`）会被 SnakeYAML 解析成 Integer，存在 ClassCastException 风险。
+///
+/// 故整数也输出 `1.0`；非整数去尾随零但保证含小数点（`0.667`、`1.4`）。
 fn fmt_f64(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
-        format!("{}", v as i64)
+        return format!("{:.1}", v);
+    }
+    // 去掉尾随 0（0.667 → "0.667"，1.50 → "1.5"），并保证含小数点
+    let s = format!("{v}");
+    let t = s.trim_end_matches('0').trim_end_matches('.');
+    if t.contains('.') {
+        t.to_string()
     } else {
-        // 去掉尾随 0（0.667 → "0.667"，1.50 → "1.5"）
-        let s = format!("{v}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+        format!("{t}.0")
     }
 }
 
@@ -981,7 +993,9 @@ pub fn validate_package_zip(zip_path: &Path) -> Result<ValidationReport, String>
     let mut onnx_in_zip = 0usize;
     let mut tokens_in_zip = false;
     let mut dir_entries: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut missing_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // 文件条目**需要**的父目录前缀（与其实际条目顺序无关；缺失判定留到扫描结束后统一做）
+    let mut file_parent_prefixes: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let mut first_entry: Option<String> = None;
 
     for i in 0..archive.len() {
@@ -1023,9 +1037,10 @@ pub fn validate_package_zip(zip_path: &Path) -> Result<ValidationReport, String>
             for part in &parts[..parts.len().saturating_sub(1)] {
                 prefix.push_str(part);
                 prefix.push('/');
-                if !dir_entries.contains(&prefix) {
-                    missing_dirs.insert(prefix.clone());
-                }
+                // 只记录需求；是否缺失在扫描结束后用「全部目录条目」统一判定 ——
+                // 真实样本里目录条目与文件可能混排，单遍边扫边判会把
+                // 「目录条目排在文件之后」的合法包误报为缺目录。
+                file_parent_prefixes.insert(prefix.clone());
             }
         }
     }
@@ -1070,20 +1085,24 @@ pub fn validate_package_zip(zip_path: &Path) -> Result<ValidationReport, String>
         passed: tokens_in_zip,
     });
 
-    // 规则：条目顺序（真机导入的硬性要求，2026-11-06 真机失败后补上）
+    // 规则：条目顺序 —— **提示级（Warning），不阻断**。
     //
-    // `h7.d.p()` 用 ZipInputStream **顺序扫描**条目名来判定包类型，
-    // 命中 config.yaml/engines.yaml/... 之一即 close() 返回。
-    // 5 个真实包一律 config.yaml 第 0 条、engines.yaml 第 1 条。
+    // 修正（2026-11-11）：旧实现把「config.yaml 必须是第 0 条」设为 Error，依据是
+    // 「5 个真实包一律 config.yaml 第 0 条」。但本项目自己的逆向报告 §3.2 / §9#19
+    // 明确记载 **BDeT7S 的 config.yaml 位于最后两条（第 235/236 项）**，并下结论
+    // 「『第一层』指路径层级而非条目顺序，校验器不应要求首个条目」。据此：
+    //   · 导出侧仍把 config.yaml 写在最前（与多数真实包一致，零成本）；
+    //   · 导入侧只把它当**提示**，否则会误拒合法的 BDeT7S 式包。
     items.push(CheckItem {
         id: "zip.entry.order".into(),
-        severity: Severity::Error,
+        severity: Severity::Warning,
         message: if first_entry.as_deref() == Some("config.yaml") {
-            "config.yaml 位于压缩包第 0 条（与真实包一致）✓".into()
+            "config.yaml 位于压缩包第 0 条（与多数真实包一致）✓".into()
         } else {
             format!(
-                "config.yaml 不在第 0 条（当前第 0 条是「{}」）—— \
-                 MultiTTS 顺序扫描条目判定包类型，位置不对会导致导入失败或解压 0.00M",
+                "config.yaml 不在第 0 条（当前第 0 条是「{}」）—— 这**不影响导入**\
+                 （App 按路径层级识别包，真实样本 BDeT7S 的 config.yaml 就在末尾）；\
+                 仅为与多数真实包一致，建议放到最前",
                 first_entry.as_deref().unwrap_or("空包")
             )
         },
@@ -1095,6 +1114,11 @@ pub fn validate_package_zip(zip_path: &Path) -> Result<ValidationReport, String>
     // `h7.d.a()` 只对目录条目调 mkdirs()，对文件条目直接 createNewFile() 且
     // 不创建父目录。缺目录条目 → `IOException: No such file or directory`。
     // 5 个真实可导入包全部满足此规则，故这里设为 Error 级阻断交付。
+    // 顺序无关的缺失判定：文件需要的父目录 - 全部目录条目
+    let missing_dirs: std::collections::BTreeSet<String> = file_parent_prefixes
+        .difference(&dir_entries)
+        .cloned()
+        .collect();
     let mut missing: Vec<String> = missing_dirs.iter().cloned().collect();
     missing.sort();
     items.push(CheckItem {
@@ -2129,10 +2153,14 @@ mod tests {
         }
     }
 
-    /// 数字格式：整数不带小数点，小数去掉尾随零（与样本 `speed: 1.4` / `speed: 1` 一致）
+    /// 数字格式：**浮点始终带小数点**（与样本 `speed: 1.0` / `speed: 1.4` 一致）。
+    ///
+    /// 回归防护（2026-11-11）：旧实现把整数输出成 `1`，与 `fixtures/larktts.config.yaml`
+    /// 的 `1.0` 不符，且按逆向报告 §4.2 会触发 Java 侧 `((Double)…)` 的 ClassCastException。
     #[test]
     fn number_formatting_matches_sample() {
-        assert_eq!(fmt_f64(1.0), "1");
+        assert_eq!(fmt_f64(1.0), "1.0", "整数浮点必须写出小数点（样本 speed: 1.0）");
+        assert_eq!(fmt_f64(0.0), "0.0");
         assert_eq!(fmt_f64(1.4), "1.4");
         assert_eq!(fmt_f64(0.667), "0.667");
         assert_eq!(fmt_f64(1.5), "1.5");
@@ -2424,6 +2452,66 @@ mod tests {
         assert!(item2.passed, "两级目录条目齐全应通过：{}", item2.message);
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(&p2);
+    }
+
+    /// 目录条目与文件**混排**（目录条目排在文件之后）也应通过 —— 校验必须与条目顺序无关。
+    /// 回归防护（2026-11-11）：旧实现单遍边扫边判，会把这种合法包误报为缺目录。
+    #[test]
+    fn zip_dir_entries_after_files_still_pass() {
+        use std::io::Write;
+        let p = std::env::temp_dir().join("mts-zip-dir-after-files.zip");
+        {
+            let f = std::fs::File::create(&p).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opt: zip::write::FileOptions<'_, ()> =
+                zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("config.yaml", opt).unwrap();
+            zw.write_all(b"sherpa:\n").unwrap();
+            // 先写文件（其父目录条目尚未出现）
+            zw.start_file("sherpa/abc/model.onnx", opt).unwrap();
+            zw.write_all(b"x").unwrap();
+            zw.start_file("sherpa/abc/tokens.txt", opt).unwrap();
+            zw.write_all(b"t").unwrap();
+            // 目录条目排在文件之后（真实样本存在此形态）
+            zw.add_directory("sherpa/", opt).unwrap();
+            zw.add_directory("sherpa/abc/", opt).unwrap();
+            zw.finish().unwrap();
+        }
+        let r = validate_package_zip(&p).expect("应能解析");
+        let item = r.items.iter().find(|i| i.id == "zip.dir.entries").unwrap();
+        assert!(item.passed, "目录条目与文件混排也应通过（顺序无关）：{}", item.message);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// 条目顺序只能是 Warning，**不得阻断导入**。
+    /// 依据：逆向报告 §3.2/§9#19 实证 BDeT7S 的 config.yaml 位于最后一条仍可导入。
+    #[test]
+    fn zip_entry_order_is_warning_not_error() {
+        use std::io::Write;
+        let p = std::env::temp_dir().join("mts-zip-config-last.zip");
+        {
+            let f = std::fs::File::create(&p).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opt: zip::write::FileOptions<'_, ()> =
+                zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.add_directory("sherpa/", opt).unwrap();
+            zw.start_file("sherpa/model.onnx", opt).unwrap();
+            zw.write_all(b"x").unwrap();
+            zw.start_file("sherpa/tokens.txt", opt).unwrap();
+            zw.write_all(b"t").unwrap();
+            // config.yaml 放最后（BDeT7S 真实形态）
+            zw.start_file("config.yaml", opt).unwrap();
+            zw.write_all(b"sherpa:\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let r = validate_package_zip(&p).expect("应能解析");
+        let order = r.items.iter().find(|i| i.id == "zip.entry.order").unwrap();
+        assert!(!order.passed, "config 不在第 0 条时应如实提示");
+        assert_eq!(order.severity, Severity::Warning, "顺序只能是提示，不得阻断");
+        let top = r.items.iter().find(|i| i.id == "zip.top.config").unwrap();
+        assert!(top.passed, "config.yaml 在首层即可，与条目顺序无关");
+        assert!(r.ok, "BDeT7S 式（config 在末尾）的包必须可交付：{:?}", r.items);
+        let _ = std::fs::remove_file(&p);
     }
 
     /// engines.yaml 生成形态（对照 fixtures 样本）

@@ -39,6 +39,18 @@ def yaml_str(v: str) -> str:
     return "'" + v.replace("'", "''") + "'"
 
 
+def yaml_float(v: float) -> str:
+    """浮点标量：**始终带小数点**（`1.0` 而非 `1`）。
+
+    真实样本（fixtures/larktts.config.yaml）在这些字段上写 `speed: 1.0` /
+    `volume: 1.0`；且 MultiTTS 侧按 `((Double)…)` 强转，写成整数 `1` 会被
+    SnakeYAML 解析为 Integer，存在 ClassCastException 风险。
+    """
+    if v == int(v) and abs(v) < 1e15:
+        return f"{int(v)}.0"
+    return f"{v}".rstrip("0").rstrip(".") if "." in f"{v}" else f"{v}"
+
+
 def build_config(engine: str, code: str, name: str, sid: int, sample_rate: int,
                  gender: int, desc: str | None, avatar: str | None) -> str:
     param = json.dumps({
@@ -63,9 +75,9 @@ def build_config(engine: str, code: str, name: str, sid: int, sample_rate: int,
         "  note: null",
         f"  param: {yaml_str(param)}",
         f"  sampleRate: {sample_rate}",
-        "  speed: 1",
+        f"  speed: {yaml_float(1.0)}",
         "  type: 0",
-        "  volume: 1",
+        f"  volume: {yaml_float(1.0)}",
     ]
     return "\n".join(lines) + "\n"
 

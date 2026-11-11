@@ -50,8 +50,14 @@ def cmd_probe(args) -> None:
         d, p = _find_base_model({"data_dir": args.data_dir, "base_model_dir": args.base_model_dir})
         import onnxruntime as ort
         s = ort.InferenceSession(str(p), providers=["CPUExecutionProvider"])
-        info["base_model"] = {"dir": str(d), "onnx": p.name,
-                              "meta": dict(s.get_modelmeta().custom_metadata_map)}
+        # 顺带报告微调所需训练权重是否就位（finetune 路线的前置；缺则只能走 adapt/match）
+        g_pth = d / "G_AISHELL.pth"
+        info["base_model"] = {
+            "dir": str(d), "onnx": p.name,
+            "train_weight": g_pth.is_file(),
+            "train_weight_mb": round(g_pth.stat().st_size / 2**20, 1) if g_pth.is_file() else 0.0,
+            "meta": dict(s.get_modelmeta().custom_metadata_map),
+        }
     except Exception as e:  # noqa: BLE001
         info["base_model"] = {"ok": False, "error": str(e)}
     done(probe=info)

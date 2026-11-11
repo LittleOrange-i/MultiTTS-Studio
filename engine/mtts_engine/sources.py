@@ -474,7 +474,10 @@ class HttpTtsSource(CorpusSource):
         import urllib.request
         root = Path(out_dir) / self.kind
         root.mkdir(parents=True, exist_ok=True)
-        paths = []
+        # ⚠️ 必须按**原始下标**记录产物：任一句失败后，用「成功列表」的下标去索引
+        # texts 会让音频与文本整体错位（第 0 句失败时 wav1 会被标注成 texts[0]），
+        # 污染微调集的「音频+音素」配对。用定长数组按 i 落位，杜绝错配。
+        produced: list[str | None] = [None] * len(texts)
         for i, text in enumerate(texts):
             req = urllib.request.Request(
                 self.endpoint,
@@ -488,12 +491,15 @@ class HttpTtsSource(CorpusSource):
                     raise RuntimeError(data[:200].decode("utf-8", "replace"))
                 p = root / f"{self.kind}-{i:04d}.wav"
                 p.write_bytes(data)
-                paths.append(str(p))
+                produced[i] = str(p)
             except Exception as e:  # noqa: BLE001
                 log("warn", f"{self.label} 第 {i+1} 句失败：{e}")
             progress_fn(i + 1, len(texts), f"{self.label} 语料合成 {i+1}/{len(texts)}")
-        self._last_pairs = [(p, texts[i] if i < len(texts) else "") for i, p in enumerate(paths)]
-        return paths
+        pairs: list[tuple[str, str]] = [
+            (str(produced[i]), texts[i]) for i in range(len(texts)) if produced[i] is not None
+        ]
+        self._last_pairs = list(pairs)
+        return [p for p, _ in pairs]
 
     def generate_pairs(self, texts, ref_audio, out_dir, progress_fn):
         paths = self.generate(texts, ref_audio, out_dir, progress_fn)
