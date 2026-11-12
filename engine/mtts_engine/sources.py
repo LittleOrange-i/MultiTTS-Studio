@@ -222,6 +222,12 @@ def main():
                     tm.match_file(tmp, ref)
                 except Exception as e:  # noqa: BLE001
                     print("[mt] timbre EQ failed (raw wav kept): %s" % e)
+            # EQ 后收尾：再查一遍残余气声并重新对齐段电平（静态 EQ 会拉开段间电平）
+            if denoise_on and dn is not None:
+                try:
+                    dn.post_clean_wav(tmp)
+                except Exception as e:  # noqa: BLE001
+                    print("[mt] post clean failed (kept EQ result): %s" % e)
             os.replace(tmp, out)
             print(json.dumps({"i": i, "ok": True}, ensure_ascii=False), flush=True)
         except Exception as e:

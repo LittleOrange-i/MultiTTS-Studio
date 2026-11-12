@@ -2632,11 +2632,19 @@ def main() -> None:
                     try:
                         oinfo = dn.denoise_wav(cp, None, stage="output")
                         if i == 0 or n_cand == 1:
+                            binfo = oinfo.get("breath", {})
+                            linfo = oinfo.get("level", {})
                             print("[mt] denoise output: " + json.dumps({
                                 "noise_floor_dbfs": [oinfo["before"]["noise_floor_dbfs"],
                                                      oinfo["after"]["noise_floor_dbfs"]],
                                 "snr_db": [oinfo["before"]["snr_db"], oinfo["after"]["snr_db"]],
                                 "clip_pct": [oinfo["before"]["clip_pct"], oinfo["after"]["clip_pct"]],
+                                # 换气/喘息：检出几段、各多长；被 -24dB 压掉后不再进试听
+                                "breath_events": [e["dur"] for e in binfo.get("events", [])],
+                                # 分段响度：对齐前/后极差（忽高忽低的客观量）
+                                "level_spread_db": [linfo.get("spread_before_db"),
+                                                    linfo.get("spread_after_db")],
+                                "trim": oinfo.get("trim"),
                             }, ensure_ascii=False))
                     except Exception as e:  # noqa: BLE001 - 保留原始 wav，不丢失合成结果
                         print(f"[mt] denoise output failed (raw wav kept): {e}")
@@ -2649,6 +2657,21 @@ def main() -> None:
                             print("[mt] timbre EQ: " + json.dumps(einfo, ensure_ascii=False))
                     except Exception as e:  # noqa: BLE001
                         print(f"[mt] timbre EQ failed (raw wav kept): {e}")
+                # EQ 是静态滤波，各段频谱不同 → 段间电平会被重新拉开；个别气声也可能
+                # 在 EQ 后才进入可闻区。收尾再跑一遍「气声抑制 + 分段对齐」（不跑谱门）。
+                if denoise_on:
+                    try:
+                        pinfo = dn.post_clean_wav(cp)
+                        if i == 0 or n_cand == 1:
+                            pl = pinfo.get("level", {})
+                            print("[mt] post clean: " + json.dumps({
+                                "breaths": [e["dur"] for e in
+                                            pinfo.get("breath", {}).get("events", [])],
+                                "level_spread_db": [pl.get("spread_before_db"),
+                                                    pl.get("spread_after_db")],
+                            }, ensure_ascii=False))
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[mt] post clean failed (kept EQ result): {e}")
             except Exception as e:  # noqa: BLE001 - 单个候选失败不影响其余候选
                 print(f"[mt] candidate {i} failed: {e}")
                 try:
