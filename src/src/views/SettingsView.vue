@@ -29,6 +29,7 @@ import {
   Box,
   Globe,
   Settings2,
+  Volume2,
   AlertTriangle,
   PackageOpen,
   ExternalLink,
@@ -226,6 +227,20 @@ async function changeKeepPartial(keep: boolean) {
   try {
     await store.setKeepPartial(keep);
     toast.success(keep ? "取消下载时将保留分片" : "取消下载时将删除分片");
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : String(err));
+  }
+}
+
+/** 开关「参考音频自动降噪」（默认开启；同时影响试听与离线包语料） */
+async function changeDenoise(enabled: boolean) {
+  try {
+    await store.setDenoiseEnabled(enabled);
+    toast.success(
+      enabled
+        ? "已开启自动降噪：克隆前净化参考音频，产物去直流/轰鸣/削波"
+        : "已关闭自动降噪：将直接使用原始参考音频（背景声会被克隆）",
+    );
   } catch (err) {
     toast.error(err instanceof Error ? err.message : String(err));
   }
@@ -968,8 +983,47 @@ function segClass(active: boolean) {
         </div>
       </Card>
 
-      <!-- 网络（代理）：配置已移入独立的「代理」页，此处仅保留入口与状态摘要 -->
+      <!-- 音频处理：IndexTTS-2.5 没有内置降噪，参考音频背景声会被克隆 -->
       <Card class="enter-stagger p-4" style="--stagger-i: 5">
+        <div
+          class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
+        >
+          <Volume2 class="size-4 text-faint-foreground" /> 音频处理
+        </div>
+        <div class="flex items-start justify-between gap-3">
+          <div class="space-y-0.5">
+            <div class="flex items-center gap-2">
+              <span class="text-xs text-foreground">参考音频自动降噪</span>
+              <Badge :variant="store.settings.denoise_enabled ? 'success' : 'secondary'">
+                {{ store.settings.denoise_enabled ? "已开启（默认）" : "已关闭" }}
+              </Badge>
+            </div>
+            <p class="max-w-xl text-2xs text-muted-foreground">
+              IndexTTS-2.5 不会自动去除参考音频里的背景声，零样本克隆会把音乐/环境噪声
+              一起学进音色。开启后：合成前净化参考音频，合成后去直流、去低频轰鸣、
+              修复削波并做轻度谱门。试听预览与离线包语料同时生效；关闭仅建议用于
+              已自备干净素材或排障（也可用环境变量 MTTS_DENOISE=0 临时覆盖）。
+            </p>
+          </div>
+          <button
+            role="switch"
+            :aria-checked="store.settings.denoise_enabled"
+            class="relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border border-border-strong transi-feedback focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
+            :class="store.settings.denoise_enabled ? 'bg-primary' : 'bg-muted'"
+            @click="changeDenoise(!store.settings.denoise_enabled)"
+          >
+            <span
+              class="inline-block size-3.5 rounded-full bg-card shadow-sm transition-transform duration-150"
+              :class="
+                store.settings.denoise_enabled ? 'translate-x-[18px]' : 'translate-x-[2px]'
+              "
+            />
+          </button>
+        </div>
+      </Card>
+
+      <!-- 网络（代理）：配置已移入独立的「代理」页，此处仅保留入口与状态摘要 -->
+      <Card class="enter-stagger p-4" style="--stagger-i: 6">
         <div
           class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
         >
@@ -1001,7 +1055,7 @@ function segClass(active: boolean) {
       </Card>
 
       <!-- 外观 -->
-      <Card class="enter-stagger p-4" style="--stagger-i: 6">
+      <Card class="enter-stagger p-4" style="--stagger-i: 7">
         <div
           class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
         >
@@ -1036,7 +1090,7 @@ function segClass(active: boolean) {
         恢复方法：取消本卡片注释 + 取消上方 Stethoscope 图标导入 +
         取消 router/index.ts 里 /drag-probe 路由的注释。
 
-      <Card class="enter-stagger p-4" style="--stagger-i: 7">
+      <Card class="enter-stagger p-4" style="--stagger-i: 8">
         <div
           class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
         >

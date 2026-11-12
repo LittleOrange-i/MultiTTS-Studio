@@ -82,6 +82,57 @@ Rust 侧 `voice_builder.rs` 逐行翻译成 Tauri Channel 事件。
 
 ---
 
+## 2.5 参考音频自动降噪（2026-11-12 新增，**默认开启**）
+
+**结论：IndexTTS-2.5 不具备自动降噪能力。** 官方 `indextts/infer_v2_5.py` 的
+`_load_and_cut_audio()` 只做 `librosa.load` + 15 秒截断；参考音频被直接送进
+wav2vec2-BERT（音色条件）、CAMPPlus（全局 style）、`ref_mel` 与情感编码器，
+`infer()` 也没有任何 `denoise` / 语音增强参数（网上流传的 `denoise=True` 会
+被当作 `generation_kwargs` 透传给 GPT 生成，官方源码无对应实现）。
+
+因此**参考音频里的背景声会被当作音色的一部分克隆进结果**。本机实测：
+
+| 文件 | 噪声底 | SNR | 削波 |
+|---|---|---|---|
+| `御姐 (1).wav`（含持续背景声的原始参考） | -40.8 dBFS | 32.0 dB | 0% |
+| 用它合成的试听样例 | **-26.8 dBFS** | **23.4 dB** | **3.4%** |
+| 换成干净参考（素材库切好的 3~10 秒人声）后合成的样例 | **-90.4 dBFS** | 71.8 dB | 0% |
+
+即噪声被模型放大约 14 dB，而不是声码器固有缺陷。
+
+### 替代方案与本项目的默认启用方式
+
+`mtts_engine/denoise.py`（纯 numpy + scipy + soundfile，**零新增依赖**）：
+
+1. **克隆前净化参考音频**（关键）：去直流 → 插值修削波 → 70 Hz 高通 →
+   STFT 时变噪声谱（每频点每 0.8s 的 40 分位）→ Wiener 型软增益 → ISTFT；
+2. **产物后处理**：同一套算法用更保守参数 + 峰值保护，去掉低频轰鸣、直流与硬削波。
+
+实测净化后参考音频噪声底 **-40.8 → -62.4 dBFS（+21.5 dB）**，活跃语音段
+100–4000 Hz 谱形状相关 0.998；对旧样例做后处理可把削波 3.4% → 0%。
+
+接入点（都默认开启，无需手工配置）：
+
+| 链路 | 文件 | 行为 |
+|---|---|---|
+| 试听预览 | `src/src-tauri/src/runtime.rs::INDEX_ENTRY_SCRIPT` | `--engine-dir` 定位模块；合成前生成 `.ref_clean.wav` 作为 `spk_audio_prompt`；产物落盘后原地后处理；日志打印 `[mt] denoise ...` 前后噪声底 |
+| 离线包语料 | `engine/mtts_engine/sources.py::INDEX_BATCH_SCRIPT` | 每批只净化一次参考音频，每条语料 `.part.wav` 落盘前做同样后处理 |
+| 模块分发 | `runtime.rs` 的 `include_str!("../../../engine/mtts_engine/denoise.py")` | **单一源码**：编译期内嵌，安装/合成时自动写到运行时 `src/pytorch-tts-py310/mtts_denoise.py`，打包态不依赖仓库 `engine/` 目录；入口脚本按同目录候选加载，旧版二进制也能生效 |
+| 开关 | `settings.json` → `denoise_enabled`（默认 `true`） | 设置页「音频处理 → 参考音频自动降噪」；环境变量 `MTTS_DENOISE=0/false/off/no` 可临时覆盖（CLI / 排障） |
+
+单独使用：
+
+```bash
+python engine/mtts_engine/denoise.py 原始.wav 降噪后.wav --stage reference
+python engine/mtts_engine/denoise.py 合成.wav 优化后.wav --stage output
+MTTS_DENOISE=0 python -m mtts_engine build ...   # 完全不降噪
+```
+
+> 注意：谱门能显著抑制稳态背景声，但**无法替代干净的录音**。参考音频若带
+> 很强的背景音乐/混响/多人声，仍应优先换用 3~10 秒纯净人声。
+
+---
+
 ## 3. 三种"三大模型制作离线包"的来源
 
 四大来源统一契约 `CorpusSource.generate(texts, ref_audio, out_dir)` → 一批该音色的 wav，
@@ -106,6 +157,7 @@ engine/
   mtts_engine/
     util.py        JSONL 进度协议 / ffmpeg 定位
     audio_io.py    解码、重采样、8k 带宽对齐、能量 VAD、客观质检
+    denoise.py     参考音频/合成音频自动降噪（默认开启，零新增依赖）
     speaker.py     WavLM-SV 声纹（GPU 优先）+ mel 统计降级
     vits.py        ONNX 动态说话人表、文本前端、图手术、资源装配
     adapt.py       声纹库、黑盒优化、交付态独立复验

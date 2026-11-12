@@ -179,6 +179,11 @@ export interface Settings {
   proxy_url: string | null;
   /** 旧数据迁移已完成的目标目录（非空即不再提示迁移） */
   legacy_migrated_to: string | null;
+  /**
+   * 参考音频自动降噪 + 合成产物后处理（默认 true）。
+   * IndexTTS-2.5 自身不降噪，参考音频里的背景声会被克隆进试听样例与训练语料。
+   */
+  denoise_enabled: boolean;
 }
 
 /** 代理解析详情：说明"为什么最终是（或不是）这个地址" */
@@ -382,6 +387,8 @@ export const EMPTY_SETTINGS: Settings = {
   auto_detect_proxy: false,
   proxy_url: null,
   legacy_migrated_to: null,
+  // 自动降噪默认开启 —— 参考音频的背景声会被 IndexTTS 当作音色克隆
+  denoise_enabled: true,
 };
 
 /** 未检测到运行时时的占位：全部「未就绪」，不伪造任何"已安装" */
@@ -484,6 +491,11 @@ export function updateDownloadMirror(mirror: DownloadMirror): Promise<Settings |
 /** 设置"取消下载时是否保留已下载分片"的默认策略 */
 export function updateKeepPartialDownloads(keep: boolean): Promise<Settings | null> {
   return callStrict<Settings | null>("set_keep_partial_downloads", { keep }, null);
+}
+
+/** 开关「参考音频自动降噪 + 合成产物后处理」（默认开启） */
+export function updateDenoiseEnabled(enabled: boolean): Promise<Settings | null> {
+  return callStrict<Settings | null>("set_denoise_enabled", { enabled }, null);
 }
 
 /** 设置网络代理（proxyUrl 为空 = 不使用手动代理，转用系统代理） */

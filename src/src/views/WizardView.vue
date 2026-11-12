@@ -332,6 +332,9 @@ const previewEnv = computed(() => store.envStatusOf("index"));
 /** 试听是否可用（IndexTTS 运行环境就绪） */
 const previewReady = computed(() => previewEnv.value?.ready ?? false);
 
+/** 参考音频自动降噪（默认开启，设置页可关；与离线包语料共用同一开关） */
+const denoiseOn = computed(() => store.settings.denoise_enabled);
+
 const canSynth = computed(
   () =>
     previewReady.value &&
@@ -1256,6 +1259,17 @@ void loadEngineCode();
                     <Badge :variant="previewReady ? 'success' : 'secondary'">
                       {{ previewReady ? "可试听" : "试听暂不可用" }}
                     </Badge>
+                    <!-- 降噪状态：IndexTTS 自身不降噪，靠本项目在克隆前净化参考音频 -->
+                    <Badge
+                      :variant="denoiseOn ? 'success' : 'secondary'"
+                      :title="
+                        denoiseOn
+                          ? '已默认开启：合成前净化参考音频，合成后去直流/低频轰鸣/削波（可在设置页关闭）'
+                          : '自动降噪已关闭：参考音频里的背景声会被克隆进试听样例'
+                      "
+                    >
+                      {{ denoiseOn ? "自动降噪 · 开" : "自动降噪 · 关" }}
+                    </Badge>
                   </div>
                 </div>
 
@@ -1320,6 +1334,13 @@ void loadEngineCode();
                   </div>
                   <p v-else class="text-2xs text-faint-foreground">
                     暂无可用参考音频：回到上一步上传，或到「素材库」导入音频后重新扫描。
+                  </p>
+                  <p class="text-2xs text-faint-foreground">
+                    {{
+                      denoiseOn
+                        ? "已默认在克隆前自动净化参考音频（去背景声/低频轰鸣），产物另做去直流与修削波；背景音乐很强时仍建议换 3~10 秒纯净人声。"
+                        : "自动降噪已在设置页关闭：参考音频里的背景声会被一起克隆。"
+                    }}
                   </p>
                 </div>
 

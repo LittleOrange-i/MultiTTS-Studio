@@ -235,6 +235,14 @@ fn set_keep_partial_downloads(keep: bool) -> Result<Settings, String> {
     settings::update_settings(|s| s.keep_partial_downloads = keep)
 }
 
+/// 开关「参考音频自动降噪 + 合成产物后处理」（默认开启）。
+///
+/// 关闭后试听与语料合成都不再做任何降噪；仅建议用于排查或已自备干净素材。
+#[tauri::command]
+fn set_denoise_enabled(enabled: bool) -> Result<Settings, String> {
+    settings::update_settings(|s| s.denoise_enabled = enabled)
+}
+
 /// 下载某引擎的模型权重到 `数据目录/models/<engine_id>/`（带进度、可取消）。
 ///
 /// 采用分片并发 + 分片独立落盘，中断后再次下载会复用已完成分片。
@@ -671,6 +679,7 @@ pub fn run() {
             set_data_dir,
             get_download_catalog,
             set_keep_partial_downloads,
+            set_denoise_enabled,
             download_engine_weights,
             cancel_engine_download,
             fetch_offline_training_weight,

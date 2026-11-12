@@ -91,6 +91,32 @@ pub struct Settings {
     /// 现改为：**迁移成功后写入标记，UI 据此不再提示**。
     #[serde(default)]
     pub legacy_migrated_to: Option<String>,
+    /// **参考音频自动降噪 + 合成产物后处理**（默认开启）。
+    ///
+    /// IndexTTS-2.5 没有内置降噪，参考音频里的背景声会被当作音色克隆进结果
+    /// （2026-11-12 实测：含背景声参考 -40.8dBFS → 产物 -26.8dBFS 且 3.4% 削波；
+    /// 换干净参考后产物 -90.4dBFS）。因此本项目在克隆前净化参考音频、
+    /// 在产物落盘后做轻量后处理，开关默认打开。
+    #[serde(default = "default_denoise_enabled")]
+    pub denoise_enabled: bool,
+}
+
+/// 自动降噪默认值（缺字段的旧配置也按「开启」处理）
+fn default_denoise_enabled() -> bool {
+    true
+}
+
+/// 当前是否启用降噪：`MTTS_DENOISE=0/false/off/no` 可覆盖配置为关闭
+/// （供无 UI 的 CLI / 排障使用），其余情况以用户设置为准。
+pub fn denoise_enabled() -> bool {
+    if let Ok(v) = std::env::var("MTTS_DENOISE") {
+        if matches!(v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no" | "disabled")
+        {
+            return false;
+        }
+    }
+    settings_snapshot().denoise_enabled
 }
 
 /// 分片保留策略的默认值（缺字段的旧配置也按"保留"处理）
@@ -116,6 +142,7 @@ impl Default for Settings {
             auto_detect_proxy: false,
             proxy_url: None,
             legacy_migrated_to: None,
+            denoise_enabled: default_denoise_enabled(),
         }
     }
 }

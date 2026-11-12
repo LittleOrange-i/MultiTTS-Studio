@@ -2329,6 +2329,13 @@ fn extract_repo_zip(spec: &EnvSpec, zip_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 降噪模块正文（编译期内嵌仓库 `engine/mtts_engine/denoise.py`）。
+///
+/// 打包后的应用不一定带着 `engine/` 资源目录；用 `include_str!` 把**同一份源码**
+/// 直接编进二进制，安装/合成时落到运行时源码目录，避免维护两份实现。
+const DENOISE_MODULE: &str = include_str!("../../../engine/mtts_engine/denoise.py");
+const DENOISE_MODULE_NAME: &str = "mtts_denoise.py";
+
 /// 某环境对应的入口脚本正文（无入口脚本的环境返回 None）
 fn entry_script_body(spec: &EnvSpec) -> Option<&'static str> {
     match spec.id {
@@ -2347,10 +2354,21 @@ fn write_entry_script(spec: &EnvSpec) -> Result<(), String> {
         return Ok(());
     };
     let path = src_dir(spec).join(name);
-    std::fs::write(&path, body).map_err(|e| format!("写入入口脚本失败：{e}"))
+    std::fs::write(&path, body).map_err(|e| format!("写入入口脚本失败：{e}"))?;
+    write_denoise_module(spec)
 }
 
-/// 保证落盘的入口脚本与当前应用版本一致（内容不同才重写）。
+/// 把降噪模块写入运行时源码目录（只有 IndexTTS 环境需要）。
+fn write_denoise_module(spec: &EnvSpec) -> Result<(), String> {
+    if spec.id != "pytorch-tts-py310" {
+        return Ok(());
+    }
+    let path = src_dir(spec).join(DENOISE_MODULE_NAME);
+    std::fs::write(&path, DENOISE_MODULE)
+        .map_err(|e| format!("写入降噪模块失败：{e}"))
+}
+
+/// 保证落盘的入口脚本 + 降噪模块与当前应用版本一致（内容不同才重写）。
 ///
 /// 入口脚本只在**安装时**写入，而它身上的缺陷（如 2026-11-07 的"退出码 120"
 /// 收尾问题）修好后，旧环境不该被迫重装几 GB 依赖才能拿到 —— 合成前对比内容，
@@ -2363,12 +2381,21 @@ fn ensure_entry_script(spec: &EnvSpec) {
         return;
     };
     let path = src_dir(spec).join(name);
-    if std::fs::read_to_string(&path).map(|c| c == body).unwrap_or(false) {
-        return;
+    if !std::fs::read_to_string(&path).map(|c| c == body).unwrap_or(false) {
+        if let Err(e) = std::fs::write(&path, body) {
+            // 写失败不阻断合成：旧脚本 + 产物完整性兜底判定仍能工作
+            eprintln!("更新入口脚本失败（沿用旧脚本）：{e}");
+        }
     }
-    if let Err(e) = std::fs::write(&path, body) {
-        // 写失败不阻断合成：旧脚本 + 产物完整性兜底判定仍能工作
-        eprintln!("更新入口脚本失败（沿用旧脚本）：{e}");
+    // 降噪模块独立于入口脚本比对：入口脚本已是新版但模块缺失（旧安装/手工清理）
+    // 时也要补上，否则试听会静默退回「不降噪」。
+    if spec.id == "pytorch-tts-py310" {
+        let dp = src_dir(spec).join(DENOISE_MODULE_NAME);
+        if !std::fs::read_to_string(&dp).map(|c| c == DENOISE_MODULE).unwrap_or(false) {
+            if let Err(e) = std::fs::write(&dp, DENOISE_MODULE) {
+                eprintln!("更新降噪模块失败（本次试听将跳过降噪）：{e}");
+            }
+        }
     }
 }
 
@@ -2388,9 +2415,12 @@ const INDEX_ENTRY_SCRIPT: &str = r#"# -*- coding: utf-8 -*-
 由应用写出，重新安装会被覆盖，请勿手改。
 """
 import argparse
+import importlib.util
+import json
 import os
 import sys
 import traceback
+from pathlib import Path
 
 
 def flush_std() -> None:
@@ -2399,6 +2429,35 @@ def flush_std() -> None:
             stream.flush()
         except Exception:
             pass
+
+
+def load_denoise_module(engine_dir):
+    """按文件路径加载 engine/mtts_engine/denoise.py（零新增依赖）。
+
+    不 import mtts_engine 包本身：试听 venv 只保证 numpy/scipy/soundfile/torch，
+    包内其它模块可能依赖更多东西；按路径加载单文件最稳。
+    """
+    here = Path(__file__).resolve().parent
+    candidates = []
+    if engine_dir:
+        candidates.append(Path(engine_dir) / "mtts_engine" / "denoise.py")
+    env_dir = os.environ.get("MTTS_ENGINE_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / "mtts_engine" / "denoise.py")
+    candidates += [here / "mtts_denoise.py",  # 应用安装/合成时写入的同目录副本
+                   here / "mtts_engine" / "denoise.py",
+                   here / "denoise.py"]
+    for p in candidates:
+        try:
+            if not p.is_file():
+                continue
+            spec = importlib.util.spec_from_file_location("mtts_denoise", str(p))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        except Exception as e:  # noqa: BLE001 - 换下一个候选，不阻断合成
+            print(f"[mt] denoise module unavailable at {p}: {e}")
+    return None
 
 
 def main() -> None:
@@ -2415,6 +2474,10 @@ def main() -> None:
         default="auto",
         help="GPT2 加速引擎（静态 KV cache）：auto=按显存自动（>=12GB 开）；on/off 强制",
     )
+    parser.add_argument("--engine-dir", default=None,
+                        help="engine/ 目录（含 mtts_engine/denoise.py）")
+    parser.add_argument("--denoise", default="auto", choices=("auto", "on", "off"),
+                        help="参考音频/产物降噪：auto=跟随 MTTS_DENOISE（默认开启）")
     args = parser.parse_args()
 
     # stdout/stderr 统一为 UTF-8：Windows 管道默认用本地编码（GBK），
@@ -2428,6 +2491,17 @@ def main() -> None:
             pass
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    # ── 自动降噪（默认开启）──────────────────────────────────────
+    # IndexTTS-2.5 的 `_load_and_cut_audio` 只做 librosa.load + 15s 截断，
+    # 参考音频里的背景声会被 wav2vec2-BERT / CAMPPlus / ref_mel 一并当作音色条件。
+    # 因此**必须在克隆前净化参考音频**，再对产物做轻量后处理。
+    dn = None if args.denoise == "off" else load_denoise_module(args.engine_dir)
+    denoise_on = dn is not None and args.denoise != "off" and (
+        args.denoise == "on" or dn.enabled()
+    )
+    print(f"[mt] denoise={'on' if denoise_on else 'off'} module={'ok' if dn else 'missing'}")
+    if args.denoise != "off" and not denoise_on:
+        print("[mt] denoise skipped: 模块缺失或 MTTS_DENOISE 已禁用（原样合成）")
     try:
         import torch
         from indextts.infer_v2_5 import IndexTTS2
@@ -2462,8 +2536,27 @@ def main() -> None:
             f"[mt] torch={torch.__version__} cuda={torch.version.cuda} device={tts.device} "
             f"vram={vram_gb:.1f}GB accel={use_accel} beams=1"
         )
+        # 参考音频先降噪再送进模型：噪声不会进入音色/情感条件，是提升清晰度的关键一步
+        ref_for_tts = args.ref
+        clean_ref = None
+        if denoise_on:
+            try:
+                clean_ref = str(Path(args.out).with_name(
+                    "." + Path(args.out).stem + ".ref_clean.wav"))
+                rinfo = dn.denoise_wav(args.ref, clean_ref, stage="reference")
+                ref_for_tts = clean_ref
+                print("[mt] denoise reference: " + json.dumps({
+                    "noise_floor_dbfs": [rinfo["before"]["noise_floor_dbfs"],
+                                         rinfo["after"]["noise_floor_dbfs"]],
+                    "snr_db": [rinfo["before"]["snr_db"], rinfo["after"]["snr_db"]],
+                }, ensure_ascii=False))
+            except Exception as e:  # noqa: BLE001 - 降噪失败不能让试听整体失败
+                print(f"[mt] denoise reference failed (using raw audio): {e}")
+                ref_for_tts = args.ref
+                clean_ref = None
+
         tts.infer(
-            spk_audio_prompt=args.ref,
+            spk_audio_prompt=ref_for_tts,
             text=args.text,
             lang=args.lang.upper(),
             output_path=args.out,
@@ -2472,6 +2565,23 @@ def main() -> None:
             # 对短句的质量差异可忽略（语料批量合成脚本同样用 1 束）
             num_beams=1,
         )
+        # 产物后处理：去直流/低频轰鸣、修复削波、轻度谱门（干净样例上几乎不改变波形）
+        if denoise_on:
+            try:
+                oinfo = dn.denoise_wav(args.out, None, stage="output")
+                print("[mt] denoise output: " + json.dumps({
+                    "noise_floor_dbfs": [oinfo["before"]["noise_floor_dbfs"],
+                                         oinfo["after"]["noise_floor_dbfs"]],
+                    "snr_db": [oinfo["before"]["snr_db"], oinfo["after"]["snr_db"]],
+                    "clip_pct": [oinfo["before"]["clip_pct"], oinfo["after"]["clip_pct"]],
+                }, ensure_ascii=False))
+            except Exception as e:  # noqa: BLE001 - 保留原始 wav，不丢失合成结果
+                print(f"[mt] denoise output failed (raw wav kept): {e}")
+        if clean_ref:
+            try:
+                os.remove(clean_ref)
+            except OSError:
+                pass
         print("[mt] done -> " + args.out)
         flush_std()
         os._exit(0)  # 产物已写完，跳过解释器收尾（见模块 docstring：收尾可能以 120 退出）
@@ -2682,6 +2792,11 @@ pub async fn synthesize(
     let stamp = crate::assets::now_rfc3339().replace([':', '-'], "");
     let out_path = out_dir.join(format!("{engine_id}-{stamp}.wav"));
 
+    // 自动降噪（默认开启；设置页可关，MTTS_DENOISE=0 可临时覆盖）。
+    // IndexTTS-2.5 没有内置降噪：参考音频里的背景声会被当作音色一起克隆，
+    // 详见 engine/mtts_engine/denoise.py 的实测数据。
+    let denoise = crate::settings::denoise_enabled();
+
     // 有入口脚本的环境（源码仓库路线）：python <script> --ref …
     // 否则退回 CLI 入口：<cli> synth --ref …
     let mut cmd = if let Some(script) = entry_script_path(spec) {
@@ -2699,6 +2814,12 @@ pub async fn synthesize(
             .arg("zh")
             .arg("--device")
             .arg("auto");
+        // 降噪模块位于仓库 engine/mtts_engine/denoise.py：把 engine/ 目录交给入口脚本，
+        // 由它按文件路径 import（不依赖 mtts_engine 包的其它依赖）。
+        if let Ok(engine) = crate::voice_builder::engine_dir() {
+            c.arg("--engine-dir").arg(&engine);
+        }
+        c.arg("--denoise").arg(if denoise { "on" } else { "off" });
         c
     } else {
         let mut c = Command::new(env_cli(spec));
@@ -2718,6 +2839,8 @@ pub async fn synthesize(
         c
     };
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // 语料批量合成（Python 引擎）与 CLI 路线也读同一个开关，保证试听/离线包一致
+    cmd.env("MTTS_DENOISE", if denoise { "1" } else { "0" });
     // 子进程标准流固定 UTF-8：Rust 侧按 UTF-8 逐行读取，GBK 输出不仅乱码，
     // 还会让 `lines()` 在首个非法字节处报错、静默停读（管道塞满后子进程被卡死）；
     // UTF-8 模式也顺手消除"缓冲区里 GBK 编不动的字符在收尾 flush 时炸掉"这一类退出码 120。

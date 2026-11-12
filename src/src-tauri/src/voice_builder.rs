@@ -99,7 +99,7 @@ pub(crate) fn data_dir(override_dir: Option<&str>) -> PathBuf {
 }
 
 /// 定位 `engine/` 目录：开发态在仓库根；打包态由 Tauri resources 放到可执行目录旁。
-fn engine_dir() -> Result<PathBuf, String> {
+pub(crate) fn engine_dir() -> Result<PathBuf, String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(d) = std::env::var("MTTS_ENGINE_DIR") {
         candidates.push(PathBuf::from(d));
@@ -465,6 +465,9 @@ pub async fn build_voice_model(
         cmd.env("PYTHONPATH", &engine);
         cmd.env("PYTHONIOENCODING", "utf-8");
         cmd.env("MTTS_DATA_DIR", &data);
+        // 与试听共用同一个降噪开关（默认开启）：语料合成前净化参考音频、
+        // 每条语料落盘后轻度后处理，避免带噪语料进入微调集。
+        cmd.env("MTTS_DENOISE", if crate::settings::denoise_enabled() { "1" } else { "0" });
         cmd.env("HF_HUB_DISABLE_SYMLINKS_WARNING", "1");
         // stderr 必须接管：Python 的 traceback、第三方库告警、被系统杀进程的线索
         // 全在这里。旧实现用 `Stdio::null()` 直接丢弃，是排障只能靠猜的主因。

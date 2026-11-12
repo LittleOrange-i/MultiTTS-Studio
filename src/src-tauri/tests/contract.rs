@@ -155,6 +155,8 @@ fn settings_field_names_match_frontend() {
         use_system_proxy: true,
         proxy_url: None,
         legacy_migrated_to: None,
+        // 2026-11-12 新增：参考音频自动降噪（默认开启）
+        denoise_enabled: true,
     };
     let j = serde_json::to_value(&s).unwrap();
     let k = keys(&j);
@@ -167,6 +169,7 @@ fn settings_field_names_match_frontend() {
         "proxy_enabled",
         "auto_detect_proxy",
         "legacy_migrated_to",
+        "denoise_enabled",
     ] {
         assert!(k.contains(&f.to_string()), "Settings 缺少字段 {f}（实际：{k:?}）");
     }
@@ -180,6 +183,11 @@ fn settings_field_names_match_frontend() {
     assert!(
         !multitts_studio_lib::settings::Settings::default().auto_detect_proxy,
         "端口自动探测默认必须关闭"
+    );
+    // 参考音频降噪必须默认开启：IndexTTS-2.5 自身不会去掉参考音频里的背景声
+    assert!(
+        multitts_studio_lib::settings::Settings::default().denoise_enabled,
+        "自动降噪默认必须开启，否则噪声参考音频会污染试听与训练语料"
     );
     assert_eq!(
         serde_json::to_value(multitts_studio_lib::settings::DownloadMirror::HfMirror).unwrap(),

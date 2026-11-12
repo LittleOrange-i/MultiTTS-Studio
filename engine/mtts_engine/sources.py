@@ -96,7 +96,34 @@ CORPUS_TEXTS = [
 # 一次性批量合成脚本：模型只加载一次，避免逐句启动（IndexTTS 冷启动 >30s）
 INDEX_BATCH_SCRIPT = r'''# -*- coding: utf-8 -*-
 """由 mtts_engine.sources 生成：批量把同一音色的文本合成成语料 wav。"""
-import argparse, json, os, sys, traceback
+import argparse, importlib.util, json, os, sys, traceback
+from pathlib import Path
+
+
+def load_denoise_module(engine_dir, src_dir=None):
+    """按文件路径加载 engine/mtts_engine/denoise.py（不 import 整个包）。"""
+    candidates = []
+    if engine_dir:
+        candidates.append(Path(engine_dir) / "mtts_engine" / "denoise.py")
+    env_dir = os.environ.get("MTTS_ENGINE_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / "mtts_engine" / "denoise.py")
+    if src_dir:
+        candidates.append(Path(src_dir) / "mtts_denoise.py")
+    candidates.append(Path(__file__).resolve().parent / "mtts_engine" / "denoise.py")
+    candidates.append(Path(__file__).resolve().parent / "mtts_denoise.py")
+    candidates.append(Path(__file__).resolve().parent / "denoise.py")
+    for p in candidates:
+        try:
+            if p.is_file():
+                spec = importlib.util.spec_from_file_location("mtts_denoise", str(p))
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+        except Exception as e:  # noqa: BLE001
+            print("[mt] denoise module unavailable at %s: %s" % (p, e))
+    return None
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -104,12 +131,37 @@ def main():
     ap.add_argument("--ref", required=True)
     ap.add_argument("--spec", required=True)
     ap.add_argument("--src-dir", default=None)
+    ap.add_argument("--engine-dir", default=None)
+    ap.add_argument("--denoise", default="auto", choices=("auto", "on", "off"))
     a = ap.parse_args()
     if a.src_dir:
         sys.path.insert(0, a.src_dir)
     spec = json.load(open(a.spec, encoding="utf-8"))
     from indextts.infer_v2_5 import IndexTTS2
     cfg = os.path.join(a.model_dir, "config.yaml")
+
+    # 降噪默认开启（MTTS_DENOISE=0 可关）：克隆前净化参考音频，
+    # 否则背景声会进入 wav2vec2-BERT / CAMPPlus 条件，污染整批语料。
+    dn = None if a.denoise == "off" else load_denoise_module(a.engine_dir, a.src_dir)
+    denoise_on = dn is not None and a.denoise != "off" and (
+        a.denoise == "on" or dn.enabled()
+    )
+    print("[mt] denoise=%s module=%s" % ("on" if denoise_on else "off",
+                                         "ok" if dn else "missing"))
+    ref = a.ref
+    clean_ref = None
+    if denoise_on:
+        try:
+            clean_ref = str(Path(spec["out_wavs"][0]).parent / ".ref_clean.wav")
+            info = dn.denoise_wav(a.ref, clean_ref, stage="reference")
+            ref = clean_ref
+            print("[mt] denoise reference noise_floor %.1f -> %.1f dBFS" % (
+                info["before"]["noise_floor_dbfs"], info["after"]["noise_floor_dbfs"]))
+        except Exception as e:  # noqa: BLE001
+            print("[mt] denoise reference failed (using raw audio): %s" % e)
+            ref = a.ref
+            clean_ref = None
+
     # 不指定 device，交给 IndexTTS2 按机器实际能力自动选择（CUDA / XPU / MPS / CPU）；
     # 硬编码 device="cuda" 会在 CPU 版 torch 的环境里一构造就崩。
     # use_bf16=True 只在 GPU 分支生效，构造器在 CPU 分支会强制回退 fp32。
@@ -121,12 +173,18 @@ def main():
         # 临时名保留 .wav 扩展名：torchaudio 按扩展名识别格式，".part" 会报 Unsupported format
         tmp = out + ".part.wav"
         try:
-            tts.infer(spk_audio_prompt=a.ref, text=text, lang="zh",
+            tts.infer(spk_audio_prompt=ref, text=text, lang="zh",
                       output_path=tmp, verbose=False,
                       # 语料生成不需要束搜索：num_beams=1 比默认 3 快约 3 倍，
                       # 对训练数据质量影响很小（训练看的是音色，不是逐字最优）
                       num_beams=1, do_sample=True,
                       max_text_tokens_per_segment=400)
+            # 产物后处理：去直流/低频轰鸣、修削波、轻度谱门（与试听同一口径）
+            if denoise_on:
+                try:
+                    dn.denoise_wav(tmp, None, stage="output")
+                except Exception as e:  # noqa: BLE001
+                    print("[mt] denoise output failed (raw wav kept): %s" % e)
             os.replace(tmp, out)
             print(json.dumps({"i": i, "ok": True}, ensure_ascii=False), flush=True)
         except Exception as e:
@@ -136,6 +194,11 @@ def main():
             except OSError:
                 pass
             print(json.dumps({"i": i, "ok": False, "error": str(e)}, ensure_ascii=False), flush=True)
+    if clean_ref:
+        try:
+            os.remove(clean_ref)
+        except OSError:
+            pass
 
 if __name__ == "__main__":
     main()
@@ -330,6 +393,11 @@ class IndexTtsSource(CorpusSource):
                "--ref", str(ref_audio), "--spec", str(spec)]
         if self.src_dir:
             cmd += ["--src-dir", str(self.src_dir)]
+        # 降噪模块在仓库 engine/mtts_engine/denoise.py；把 engine/ 目录交给脚本
+        # 按文件路径加载，避免依赖 mtts_engine 包内的其它模块。
+        engine_dir = Path(__file__).resolve().parents[1]
+        if (engine_dir / "mtts_engine" / "denoise.py").is_file():
+            cmd += ["--engine-dir", str(engine_dir)]
         env = dict(os.environ)
         if self.src_dir:
             env["PYTHONPATH"] = str(self.src_dir) + os.pathsep + env.get("PYTHONPATH", "")
