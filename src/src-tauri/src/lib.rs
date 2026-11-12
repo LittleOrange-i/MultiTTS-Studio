@@ -243,6 +243,12 @@ fn set_denoise_enabled(enabled: bool) -> Result<Settings, String> {
     settings::update_settings(|s| s.denoise_enabled = enabled)
 }
 
+/// 开关「音色对齐」（默认开启）：候选择优 + 零相位限幅包络 EQ。
+#[tauri::command]
+fn set_timbre_match_enabled(enabled: bool) -> Result<Settings, String> {
+    settings::update_settings(|s| s.timbre_match_enabled = enabled)
+}
+
 /// 下载某引擎的模型权重到 `数据目录/models/<engine_id>/`（带进度、可取消）。
 ///
 /// 采用分片并发 + 分片独立落盘，中断后再次下载会复用已完成分片。
@@ -680,6 +686,7 @@ pub fn run() {
             get_download_catalog,
             set_keep_partial_downloads,
             set_denoise_enabled,
+            set_timbre_match_enabled,
             download_engine_weights,
             cancel_engine_download,
             fetch_offline_training_weight,

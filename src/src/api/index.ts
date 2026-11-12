@@ -184,6 +184,11 @@ export interface Settings {
    * IndexTTS-2.5 自身不降噪，参考音频里的背景声会被克隆进试听样例与训练语料。
    */
   denoise_enabled: boolean;
+  /**
+   * 音色对齐（默认 true）：多种子候选择优 + 零相位限幅频谱包络 EQ，
+   * 把生成语音的厚度/明亮度/共振特征拉回参考音频，抑制零样本克隆的音色偏移。
+   */
+  timbre_match_enabled: boolean;
 }
 
 /** 代理解析详情：说明"为什么最终是（或不是）这个地址" */
@@ -389,6 +394,8 @@ export const EMPTY_SETTINGS: Settings = {
   legacy_migrated_to: null,
   // 自动降噪默认开启 —— 参考音频的背景声会被 IndexTTS 当作音色克隆
   denoise_enabled: true,
+  // 音色对齐默认开启 —— 修掉零样本克隆的变薄/变亮/音区漂移
+  timbre_match_enabled: true,
 };
 
 /** 未检测到运行时时的占位：全部「未就绪」，不伪造任何"已安装" */
@@ -496,6 +503,11 @@ export function updateKeepPartialDownloads(keep: boolean): Promise<Settings | nu
 /** 开关「参考音频自动降噪 + 合成产物后处理」（默认开启） */
 export function updateDenoiseEnabled(enabled: boolean): Promise<Settings | null> {
   return callStrict<Settings | null>("set_denoise_enabled", { enabled }, null);
+}
+
+/** 开关「音色对齐」（默认开启；候选择优 + 零相位限幅包络 EQ） */
+export function updateTimbreMatchEnabled(enabled: boolean): Promise<Settings | null> {
+  return callStrict<Settings | null>("set_timbre_match_enabled", { enabled }, null);
 }
 
 /** 设置网络代理（proxyUrl 为空 = 不使用手动代理，转用系统代理） */

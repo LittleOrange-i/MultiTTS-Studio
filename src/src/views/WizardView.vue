@@ -335,6 +335,9 @@ const previewReady = computed(() => previewEnv.value?.ready ?? false);
 /** 参考音频自动降噪（默认开启，设置页可关；与离线包语料共用同一开关） */
 const denoiseOn = computed(() => store.settings.denoise_enabled);
 
+/** 音色对齐（默认开启）：候选择优 + 限幅零相位包络 EQ */
+const timbreOn = computed(() => store.settings.timbre_match_enabled);
+
 const canSynth = computed(
   () =>
     previewReady.value &&
@@ -1270,6 +1273,16 @@ void loadEngineCode();
                     >
                       {{ denoiseOn ? "自动降噪 · 开" : "自动降噪 · 关" }}
                     </Badge>
+                    <Badge
+                      :variant="timbreOn ? 'success' : 'secondary'"
+                      :title="
+                        timbreOn
+                          ? '已默认开启：多候选择优 + 零相位限幅包络 EQ，让厚度/明亮度/共振更贴近原声（设置页可关）'
+                          : '音色对齐已关闭：将直接使用模型原始输出，可能出现音色偏移'
+                      "
+                    >
+                      {{ timbreOn ? "音色对齐 · 开" : "音色对齐 · 关" }}
+                    </Badge>
                   </div>
                 </div>
 
@@ -1341,6 +1354,9 @@ void loadEngineCode();
                         ? "已默认在克隆前自动净化参考音频（去背景声/低频轰鸣），产物另做去直流与修削波；背景音乐很强时仍建议换 3~10 秒纯净人声。"
                         : "自动降噪已在设置页关闭：参考音频里的背景声会被一起克隆。"
                     }}
+                  </p>
+                  <p v-if="timbreOn" class="text-2xs text-faint-foreground">
+                    已默认开启音色对齐：多候选择优 + 限幅 ±4dB 零相位 EQ，厚度/明亮度/共振更贴近原声（合成会多花十几秒）。
                   </p>
                 </div>
 

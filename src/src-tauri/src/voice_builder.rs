@@ -468,6 +468,9 @@ pub async fn build_voice_model(
         // 与试听共用同一个降噪开关（默认开启）：语料合成前净化参考音频、
         // 每条语料落盘后轻度后处理，避免带噪语料进入微调集。
         cmd.env("MTTS_DENOISE", if crate::settings::denoise_enabled() { "1" } else { "0" });
+        // 语料与试听使用同一套音色对齐参数，避免「试听像、离线包不像」
+        cmd.env("MTTS_TIMBRE_MATCH",
+                if crate::settings::timbre_match_enabled() { "1" } else { "0" });
         cmd.env("HF_HUB_DISABLE_SYMLINKS_WARNING", "1");
         // stderr 必须接管：Python 的 traceback、第三方库告警、被系统杀进程的线索
         // 全在这里。旧实现用 `Stdio::null()` 直接丢弃，是排障只能靠猜的主因。

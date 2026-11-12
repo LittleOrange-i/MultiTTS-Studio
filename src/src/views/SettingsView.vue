@@ -246,6 +246,20 @@ async function changeDenoise(enabled: boolean) {
   }
 }
 
+/** 开关「音色对齐」（默认开启；候选择优 + 零相位限幅包络 EQ） */
+async function changeTimbreMatch(enabled: boolean) {
+  try {
+    await store.setTimbreMatchEnabled(enabled);
+    toast.success(
+      enabled
+        ? "已开启音色对齐：多候选择优 + 限幅包络 EQ，更贴近原声"
+        : "已关闭音色对齐：将直接使用模型原始输出",
+    );
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : String(err));
+  }
+}
+
 /** 安装某引擎的运行环境（真实下载 uv → Python → 依赖，需要数分钟） */
 async function installRuntime() {
   const err = await store.installEnv();
@@ -990,35 +1004,69 @@ function segClass(active: boolean) {
         >
           <Volume2 class="size-4 text-faint-foreground" /> 音频处理
         </div>
-        <div class="flex items-start justify-between gap-3">
-          <div class="space-y-0.5">
-            <div class="flex items-center gap-2">
-              <span class="text-xs text-foreground">参考音频自动降噪</span>
-              <Badge :variant="store.settings.denoise_enabled ? 'success' : 'secondary'">
-                {{ store.settings.denoise_enabled ? "已开启（默认）" : "已关闭" }}
-              </Badge>
+        <div class="space-y-3">
+          <div class="flex items-start justify-between gap-3">
+            <div class="space-y-0.5">
+              <div class="flex items-center gap-2">
+                <span class="text-xs text-foreground">参考音频自动降噪</span>
+                <Badge :variant="store.settings.denoise_enabled ? 'success' : 'secondary'">
+                  {{ store.settings.denoise_enabled ? "已开启（默认）" : "已关闭" }}
+                </Badge>
+              </div>
+              <p class="max-w-xl text-2xs text-muted-foreground">
+                IndexTTS-2.5 不会自动去除参考音频里的背景声，零样本克隆会把音乐/环境噪声
+                一起学进音色。开启后：合成前净化参考音频，合成后去直流、去低频轰鸣、
+                修复削波并做轻度谱门。试听预览与离线包语料同时生效；关闭仅建议用于
+                已自备干净素材或排障（也可用环境变量 MTTS_DENOISE=0 临时覆盖）。
+              </p>
             </div>
-            <p class="max-w-xl text-2xs text-muted-foreground">
-              IndexTTS-2.5 不会自动去除参考音频里的背景声，零样本克隆会把音乐/环境噪声
-              一起学进音色。开启后：合成前净化参考音频，合成后去直流、去低频轰鸣、
-              修复削波并做轻度谱门。试听预览与离线包语料同时生效；关闭仅建议用于
-              已自备干净素材或排障（也可用环境变量 MTTS_DENOISE=0 临时覆盖）。
-            </p>
+            <button
+              role="switch"
+              :aria-checked="store.settings.denoise_enabled"
+              class="relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border border-border-strong transi-feedback focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
+              :class="store.settings.denoise_enabled ? 'bg-primary' : 'bg-muted'"
+              @click="changeDenoise(!store.settings.denoise_enabled)"
+            >
+              <span
+                class="inline-block size-3.5 rounded-full bg-card shadow-sm transition-transform duration-150"
+                :class="
+                  store.settings.denoise_enabled ? 'translate-x-[18px]' : 'translate-x-[2px]'
+                "
+              />
+            </button>
           </div>
-          <button
-            role="switch"
-            :aria-checked="store.settings.denoise_enabled"
-            class="relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border border-border-strong transi-feedback focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
-            :class="store.settings.denoise_enabled ? 'bg-primary' : 'bg-muted'"
-            @click="changeDenoise(!store.settings.denoise_enabled)"
-          >
-            <span
-              class="inline-block size-3.5 rounded-full bg-card shadow-sm transition-transform duration-150"
-              :class="
-                store.settings.denoise_enabled ? 'translate-x-[18px]' : 'translate-x-[2px]'
-              "
-            />
-          </button>
+
+          <div class="flex items-start justify-between gap-3 border-t border-border pt-3">
+            <div class="space-y-0.5">
+              <div class="flex items-center gap-2">
+                <span class="text-xs text-foreground">音色对齐（贴近原声）</span>
+                <Badge :variant="store.settings.timbre_match_enabled ? 'success' : 'secondary'">
+                  {{ store.settings.timbre_match_enabled ? "已开启（默认）" : "已关闭" }}
+                </Badge>
+              </div>
+              <p class="max-w-xl text-2xs text-muted-foreground">
+                零样本克隆会把频谱包络拉向模型先验，听起来偏薄、偏亮，音区还会随机漂移。
+                开启后：多随机种子合成候选，按「包络差 + 音区差」挑最像原声的一个，
+                再用零相位、限幅 ±4dB 的静态 EQ 补齐厚度与共振、收敛过亮高频。
+                不改基频/时长/相位，不放大 8kHz 以上嘶声；试听与语料同时生效。
+                可用环境变量 MTTS_TIMBRE_MATCH=0 或 MTTS_TIMBRE_CANDIDATES 调整。
+              </p>
+            </div>
+            <button
+              role="switch"
+              :aria-checked="store.settings.timbre_match_enabled"
+              class="relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border border-border-strong transi-feedback focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
+              :class="store.settings.timbre_match_enabled ? 'bg-primary' : 'bg-muted'"
+              @click="changeTimbreMatch(!store.settings.timbre_match_enabled)"
+            >
+              <span
+                class="inline-block size-3.5 rounded-full bg-card shadow-sm transition-transform duration-150"
+                :class="
+                  store.settings.timbre_match_enabled ? 'translate-x-[18px]' : 'translate-x-[2px]'
+                "
+              />
+            </button>
+          </div>
         </div>
       </Card>
 

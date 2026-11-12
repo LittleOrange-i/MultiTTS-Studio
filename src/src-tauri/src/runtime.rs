@@ -2335,6 +2335,9 @@ fn extract_repo_zip(spec: &EnvSpec, zip_path: &Path) -> Result<(), String> {
 /// 直接编进二进制，安装/合成时落到运行时源码目录，避免维护两份实现。
 const DENOISE_MODULE: &str = include_str!("../../../engine/mtts_engine/denoise.py");
 const DENOISE_MODULE_NAME: &str = "mtts_denoise.py";
+/// 音色对齐模块（候选择优 + 零相位包络 EQ），同样编译期内嵌。
+const TIMBRE_MODULE: &str = include_str!("../../../engine/mtts_engine/timbre.py");
+const TIMBRE_MODULE_NAME: &str = "mtts_timbre.py";
 
 /// 某环境对应的入口脚本正文（无入口脚本的环境返回 None）
 fn entry_script_body(spec: &EnvSpec) -> Option<&'static str> {
@@ -2355,20 +2358,23 @@ fn write_entry_script(spec: &EnvSpec) -> Result<(), String> {
     };
     let path = src_dir(spec).join(name);
     std::fs::write(&path, body).map_err(|e| format!("写入入口脚本失败：{e}"))?;
-    write_denoise_module(spec)
+    write_support_modules(spec)
 }
 
-/// 把降噪模块写入运行时源码目录（只有 IndexTTS 环境需要）。
-fn write_denoise_module(spec: &EnvSpec) -> Result<(), String> {
+/// 把降噪 / 音色对齐模块写入运行时源码目录（只有 IndexTTS 环境需要）。
+fn write_support_modules(spec: &EnvSpec) -> Result<(), String> {
     if spec.id != "pytorch-tts-py310" {
         return Ok(());
     }
-    let path = src_dir(spec).join(DENOISE_MODULE_NAME);
-    std::fs::write(&path, DENOISE_MODULE)
-        .map_err(|e| format!("写入降噪模块失败：{e}"))
+    for (name, body) in [(DENOISE_MODULE_NAME, DENOISE_MODULE),
+                         (TIMBRE_MODULE_NAME, TIMBRE_MODULE)] {
+        std::fs::write(src_dir(spec).join(name), body)
+            .map_err(|e| format!("写入 {name} 失败：{e}"))?;
+    }
+    Ok(())
 }
 
-/// 保证落盘的入口脚本 + 降噪模块与当前应用版本一致（内容不同才重写）。
+/// 保证落盘的入口脚本 + 降噪/音色模块与当前应用版本一致（内容不同才重写）。
 ///
 /// 入口脚本只在**安装时**写入，而它身上的缺陷（如 2026-11-07 的"退出码 120"
 /// 收尾问题）修好后，旧环境不该被迫重装几 GB 依赖才能拿到 —— 合成前对比内容，
@@ -2387,13 +2393,16 @@ fn ensure_entry_script(spec: &EnvSpec) {
             eprintln!("更新入口脚本失败（沿用旧脚本）：{e}");
         }
     }
-    // 降噪模块独立于入口脚本比对：入口脚本已是新版但模块缺失（旧安装/手工清理）
-    // 时也要补上，否则试听会静默退回「不降噪」。
+    // 支撑模块独立于入口脚本比对：入口脚本已是新版但模块缺失（旧安装/手工清理）
+    // 时也要补上，否则试听会静默退回「不降噪 / 不做音色对齐」。
     if spec.id == "pytorch-tts-py310" {
-        let dp = src_dir(spec).join(DENOISE_MODULE_NAME);
-        if !std::fs::read_to_string(&dp).map(|c| c == DENOISE_MODULE).unwrap_or(false) {
-            if let Err(e) = std::fs::write(&dp, DENOISE_MODULE) {
-                eprintln!("更新降噪模块失败（本次试听将跳过降噪）：{e}");
+        for (name, body) in [(DENOISE_MODULE_NAME, DENOISE_MODULE),
+                             (TIMBRE_MODULE_NAME, TIMBRE_MODULE)] {
+            let dp = src_dir(spec).join(name);
+            if !std::fs::read_to_string(&dp).map(|c| c == body).unwrap_or(false) {
+                if let Err(e) = std::fs::write(&dp, body) {
+                    eprintln!("更新 {name} 失败（本次试听将跳过对应优化）：{e}");
+                }
             }
         }
     }
@@ -2460,6 +2469,30 @@ def load_denoise_module(engine_dir):
     return None
 
 
+def load_timbre_module(engine_dir):
+    """按文件路径加载 engine/mtts_engine/timbre.py（音色对齐，零新增依赖）。"""
+    here = Path(__file__).resolve().parent
+    candidates = []
+    if engine_dir:
+        candidates.append(Path(engine_dir) / "mtts_engine" / "timbre.py")
+    env_dir = os.environ.get("MTTS_ENGINE_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / "mtts_engine" / "timbre.py")
+    candidates += [here / "mtts_timbre.py",  # 应用内嵌分发的同目录副本
+                   here / "mtts_engine" / "timbre.py", here / "timbre.py"]
+    for p in candidates:
+        try:
+            if not p.is_file():
+                continue
+            spec = importlib.util.spec_from_file_location("mtts_timbre", str(p))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        except Exception as e:  # noqa: BLE001
+            print(f"[mt] timbre module unavailable at {p}: {e}")
+    return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="IndexTTS-2.5 synth entry")
     parser.add_argument("--ref", required=True, help="reference audio")
@@ -2478,6 +2511,10 @@ def main() -> None:
                         help="engine/ 目录（含 mtts_engine/denoise.py）")
     parser.add_argument("--denoise", default="auto", choices=("auto", "on", "off"),
                         help="参考音频/产物降噪：auto=跟随 MTTS_DENOISE（默认开启）")
+    parser.add_argument("--timbre-match", default="auto", choices=("auto", "on", "off"),
+                        help="音色对齐（候选择优 + 零相位包络 EQ）：auto=跟随 MTTS_TIMBRE_MATCH（默认开启）")
+    parser.add_argument("--candidates", type=int, default=None,
+                        help="音色候选择优个数（默认 3；1=只做包络对齐）")
     args = parser.parse_args()
 
     # stdout/stderr 统一为 UTF-8：Windows 管道默认用本地编码（GBK），
@@ -2502,6 +2539,18 @@ def main() -> None:
     print(f"[mt] denoise={'on' if denoise_on else 'off'} module={'ok' if dn else 'missing'}")
     if args.denoise != "off" and not denoise_on:
         print("[mt] denoise skipped: 模块缺失或 MTTS_DENOISE 已禁用（原样合成）")
+    # 音色对齐：零样本克隆会把频谱包络拉向模型先验（实测 300~1600Hz 缺 3~5dB、
+    # F0 随机漂移 2 半音以上）。用多种子候选择优 + 限幅零相位 EQ 修正。
+    tm = None if args.timbre_match == "off" else load_timbre_module(args.engine_dir)
+    timbre_on = tm is not None and args.timbre_match != "off" and (
+        args.timbre_match == "on" or tm.enabled()
+    )
+    n_cand = 1
+    if timbre_on:
+        n_cand = int(args.candidates) if args.candidates else tm.candidates()
+        n_cand = max(1, min(5, n_cand))
+    print(f"[mt] timbre={'on' if timbre_on else 'off'} candidates={n_cand} "
+          f"module={'ok' if tm else 'missing'}")
     try:
         import torch
         from indextts.infer_v2_5 import IndexTTS2
@@ -2555,28 +2604,80 @@ def main() -> None:
                 ref_for_tts = args.ref
                 clean_ref = None
 
-        tts.infer(
-            spk_audio_prompt=ref_for_tts,
-            text=args.text,
-            lang=args.lang.upper(),
-            output_path=args.out,
-            duration_factor=args.duration_factor,
-            # 试听是短句预览：1 束搜索即可 —— 默认 3 束让 GPT 自回归段慢约 3 倍，
-            # 对短句的质量差异可忽略（语料批量合成脚本同样用 1 束）
-            num_beams=1,
-        )
-        # 产物后处理：去直流/低频轰鸣、修复削波、轻度谱门（干净样例上几乎不改变波形）
-        if denoise_on:
+        # ── 音色候选择优 ──────────────────────────────────────────
+        # GPT 段默认 do_sample=True，同一参考/文本每次合成的 F0 可差 2 半音以上。
+        # **不显式设随机种子**：实测固定种子会整体偏离参考音色（3/3 候选包络差
+        # >5dB），而模型权重初始化后的自然 RNG 状态产出明显更贴近的基线候选；
+        # 连续多次 infer 顺序消耗 RNG，即可得到不同候选。参考路径不变，
+        # IndexTTS2 会缓存音色条件，额外候选只多跑 GPT/CFM 段。
+        if n_cand > 1:
+            cand_paths = [str(Path(args.out).with_name(
+                "." + Path(args.out).stem + f".cand{i}.wav")) for i in range(n_cand)]
+        else:
+            cand_paths = [args.out]
+        for i, cp in enumerate(cand_paths):
             try:
-                oinfo = dn.denoise_wav(args.out, None, stage="output")
-                print("[mt] denoise output: " + json.dumps({
-                    "noise_floor_dbfs": [oinfo["before"]["noise_floor_dbfs"],
-                                         oinfo["after"]["noise_floor_dbfs"]],
-                    "snr_db": [oinfo["before"]["snr_db"], oinfo["after"]["snr_db"]],
-                    "clip_pct": [oinfo["before"]["clip_pct"], oinfo["after"]["clip_pct"]],
-                }, ensure_ascii=False))
-            except Exception as e:  # noqa: BLE001 - 保留原始 wav，不丢失合成结果
-                print(f"[mt] denoise output failed (raw wav kept): {e}")
+                tts.infer(
+                    spk_audio_prompt=ref_for_tts,
+                    text=args.text,
+                    lang=args.lang.upper(),
+                    output_path=cp,
+                    duration_factor=args.duration_factor,
+                    # 试听是短句预览：1 束搜索即可 —— 默认 3 束让 GPT 自回归段慢约 3 倍，
+                    # 对短句的质量差异可忽略（语料批量合成脚本同样用 1 束）
+                    num_beams=1,
+                )
+                # 产物后处理：去直流/低频轰鸣、修复削波、轻度谱门
+                if denoise_on:
+                    try:
+                        oinfo = dn.denoise_wav(cp, None, stage="output")
+                        if i == 0 or n_cand == 1:
+                            print("[mt] denoise output: " + json.dumps({
+                                "noise_floor_dbfs": [oinfo["before"]["noise_floor_dbfs"],
+                                                     oinfo["after"]["noise_floor_dbfs"]],
+                                "snr_db": [oinfo["before"]["snr_db"], oinfo["after"]["snr_db"]],
+                                "clip_pct": [oinfo["before"]["clip_pct"], oinfo["after"]["clip_pct"]],
+                            }, ensure_ascii=False))
+                    except Exception as e:  # noqa: BLE001 - 保留原始 wav，不丢失合成结果
+                        print(f"[mt] denoise output failed (raw wav kept): {e}")
+                # 每个候选**先做音色对齐再评分**：评分对象必须是最终波形，
+                # 否则会挑中「音区对但包络差」、EQ 又已达限幅上限的候选。
+                if timbre_on:
+                    try:
+                        einfo = tm.match_file(cp, ref_for_tts)
+                        if i == 0 or n_cand == 1:
+                            print("[mt] timbre EQ: " + json.dumps(einfo, ensure_ascii=False))
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[mt] timbre EQ failed (raw wav kept): {e}")
+            except Exception as e:  # noqa: BLE001 - 单个候选失败不影响其余候选
+                print(f"[mt] candidate {i} failed: {e}")
+                try:
+                    if os.path.exists(cp):
+                        os.remove(cp)
+                except OSError:
+                    pass
+        ok_paths = [p for p in cand_paths
+                    if os.path.isfile(p) and os.path.getsize(p) > 44]
+        if not ok_paths:
+            raise RuntimeError("所有合成候选均未产出 wav")
+
+        if timbre_on:
+            best, scored = tm.pick_best(ok_paths, ref_for_tts)
+            print("[mt] timbre candidates: " + json.dumps(scored, ensure_ascii=False))
+            print(f"[mt] timbre pick {Path(best).name}")
+            if best != args.out:
+                os.replace(best, args.out)
+            for p in ok_paths:
+                if p != best:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+        elif ok_paths[0] != args.out:
+            os.replace(ok_paths[0], args.out)
+
+        # 零相位限幅 EQ 已在每个候选上完成（补齐厚度、收敛过亮高频），
+        # 这里只做择优落盘；静态实增益不改变基频/时长/相位。
         if clean_ref:
             try:
                 os.remove(clean_ref)
@@ -2796,6 +2897,9 @@ pub async fn synthesize(
     // IndexTTS-2.5 没有内置降噪：参考音频里的背景声会被当作音色一起克隆，
     // 详见 engine/mtts_engine/denoise.py 的实测数据。
     let denoise = crate::settings::denoise_enabled();
+    // 音色对齐（默认开启）：多种子候选择优 + 零相位限幅包络 EQ，
+    // 抑制零样本克隆的「变薄/变亮/音区漂移」，见 engine/mtts_engine/timbre.py。
+    let timbre = crate::settings::timbre_match_enabled();
 
     // 有入口脚本的环境（源码仓库路线）：python <script> --ref …
     // 否则退回 CLI 入口：<cli> synth --ref …
@@ -2820,6 +2924,7 @@ pub async fn synthesize(
             c.arg("--engine-dir").arg(&engine);
         }
         c.arg("--denoise").arg(if denoise { "on" } else { "off" });
+        c.arg("--timbre-match").arg(if timbre { "on" } else { "off" });
         c
     } else {
         let mut c = Command::new(env_cli(spec));
@@ -2841,6 +2946,7 @@ pub async fn synthesize(
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     // 语料批量合成（Python 引擎）与 CLI 路线也读同一个开关，保证试听/离线包一致
     cmd.env("MTTS_DENOISE", if denoise { "1" } else { "0" });
+    cmd.env("MTTS_TIMBRE_MATCH", if timbre { "1" } else { "0" });
     // 子进程标准流固定 UTF-8：Rust 侧按 UTF-8 逐行读取，GBK 输出不仅乱码，
     // 还会让 `lines()` 在首个非法字节处报错、静默停读（管道塞满后子进程被卡死）；
     // UTF-8 模式也顺手消除"缓冲区里 GBK 编不动的字符在收尾 flush 时炸掉"这一类退出码 120。

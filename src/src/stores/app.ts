@@ -16,6 +16,7 @@ import {
   updateDownloadMirror,
   updateKeepPartialDownloads,
   updateDenoiseEnabled,
+  updateTimbreMatchEnabled,
   updateProxy,
   updateProxyEnabled,
   updateAutoDetectProxy,
@@ -602,6 +603,12 @@ export const useAppStore = defineStore("app", () => {
     if (next) settings.value = next;
   }
 
+  /** 开关音色对齐（默认开启；同时影响试听与语料合成） */
+  async function setTimbreMatchEnabled(enabled: boolean) {
+    const next = await updateTimbreMatchEnabled(enabled);
+    if (next) settings.value = next;
+  }
+
   /** 刷新当前生效的代理 + 解析详情（两者一起更新，避免 UI 出现不一致） */
   async function loadEffectiveProxy() {
     const [effective, detail] = await Promise.all([
@@ -847,6 +854,7 @@ export const useAppStore = defineStore("app", () => {
     setMirror,
     setKeepPartial,
     setDenoiseEnabled,
+    setTimbreMatchEnabled,
     setProxy,
     setProxyEnabled,
     setAutoDetectProxy,

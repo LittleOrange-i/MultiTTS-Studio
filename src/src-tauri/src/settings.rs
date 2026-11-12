@@ -99,10 +99,19 @@ pub struct Settings {
     /// 在产物落盘后做轻量后处理，开关默认打开。
     #[serde(default = "default_denoise_enabled")]
     pub denoise_enabled: bool,
+    /// **音色对齐**（默认开启）：多种子候选择优 + 零相位限幅频谱包络 EQ，
+    /// 把生成语音的厚度/明亮度/共振特征拉回参考音频，避免零样本克隆的音色偏移。
+    #[serde(default = "default_timbre_match_enabled")]
+    pub timbre_match_enabled: bool,
 }
 
 /// 自动降噪默认值（缺字段的旧配置也按「开启」处理）
 fn default_denoise_enabled() -> bool {
+    true
+}
+
+/// 音色对齐默认值（缺字段的旧配置也按「开启」处理）
+fn default_timbre_match_enabled() -> bool {
     true
 }
 
@@ -117,6 +126,18 @@ pub fn denoise_enabled() -> bool {
         }
     }
     settings_snapshot().denoise_enabled
+}
+
+/// 当前是否启用音色对齐：`MTTS_TIMBRE_MATCH=0/false/off/no` 可覆盖为关闭。
+pub fn timbre_match_enabled() -> bool {
+    if let Ok(v) = std::env::var("MTTS_TIMBRE_MATCH") {
+        if matches!(v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no" | "disabled")
+        {
+            return false;
+        }
+    }
+    settings_snapshot().timbre_match_enabled
 }
 
 /// 分片保留策略的默认值（缺字段的旧配置也按"保留"处理）
@@ -143,6 +164,7 @@ impl Default for Settings {
             proxy_url: None,
             legacy_migrated_to: None,
             denoise_enabled: default_denoise_enabled(),
+            timbre_match_enabled: default_timbre_match_enabled(),
         }
     }
 }

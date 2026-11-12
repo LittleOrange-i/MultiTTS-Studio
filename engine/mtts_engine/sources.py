@@ -125,6 +125,30 @@ def load_denoise_module(engine_dir, src_dir=None):
     return None
 
 
+def load_timbre_module(engine_dir, src_dir=None):
+    """按文件路径加载 engine/mtts_engine/timbre.py（音色对齐模块）。"""
+    candidates = []
+    if engine_dir:
+        candidates.append(Path(engine_dir) / "mtts_engine" / "timbre.py")
+    env_dir = os.environ.get("MTTS_ENGINE_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / "mtts_engine" / "timbre.py")
+    if src_dir:
+        candidates.append(Path(src_dir) / "mtts_timbre.py")
+    candidates.append(Path(__file__).resolve().parent / "mtts_engine" / "timbre.py")
+    candidates.append(Path(__file__).resolve().parent / "mtts_timbre.py")
+    for p in candidates:
+        try:
+            if p.is_file():
+                spec = importlib.util.spec_from_file_location("mtts_timbre", str(p))
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+        except Exception as e:  # noqa: BLE001
+            print("[mt] timbre module unavailable at %s: %s" % (p, e))
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", required=True)
@@ -162,6 +186,12 @@ def main():
             ref = a.ref
             clean_ref = None
 
+    tm = None if os.environ.get("MTTS_TIMBRE_MATCH", "1").strip().lower() in (
+        "0", "false", "off", "no", "disabled") else load_timbre_module(a.engine_dir, a.src_dir)
+    timbre_on = tm is not None and tm.enabled()
+    print("[mt] timbre=%s module=%s" % ("on" if timbre_on else "off",
+                                         "ok" if tm else "missing"))
+
     # 不指定 device，交给 IndexTTS2 按机器实际能力自动选择（CUDA / XPU / MPS / CPU）；
     # 硬编码 device="cuda" 会在 CPU 版 torch 的环境里一构造就崩。
     # use_bf16=True 只在 GPU 分支生效，构造器在 CPU 分支会强制回退 fp32。
@@ -185,6 +215,13 @@ def main():
                     dn.denoise_wav(tmp, None, stage="output")
                 except Exception as e:  # noqa: BLE001
                     print("[mt] denoise output failed (raw wav kept): %s" % e)
+            # 音色对齐：以净化后的参考音频为目标做零相位限幅 EQ，
+            # 让整批语料的厚度/明亮度/共振特征与参考一致（不改变基频与时长）。
+            if timbre_on:
+                try:
+                    tm.match_file(tmp, ref)
+                except Exception as e:  # noqa: BLE001
+                    print("[mt] timbre EQ failed (raw wav kept): %s" % e)
             os.replace(tmp, out)
             print(json.dumps({"i": i, "ok": True}, ensure_ascii=False), flush=True)
         except Exception as e:

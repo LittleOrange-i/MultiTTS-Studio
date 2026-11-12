@@ -155,8 +155,9 @@ fn settings_field_names_match_frontend() {
         use_system_proxy: true,
         proxy_url: None,
         legacy_migrated_to: None,
-        // 2026-11-12 新增：参考音频自动降噪（默认开启）
+        // 2026-11-12 新增：参考音频自动降噪 / 音色对齐（均默认开启）
         denoise_enabled: true,
+        timbre_match_enabled: true,
     };
     let j = serde_json::to_value(&s).unwrap();
     let k = keys(&j);
@@ -170,6 +171,7 @@ fn settings_field_names_match_frontend() {
         "auto_detect_proxy",
         "legacy_migrated_to",
         "denoise_enabled",
+        "timbre_match_enabled",
     ] {
         assert!(k.contains(&f.to_string()), "Settings 缺少字段 {f}（实际：{k:?}）");
     }
@@ -188,6 +190,10 @@ fn settings_field_names_match_frontend() {
     assert!(
         multitts_studio_lib::settings::Settings::default().denoise_enabled,
         "自动降噪默认必须开启，否则噪声参考音频会污染试听与训练语料"
+    );
+    assert!(
+        multitts_studio_lib::settings::Settings::default().timbre_match_enabled,
+        "音色对齐默认必须开启，否则零样本克隆会出现明显音色偏移"
     );
     assert_eq!(
         serde_json::to_value(multitts_studio_lib::settings::DownloadMirror::HfMirror).unwrap(),
