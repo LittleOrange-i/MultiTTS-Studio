@@ -346,6 +346,16 @@ const canSynth = computed(
     !synthesizing.value,
 );
 
+/**
+ * 参考音频质量门禁告警（来自子进程 [mt] WARNING 行）。
+ * 日志框会在合成后自动滚到底，这条结论容易被其它日志淹没 —— 单独提出来
+ * 常驻显示，用户才不会把「错误音频源」误判成模型坏掉。
+ */
+const refQualityWarning = computed(() => {
+  const line = synthLogs.value.find((l) => l.includes("[mt] WARNING: 参考音频质量不合格"));
+  return line ? line.replace(/^\[mt\] WARNING:\s*/, "") : "";
+});
+
 /** 日志框（完整日志可滚动，自动跟随到底部；此前只显示最后 8 行，用户看不到真实报错） */
 const synthLogBox = ref<HTMLElement | null>(null);
 watch(
@@ -1351,7 +1361,7 @@ void loadEngineCode();
                   <p class="text-2xs text-faint-foreground">
                     {{
                       denoiseOn
-                        ? "已默认在克隆前自动净化参考音频（去背景声/低频轰鸣），产物另做去直流、修削波、换气声抑制与分段响度对齐；背景音乐很强时仍建议换 3~10 秒纯净人声。"
+                        ? "已默认在克隆前自动净化参考音频：抑制笑声/掌声等异常声、按质量削弱情感参考、去背景声与低频轰鸣；产物另做去直流、修削波、换气声抑制与分段响度对齐。若日志提示「参考音频质量不合格」，请换 3~10 秒纯净人声。"
                         : "自动降噪已在设置页关闭：参考音频里的背景声会被一起克隆。"
                     }}
                   </p>
@@ -1362,11 +1372,16 @@ void loadEngineCode();
 
                 <div class="space-y-1.5">
                   <div class="text-xs text-muted-foreground">试听文本</div>
+                  <!--
+                    试听是短句预览：低显存模式下超过 40 字会触发官方分段拼接，
+                    段间电平/音色容易错乱。限制 120 字并给出提示，避免粘贴长文。
+                  -->
                   <textarea
                     v-model="synthText"
                     rows="2"
+                    maxlength="120"
                     class="w-full resize-y rounded-[var(--radius-control)] border border-border bg-card px-2 py-1.5 text-sm text-foreground placeholder:text-faint-foreground focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
-                    placeholder="输入要试听的文本…"
+                    placeholder="输入要试听的文本（建议 40 字以内）…"
                   />
                 </div>
 
@@ -1396,6 +1411,12 @@ void loadEngineCode();
                 </div>
 
                 <p v-if="synthError" class="text-2xs text-destructive">{{ synthError }}</p>
+                <p
+                  v-if="refQualityWarning"
+                  class="rounded-[var(--radius-control)] border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-2xs text-amber-700 dark:text-amber-300"
+                >
+                  {{ refQualityWarning }}
+                </p>
                 <p v-if="synthCancelled" class="text-2xs text-muted-foreground">
                   已取消本次合成。
                 </p>

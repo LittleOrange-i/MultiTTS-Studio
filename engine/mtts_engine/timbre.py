@@ -20,8 +20,10 @@ CAMPPlus / ref_mel），生成段的频谱包络仍会向模型先验回归。�
    压掉过亮的高频，还原共振特征。用整段 FFT 乘实增益实现（零相位、
    无分块拼接伪影、不改变时长与基频），因此不会引入新的失真。
 
-参考音频用净化后的副本（背景声已去掉而音色包络保持，实测相关 0.9969），
-避免把背景音乐的谱形状误当成音色目标。
+音色目标仍用**谱门净化后的副本**（背景声已去掉而音色包络保持，实测相关
+0.9969）。曾用「未谱门取净段」做 A/B，带噪参照的噪声谱会被 LTAS 一起学进
+EQ，产物噪声底反而恶化 21 dB —— 参照必须干净。净化副本两端失真的补偿由
+`equalize()` 把 <300 Hz 与 >3 kHz 增益锁死为 0 dB 解决（2026-11-13）。
 
 开关：环境变量 `MTTS_TIMBRE_MATCH=0/false/off/no` 可关闭（默认开启）；
 `MTTS_TIMBRE_CANDIDATES` 控制候选数（默认 3，最小 1）。
@@ -127,18 +129,59 @@ def _ref_features(ref_path: str | Path, sr: int):
     return _REF_CACHE[key]
 
 
+def quality_metrics(sample: np.ndarray, sr: int) -> dict:
+    """候选「干净度」：噪声底 / 削波 / 高频清晰度 / 时长。
+
+    原来 `score()` 只量音色包络与 F0，噪声把频谱「填平」的候选反而可能
+    因为包络差更小而胜出 —— 试听会稳定挑中最脏的一条（2026-11-13 定位）。
+    这里给出可解释、量纲与包络 dB 相当的惩罚项。
+    """
+    x = np.asarray(sample, dtype=np.float64)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    n, hop = 1024, 256
+    if len(x) >= n:
+        fr = np.lib.stride_tricks.sliding_window_view(x, n)[::hop]
+        rms = np.sqrt(np.mean(fr ** 2, axis=1) + 1e-12)
+        k = max(1, int(0.10 * rms.size))
+        nf = 20 * np.log10(float(np.sqrt(np.mean(np.sort(rms)[:k] ** 2))) + 1e-12)
+    else:
+        nf = -120.0
+    clip = 100 * float(np.mean(np.abs(x) > 0.99))
+    f, P = sig.welch(x, sr, nperseg=min(2048, max(256, len(x) // 4)))
+    hf = float(P[f >= 3000].sum() / (P.sum() + 1e-18))
+    # 噪声底高于 -62 dBFS 起罚；削波与高频缺失另计
+    noise_pen = 1.5 * max(0.0, (nf + 62.0) / 12.0)
+    clip_pen = 0.35 * clip
+    hf_pen = 8.0 * max(0.0, 0.035 - hf)
+    return {
+        "noise_floor_dbfs": round(float(nf), 2),
+        "clip_pct": round(clip, 3),
+        "hf_3k_ratio": round(hf, 4),
+        "noise_penalty": round(noise_pen, 3),
+        "clip_penalty": round(clip_pen, 3),
+        "hf_penalty": round(hf_pen, 3),
+        "penalty": round(noise_pen + clip_pen + hf_pen, 3),
+    }
+
+
 def score(sample: np.ndarray, sr: int, ref_path: str | Path) -> dict:
-    """越小越像参考音色：包络 RMS 差(dB) + 0.8×|F0 半音差|。"""
+    """越小越像参考音色：包络 RMS 差(dB) + 0.8×|F0 半音差| + 干净度惩罚。"""
     grid, ref_db, ref_f0 = _ref_features(ref_path, sr)
     _, sdb = spectral_envelope(sample, sr)
     env_rms = float(np.sqrt(np.mean((sdb - ref_db) ** 2)))
     f0 = f0_median(sample, sr)
     semi = 12 * math.log2(f0 / ref_f0) if f0 > 0 and ref_f0 > 0 else 0.0
+    q = quality_metrics(sample, sr)
+    base = env_rms + 0.8 * abs(semi)
     return {
         "envelope_rms_db": round(env_rms, 3),
         "f0_hz": round(f0, 1), "ref_f0_hz": round(ref_f0, 1),
         "f0_semitones": round(semi, 2),
-        "score": round(env_rms + 0.8 * abs(semi), 3),
+        "noise_floor_dbfs": q["noise_floor_dbfs"],
+        "hf_3k_ratio": q["hf_3k_ratio"],
+        "quality_penalty": q["penalty"],
+        "score": round(base + q["penalty"], 3),
     }
 
 
@@ -164,6 +207,13 @@ def equalize(sample: np.ndarray, sr: int, ref_path: str | Path, *,
     bands, ref_db, _ = _ref_features(ref_path, sr)
     _, sdb = spectral_envelope(sample, sr)
     diff = np.clip(strength * (ref_db - sdb), -max_gain_db, max_gain_db)
+    # 两端锁定 0 dB（2026-11-13）：参考素材若本身低通/闷（实测某素材 3 kHz
+    # 以上仅 0.5% 能量、80~300 Hz 占 80%），照着它全频段对齐会一边把产物
+    # 高频压到 -4 dB 限幅、一边把低频轰鸣抬 +3 dB，听感「极其模糊」。
+    # 音色对齐只保留 300~3000 Hz 的共振/厚度修正；高频不砍（清晰度）、
+    # 低频不抬（轰鸣），两端增益一律归零。
+    diff[bands >= 3000.0] = 0.0
+    diff[bands < 300.0] = 0.0
     # 低频/高频两端收敛：不动直流与次声，也不放大 8kHz 以上的嘶声
     taper = np.minimum(np.clip((bands - 90.0) / 40.0, 0.0, 1.0),
                        np.clip((9000.0 - bands) / 1500.0, 0.0, 1.0))

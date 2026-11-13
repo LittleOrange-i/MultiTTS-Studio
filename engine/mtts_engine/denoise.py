@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
 """MultiTTS Studio 参考音频 / 合成音频净化（默认开启，零新增依赖）。
 
-三层处理，全部默认开启，共用同一个 `MTTS_DENOISE` 开关：
+四层处理，全部默认开启，共用同一个 `MTTS_DENOISE` 开关：
 
+0. **参考音频准入**（仅 reference，2026-11-13 新增）：谱门压不掉笑声 /
+   掌声 / BGM / 多人声这类**非稳态**异常声，它们会被音色与情感编码器一起
+   克隆进产物。因此克隆前先按帧级「浊音 / 爆发 / 高频 / 噪声底」打分，
+   滑动窗口自动裁出 3~8 秒最干净的单人语音段。见 `prepare_reference_array`；
 1. **降噪**：抑制参考音频/产物里的稳态背景声（谱门）；
 2. **气声抑制**：识别「换气/喘息/娇喘」这类长时非周期气声事件并平滑衰减，
    避免 IndexTTS 把它们当作音色与韵律克隆进试听样例；
@@ -169,6 +173,8 @@ def _feats(x: np.ndarray, sr: int, win_s: float = 0.030,
     zcr = np.mean(np.abs(np.diff(np.signbit(fr), axis=1)), axis=1)
     freqs = np.fft.rfftfreq(n, 1 / sr)
     cen = (mag * freqs).sum(axis=1) / mag.sum(axis=1)
+    # 3 kHz 以上能量占比：清晰度指标，也用于参考音频「取净段」打分
+    hf = mag[:, freqs >= 3000.0].sum(axis=1) / (mag.sum(axis=1) + 1e-18)
 
     # 自相关周期性（70~400 Hz）：浊音高，气声/噪声低
     f = fr - fr.mean(axis=1, keepdims=True)
@@ -178,7 +184,7 @@ def _feats(x: np.ndarray, sr: int, win_s: float = 0.030,
     per = np.max(ac[:, lo:hi], axis=1)
 
     return {"db": db, "flat": flat, "zcr": zcr, "per": per, "cen": cen,
-            "hop": hop, "n": n, "win_s": n / sr,
+            "hf": hf, "hop": hop, "n": n, "win_s": n / sr,
             "t": (np.arange(len(db)) * hop + n / 2) / sr}
 
 
@@ -547,25 +553,275 @@ def post_clean_wav(path: str | Path, *, level: bool = True) -> dict:
     return info
 
 
+# ── 参考音频准入：克隆前自动挑「最干净的单人语音段」 ──────────────────
+#
+# 谱门只能压**稳态**背景声。参考音频里的笑声 / 掌声 / BGM / 多人声 / 撞击声
+# 属于非稳态高能事件，落在 `_noise_profile` 的高分位上，会被完整当成「语音」
+# 保留；IndexTTS-2.5 又把同一份参考同时送进音色编码器（wav2vec2-BERT /
+# CAMPPlus / ref_mel）与情感编码器（emo_cond_emb），异常声于是被当作情绪和
+# 韵律复现到产物里（实测 2026-11-13 用户样例：参考噪声底 -40.8 dBFS、
+# 含周期性宽带脉冲串，产物模糊并夹带笑声）。
+#
+# 因此 `stage="reference"` 默认路径改为：统一采样率 → 质量诊断 → 滑动窗口
+# 选 3~8 秒「浊音占比最高、异常爆发最少、噪声底最低、高频最足」的单人
+# 语音段 → 谱门净化。所有下游（试听 / 语料）调用 `denoise_wav` 自动生效。
+
+REF_TARGET_SR = 22050
+REF_MIN_S = 3.0
+REF_MAX_S = 8.0
+REF_WIN_HOP_S = 0.25
+# 只有明显超长的素材才裁段。3~12 秒素材整段保留：裁成 2~3 秒会丢掉
+# 大量音色信息，实测让产物从 5.3 s / -66 dBFS 退化到 3.1 s / -41 dBFS
+# （2026-11-13 A/B）。IndexTTS 自身也会把参考截到 15 秒。
+REF_LONG_S = 12.0
+
+
+def ref_select_enabled() -> bool:
+    """参考音频取净段开关（默认开启，`MTTS_REF_SELECT=0` 可关做 A/B）。"""
+    return os.environ.get("MTTS_REF_SELECT", "1").strip().lower() not in _DISABLE_VALUES
+
+
+def _ref_frame_flags(ft: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """帧级：活跃 / 干净浊音 / 异常爆发（笑声、掌声、宽带冲击）。"""
+    gate = _gate_db(ft)
+    active = ft["db"] > gate
+    voiced = active & (ft["per"] > 0.55) & (ft["flat"] < -8.0)
+    # 笑声每次「哈」都是一次宽带爆发：电平高、周期性弱、谱平坦度高。
+    # 稳态背景声电平贴近门限，用 gate+4 排除，交给谱门处理。
+    burst = active & (ft["flat"] > -8.5) & (ft["per"] < 0.45) & (ft["db"] > gate + 4.0)
+    return active, voiced, burst
+
+
+def reference_quality(x: np.ndarray, sr: int, ft: dict | None = None) -> dict:
+    """参考音频质量诊断 + 情感强度建议。
+
+    `emo_alpha` 是给 `IndexTTS2.infer` 的建议值：官方在
+    `emo_audio_prompt is None` 时会**强制**回退到 `spk_audio_prompt` 并把
+    `emo_alpha` 置 1.0，即 `out = base_vec + 1.0*(emo_vec-base_vec) = emo_vec`
+    —— GPT 条件完全由情感通道决定。参考越脏，越要压低这个权重（但不能
+    到 0，会让韵律跑飞，见下方分级处的 A/B 记录）。
+    """
+    ft = ft or _feats(x, sr)
+    active, voiced, burst = _ref_frame_flags(ft)
+    n_act = max(1, int(active.sum()))
+    m = noise_metrics(x)
+    hf = float(np.median(ft["hf"][active])) if active.any() else 0.0
+    v_ratio = round(float(voiced.sum() / n_act), 4)
+    b_ratio = round(float(burst.sum() / n_act), 4)
+    nf, snr = m["noise_floor_dbfs"], m["snr_db"]
+    # 分级判据（口径同 analysis/noise_audit_20261112）：干净 IndexTTS 产物约
+    # -90 dBFS；噪声底高于 -40 dBFS 基本可判定参考带噪。
+    # 注意：安静素材（大量数字静音）会让 `_ref_frame_flags` 的 gate 偏低，
+    # 把静音边缘误标成「爆发」，b_ratio 虚高。因此爆发比例只在噪声底确实
+    # 偏高时才有定罪力；噪声底极低 / SNR 极高的一律判 clean。
+    #
+    # emo_alpha 不能压到 0：2026-11-13 三组 A/B（0 / 0.5 / 1，同一脏参考）
+    # 显示 alpha=0 会让 GPT 韵律跑飞，句尾生成 1.4 s 静音被裁、产物噪声底
+    # -44 dBFS；alpha=0.5 则 -74 dBFS / SNR 63 / 时长 5.17 s 正常。
+    # 目标是**削弱**情感通道对脏参考的放大，不是彻底切断它。
+    if (nf > -46.0 or snr < 38.0) or (b_ratio > 0.12 and nf > -60.0):
+        grade, emo_alpha = "dirty", 0.5
+    elif ((nf <= -58.0 and snr >= 48.0 and b_ratio < 0.04)
+          or (nf <= -70.0 and snr >= 60.0)):
+        grade, emo_alpha = "clean", 0.9
+    else:
+        grade, emo_alpha = "noisy", 0.7
+    return {
+        "noise_floor_dbfs": nf, "snr_db": snr, "clip_pct": m["clip_pct"],
+        "voiced_ratio": v_ratio, "burst_ratio": b_ratio,
+        "hf_3k_ratio": round(hf, 4), "grade": grade,
+        "emo_alpha": emo_alpha, "duration_s": round(len(x) / sr, 3), "sr": int(sr),
+    }
+
+
+def select_reference_segment(x: np.ndarray, sr: int, *,
+                             min_s: float = REF_MIN_S,
+                             max_s: float = REF_MAX_S) -> tuple[np.ndarray, dict]:
+    """多窗长滑动打分，挑最干净的单人语音段（不写文件，不改采样率）。
+
+    不能用固定 8 秒长窗：10 秒素材里若笑声出现在 0.5~2 s 与 5~6.5 s，
+    任何 8 秒窗都必然把至少一串笑声整个包进来（2026-11-13 实测踩过）。
+    因此同时评估 3/4/5/6/8 秒窗，先按「爆发帧比例 <= 0.10」硬过滤，
+    再在幸存窗口里挑浊音最足、噪声底最低、高频最多的那个，并轻微偏好短窗。
+    """
+    dur = len(x) / sr
+    ft = _feats(x, sr)
+    active, voiced, burst = _ref_frame_flags(ft)
+    hop_s = ft["hop"] / sr
+    n_frames = len(ft["db"])
+    lengths = [w for w in (3.0, 4.0, 5.0, 6.0, 8.0) if w <= dur + 1e-3]
+    if not lengths:
+        lengths = [max(min_s, dur)]
+    cands: list[dict] = []
+    for win_s in lengths:
+        if win_s > dur + 1e-3:
+            continue
+        starts = np.arange(0.0, dur - win_s + 1e-3, REF_WIN_HOP_S)
+        if starts.size == 0:
+            starts = np.array([0.0])
+        for s in starts:
+            i0 = max(0, int(s / hop_s))
+            i1 = min(n_frames, int((s + win_s) / hop_s))
+            if i1 - i0 < 8:
+                continue
+            sl = slice(i0, i1)
+            a = active[sl]
+            if a.sum() < 8:
+                continue
+            v = float(voiced[sl].sum() / a.sum())
+            b = float(burst[sl].sum() / a.sum())
+            db_w = ft["db"][sl]
+            nf_w = float(np.percentile(db_w, 10))
+            hf_w = float(np.median(ft["hf"][sl][a]))
+            lvl_w = float(np.std(db_w[a]))
+            score = (2.5 * v - 8.0 * b + 1.0 * hf_w
+                     - 0.02 * max(0.0, nf_w + 60.0) - 0.01 * lvl_w
+                     - 0.06 * win_s)
+            cands.append({"score": score, "start": float(s), "win_s": win_s,
+                          "voiced_ratio": v, "burst_ratio": b,
+                          "noise_floor_dbfs": nf_w, "hf_3k_ratio": hf_w})
+    if not cands:
+        return x, {"selected": False, "start_s": 0.0, "end_s": round(dur, 3),
+                   "reason": "无有效窗口"}
+    clean = [c for c in cands if c["burst_ratio"] <= 0.10]
+    best = max(clean or cands, key=lambda c: c["score"])
+    from_clean = bool(clean)
+    s, win_s = best["start"], best["win_s"]
+    i0, i1 = int(s * sr), min(len(x), int((s + win_s) * sr))
+    if win_s >= dur - 1e-3 and i0 == 0:
+        return x, {"selected": False, "start_s": 0.0, "end_s": round(dur, 3),
+                   "reason": "窗口覆盖全长，无需裁剪",
+                   "burst_ratio": round(best["burst_ratio"], 4)}
+    seg = x[i0:i1].copy()
+    # 15 ms 淡入淡出：裁切边界的「咔哒」会被编码器当成冲击声学进去
+    fade = min(int(0.015 * sr), len(seg) // 8)
+    if fade > 1:
+        seg[:fade] *= np.linspace(0.0, 1.0, fade)
+        seg[-fade:] *= np.linspace(1.0, 0.0, fade)
+    return seg, {
+        "selected": True, "start_s": round(s, 3),
+        "end_s": round(s + len(seg) / sr, 3), "window_s": round(win_s, 3),
+        "voiced_ratio": round(best["voiced_ratio"], 4),
+        "burst_ratio": round(best["burst_ratio"], 4),
+        "noise_floor_dbfs": round(best["noise_floor_dbfs"], 2),
+        "hf_3k_ratio": round(best["hf_3k_ratio"], 4),
+        "score": round(best["score"], 4),
+        "burst_gate_passed": from_clean,
+    }
+
+
+def suppress_bursts(x: np.ndarray, sr: int, *, ft: dict | None = None,
+                    atten_db: float = -30.0) -> tuple[np.ndarray, dict]:
+    """压掉参考音频里的笑声 / 掌声 / 宽带冲击串（不改时长、不动浊音帧）。
+
+    `detect_breaths` 抓的是低电平长气声，笑声是**高电平宽带爆发**，判据不同，
+    谱门又会把它们当成高分位「语音」保留 —— 因此必须单独处理。
+    `zcr < 0.35` 专门放过 /s/ /sh/ 这类擦音，避免把齿音一起压掉。
+    """
+    ft = ft or _feats(x, sr)
+    gate = _gate_db(ft)
+    burst = ((ft["db"] > gate + 4.0) & (ft["flat"] > -8.5)
+             & (ft["per"] < 0.45) & (ft["zcr"] < 0.35))
+    hop = ft["hop"]
+    min_frames = max(3, int(0.04 * sr / hop))
+    events = _runs(burst, min_frames=min_frames)
+    info: dict = {"count": len(events), "atten_db": atten_db,
+                  "events": [{"start": round(float(ft["t"][s]), 3),
+                              "end": round(float(ft["t"][e]), 3),
+                              "dur": round((e - s + 1) * hop / sr, 3)}
+                             for s, e in events]}
+    if not events:
+        return x, info
+    gain_db = np.zeros(len(ft["db"]))
+    for s, e in events:
+        gain_db[s:e + 1] = atten_db
+    # 30 ms 余弦斜坡，避免开关门「咔哒」
+    k = max(3, int(0.030 * sr / hop))
+    kernel = np.hanning(k)
+    kernel /= kernel.sum()
+    gain_db = np.convolve(gain_db, kernel, mode="same")
+    g = np.interp(np.arange(len(x)) / sr, ft["t"], gain_db,
+                  left=gain_db[0], right=gain_db[-1])
+    y = x * (10.0 ** (g / 20.0))
+    info["suppressed_s"] = round(float(np.sum(
+        np.array([e["dur"] for e in info["events"]]))), 3)
+    return y, info
+
+
+def prepare_reference_array(x: np.ndarray, sr: int, **kw) -> tuple[np.ndarray, dict]:
+    """参考音频准入总入口：统一 22.05 kHz → 质量诊断 → 取净段 → 谱门净化。
+
+    返回 `(y, info)`；`info` 保留 `before/after`（老调用方打日志用），
+    新增 `reference`：原始质量、选段信息、净化后质量与建议 `emo_alpha`。
+    """
+    x = np.asarray(x, dtype=np.float64).copy()
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    # 先统一到 22.05 kHz 再做质量诊断：帧级谱平坦度 / 高频占比对采样率敏感，
+    # 之前在 44.1 kHz 上算 raw、在 22.05 kHz 上算 clean，两个口径不可比。
+    if sr != REF_TARGET_SR:
+        x = sig.resample_poly(x, REF_TARGET_SR, sr)
+        sr = REF_TARGET_SR
+    peak = float(np.max(np.abs(x)))
+    if peak > 0.97:
+        x *= 0.97 / peak
+    raw_q = reference_quality(x, sr)
+    # 爆发抑制**始终执行**：谱门压不掉笑声/掌声，而它们会被情感编码器放大。
+    # 取净段则只在超长素材上做，避免把正常长度的参考裁成信息不足的短片段。
+    x, binfo = suppress_bursts(x, sr)
+    if raw_q["duration_s"] > REF_LONG_S:
+        seg, sel = select_reference_segment(x, sr)
+    else:
+        seg = x
+        sel = {"selected": False, "start_s": 0.0,
+               "end_s": round(len(x) / sr, 3),
+               "reason": "素材长度在可用范围，整段保留（裁短会丢失音色信息）",
+               "burst_ratio": raw_q["burst_ratio"]}
+    # 音色对齐继续用**谱门净化后**的副本：它的 LTAS 不含背景噪声谱。
+    # 曾用「未谱门取净段」当目标做 A/B，结果把参考里的宽带底噪一起学进
+    # EQ，产物噪声底恶化 21 dB、语谱图出现全程噪点（2026-11-13 实测）。
+    # 高频被压的问题改由 timbre.equalize 的「高频保底」解决，不在参照上妥协。
+    y, info = denoise_array(seg, sr, stage="reference", **kw)
+    seg_q = reference_quality(y, sr)
+    info["reference"] = {
+        "raw": raw_q, "bursts": binfo, "segment": sel, "clean": seg_q,
+        "sr": int(sr), "duration_s": round(len(y) / sr, 3),
+        "emo_alpha": seg_q["emo_alpha"],
+    }
+    return y, info
+
+
 def denoise_wav(src: str | Path, dst: str | Path | None = None, *,
                 stage: str = "reference", strength: float | None = None,
                 floor: float | None = None, declip: bool = True,
                 noise_scale: float | None = None, exponent: float = 2.0,
-                profile_pct: float | None = None) -> dict:
-    """读 wav/mp3 → 降噪 → 写 PCM_16 wav；`dst=None` 表示原地覆盖（原子替换）。"""
+                profile_pct: float | None = None,
+                ref_select: bool | None = None) -> dict:
+    """读 wav/mp3 → 降噪 → 写 PCM_16 wav；`dst=None` 表示原地覆盖（原子替换）。
+
+    `stage="reference"` 默认额外做「取净段」（`MTTS_REF_SELECT=0` 可关）：
+    谱门压不掉笑声 / BGM / 多人声，必须在克隆前把它们从参考音频里裁掉。
+    """
     src = Path(src)
     x, sr = sf.read(str(src), always_2d=True)
     mono = x.mean(axis=1).astype(np.float64)
-    y, info = denoise_array(mono, sr, stage=stage, strength=strength,
-                            floor=floor, declip=declip, noise_scale=noise_scale,
-                            exponent=exponent, profile_pct=profile_pct)
+    kw = dict(strength=strength, floor=floor, declip=declip,
+              noise_scale=noise_scale, exponent=exponent, profile_pct=profile_pct)
+    use_select = stage == "reference" and (
+        ref_select_enabled() if ref_select is None else bool(ref_select))
+    if use_select:
+        y, info = prepare_reference_array(mono, sr, **kw)
+        sr = REF_TARGET_SR
+    else:
+        y, info = denoise_array(mono, sr, stage=stage, **kw)
     out = Path(dst) if dst else src
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(out.name + ".dn.tmp.wav")
     sf.write(str(tmp), y, sr, subtype="PCM_16")
     os.replace(tmp, out)
     info.update({"src": str(src), "dst": str(out), "sr": sr,
-                 "duration_s": round(len(y) / sr, 3)})
+                 "duration_s": round(len(y) / sr, 3),
+                 "ref_select": use_select})
     return info
 
 
@@ -582,11 +838,15 @@ def main() -> None:
     ap.add_argument("--no-denoise", action="store_true", help="只做格式转换，不降噪")
     ap.add_argument("--no-breath", action="store_true", help="关闭气声（喘息）抑制")
     ap.add_argument("--no-level", action="store_true", help="关闭分段响度对齐")
+    ap.add_argument("--no-ref-select", action="store_true",
+                    help="关闭参考音频取净段（回归/对照用）")
     a = ap.parse_args()
     if a.no_breath:
         os.environ["MTTS_BREATH"] = "0"
     if a.no_level:
         os.environ["MTTS_LEVEL_EVEN"] = "0"
+    if a.no_ref_select:
+        os.environ["MTTS_REF_SELECT"] = "0"
     if a.no_denoise or not enabled():
         x, sr = sf.read(a.src, always_2d=True)
         sf.write(a.dst, x.mean(axis=1), sr, subtype="PCM_16")

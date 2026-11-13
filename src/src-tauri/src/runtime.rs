@@ -2515,6 +2515,8 @@ def main() -> None:
                         help="音色对齐（候选择优 + 零相位包络 EQ）：auto=跟随 MTTS_TIMBRE_MATCH（默认开启）")
     parser.add_argument("--candidates", type=int, default=None,
                         help="音色候选择优个数（默认 3；1=只做包络对齐）")
+    parser.add_argument("--emo-alpha", type=float, default=None,
+                        help="情感参考强度 0~1；缺省按参考音频质量自动降级")
     args = parser.parse_args()
 
     # stdout/stderr 统一为 UTF-8：Windows 管道默认用本地编码（GBK），
@@ -2532,7 +2534,8 @@ def main() -> None:
     # IndexTTS-2.5 的 `_load_and_cut_audio` 只做 librosa.load + 15s 截断，
     # 参考音频里的背景声会被 wav2vec2-BERT / CAMPPlus / ref_mel 一并当作音色条件。
     # 因此**必须在克隆前净化参考音频**，再对产物做轻量后处理。
-    dn = None if args.denoise == "off" else load_denoise_module(args.engine_dir)
+    # 模块始终加载：即使 --denoise off，音色 EQ 之后仍需要 post_clean 收尾
+    dn = load_denoise_module(args.engine_dir)
     denoise_on = dn is not None and args.denoise != "off" and (
         args.denoise == "on" or dn.enabled()
     )
@@ -2541,7 +2544,7 @@ def main() -> None:
         print("[mt] denoise skipped: 模块缺失或 MTTS_DENOISE 已禁用（原样合成）")
     # 音色对齐：零样本克隆会把频谱包络拉向模型先验（实测 300~1600Hz 缺 3~5dB、
     # F0 随机漂移 2 半音以上）。用多种子候选择优 + 限幅零相位 EQ 修正。
-    tm = None if args.timbre_match == "off" else load_timbre_module(args.engine_dir)
+    tm = load_timbre_module(args.engine_dir)
     timbre_on = tm is not None and args.timbre_match != "off" and (
         args.timbre_match == "on" or tm.enabled()
     )
@@ -2585,24 +2588,49 @@ def main() -> None:
             f"[mt] torch={torch.__version__} cuda={torch.version.cuda} device={tts.device} "
             f"vram={vram_gb:.1f}GB accel={use_accel} beams=1"
         )
-        # 参考音频先降噪再送进模型：噪声不会进入音色/情感条件，是提升清晰度的关键一步
+        # ── 参考音频准入（克隆前的唯一入口）──────────────────────────
+        # denoise_wav(stage="reference") 现在会：统一 22.05 kHz → 压掉笑声 /
+        # 掌声等宽带爆发 → 自动裁 3~8 秒最干净的单人语音段 → 谱门净化。
+        # 谱门只压稳态背景声，非稳态异常声必须靠这一步拦在音色/情感编码器之外。
         ref_for_tts = args.ref
         clean_ref = None
+        emo_alpha = 1.0      # 官方默认 = 参考同时作情感参考且全强度
+        rq = {}
         if denoise_on:
             try:
                 clean_ref = str(Path(args.out).with_name(
                     "." + Path(args.out).stem + ".ref_clean.wav"))
                 rinfo = dn.denoise_wav(args.ref, clean_ref, stage="reference")
                 ref_for_tts = clean_ref
+                rq = rinfo.get("reference", {})
+                emo_alpha = float(rq.get("emo_alpha", 1.0))
                 print("[mt] denoise reference: " + json.dumps({
                     "noise_floor_dbfs": [rinfo["before"]["noise_floor_dbfs"],
                                          rinfo["after"]["noise_floor_dbfs"]],
                     "snr_db": [rinfo["before"]["snr_db"], rinfo["after"]["snr_db"]],
                 }, ensure_ascii=False))
+                if rq:
+                    print("[mt] reference quality: " + json.dumps(rq, ensure_ascii=False))
             except Exception as e:  # noqa: BLE001 - 降噪失败不能让试听整体失败
                 print(f"[mt] denoise reference failed (using raw audio): {e}")
                 ref_for_tts = args.ref
                 clean_ref = None
+                emo_alpha = 0.5   # 未经净化的参考：削弱情感通道，但不能归零
+        if args.emo_alpha is not None:
+            emo_alpha = max(0.0, min(1.0, float(args.emo_alpha)))
+        # 官方 infer_v2_5.py 在 emo_audio_prompt is None 时会强制回退到
+        # spk_audio_prompt 并把 emo_alpha 重置为 1.0（merge_emovec 退化成纯
+        # emo_vec），参考里的笑声/背景声因此被全强度当成情绪复现。
+        # 必须显式传 emo_audio_prompt，下面这个降级值才会生效。
+        print(f"[mt] emo_alpha={emo_alpha:.2f} (reference-quality gated)")
+        # 质量门禁：不合格参考不再静默产出「模糊 + 杂音 + 异常笑声」的样例，
+        # 而是在试听日志里明确指名原因与换素材建议（错误音频源可诊断）。
+        if rq.get("raw", {}).get("grade") == "dirty":
+            _r = rq["raw"]
+            print("[mt] WARNING: 参考音频质量不合格 "
+                  f"(噪声底 {_r['noise_floor_dbfs']:.1f} dBFS / SNR {_r['snr_db']:.1f} dB / "
+                  f"异常爆发帧 {100 * _r['burst_ratio']:.0f}%)：已自动抑制异常声并隔离情感通道，"
+                  "但零样本克隆无法凭空还原清晰度，建议改用 3~10 秒纯净人声素材。")
 
         # ── 音色候选择优 ──────────────────────────────────────────
         # GPT 段默认 do_sample=True，同一参考/文本每次合成的 F0 可差 2 半音以上。
@@ -2623,6 +2651,18 @@ def main() -> None:
                     lang=args.lang.upper(),
                     output_path=cp,
                     duration_factor=args.duration_factor,
+                    # ── 情感条件显式隔离（2026-11-13）──
+                    # 不传 emo_audio_prompt 时官方会回退成 spk_audio_prompt 并
+                    # 强制 emo_alpha=1.0，参考里的笑声 / 背景声被情感编码器
+                    # 全强度放大。显式传同一份已净化参考，降级值才会生效。
+                    emo_audio_prompt=ref_for_tts,
+                    emo_alpha=emo_alpha,
+                    use_emo_text=False,
+                    use_random=False,
+                    # 显式固定分段口径：低显存模式下长文本会走分块 + 静音拼接，
+                    # 段间电平/音色错乱会让试听出现「忽高忽低、夹杂杂音」。
+                    max_text_tokens_per_segment=120,
+                    interval_silence=200,
                     # 试听是短句预览：1 束搜索即可 —— 默认 3 束让 GPT 自回归段慢约 3 倍，
                     # 对短句的质量差异可忽略（语料批量合成脚本同样用 1 束）
                     num_beams=1,
@@ -2652,6 +2692,8 @@ def main() -> None:
                 # 否则会挑中「音区对但包络差」、EQ 又已达限幅上限的候选。
                 if timbre_on:
                     try:
+                        # 音色目标必须用谱门净化副本：未净化参照的噪声谱会被
+                        # LTAS 一起学进 EQ（实测产物噪声底恶化 21 dB）。
                         einfo = tm.match_file(cp, ref_for_tts)
                         if i == 0 or n_cand == 1:
                             print("[mt] timbre EQ: " + json.dumps(einfo, ensure_ascii=False))
@@ -2659,7 +2701,9 @@ def main() -> None:
                         print(f"[mt] timbre EQ failed (raw wav kept): {e}")
                 # EQ 是静态滤波，各段频谱不同 → 段间电平会被重新拉开；个别气声也可能
                 # 在 EQ 后才进入可闻区。收尾再跑一遍「气声抑制 + 分段对齐」（不跑谱门）。
-                if denoise_on:
+                # 这里只依赖模块可用，**不再挂 denoise_on**：只开音色对齐 / 关降噪时
+                # EQ 一样会拉开段间电平，必须照样收尾（原实现会静默跳过）。
+                if dn is not None and (denoise_on or timbre_on):
                     try:
                         pinfo = dn.post_clean_wav(cp)
                         if i == 0 or n_cand == 1:
@@ -2685,6 +2729,7 @@ def main() -> None:
             raise RuntimeError("所有合成候选均未产出 wav")
 
         if timbre_on:
+            # 择优与 EQ 用同一份净化参照，保证「评分对象 = 最终波形、目标 = 干净音色」
             best, scored = tm.pick_best(ok_paths, ref_for_tts)
             print("[mt] timbre candidates: " + json.dumps(scored, ensure_ascii=False))
             print(f"[mt] timbre pick {Path(best).name}")

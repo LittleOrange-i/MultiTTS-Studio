@@ -174,17 +174,20 @@ def main():
                                          "ok" if dn else "missing"))
     ref = a.ref
     clean_ref = None
+    emo_alpha = 1.0
     if denoise_on:
         try:
             clean_ref = str(Path(spec["out_wavs"][0]).parent / ".ref_clean.wav")
             info = dn.denoise_wav(a.ref, clean_ref, stage="reference")
             ref = clean_ref
+            emo_alpha = float(info.get("reference", {}).get("emo_alpha", 1.0))
             print("[mt] denoise reference noise_floor %.1f -> %.1f dBFS" % (
                 info["before"]["noise_floor_dbfs"], info["after"]["noise_floor_dbfs"]))
         except Exception as e:  # noqa: BLE001
             print("[mt] denoise reference failed (using raw audio): %s" % e)
             ref = a.ref
             clean_ref = None
+            emo_alpha = 0.5
 
     tm = None if os.environ.get("MTTS_TIMBRE_MATCH", "1").strip().lower() in (
         "0", "false", "off", "no", "disabled") else load_timbre_module(a.engine_dir, a.src_dir)
@@ -205,6 +208,11 @@ def main():
         try:
             tts.infer(spk_audio_prompt=ref, text=text, lang="zh",
                       output_path=tmp, verbose=False,
+                      # 显式隔离情感参考：官方在 emo_audio_prompt=None 时会强制
+                      # 回退到 spk_audio_prompt 且 emo_alpha=1.0，带噪参考里的
+                      # 笑声/背景声会被情感通道全强度放大（同试听链路口径）。
+                      emo_audio_prompt=ref, emo_alpha=emo_alpha,
+                      use_random=False,
                       # 语料生成不需要束搜索：num_beams=1 比默认 3 快约 3 倍，
                       # 对训练数据质量影响很小（训练看的是音色，不是逐字最优）
                       num_beams=1, do_sample=True,
