@@ -347,6 +347,7 @@ def prepare_dataset(
     max_s: float = 11.0,
     vad: bool = True,
     frontend: TextFrontend | None = None,
+    normalize_loudness: bool = True,
 ) -> dict:
     """把语料 wav 转成 VITS 训练用的 filelist（`path|speaker_id|音素id序列`）。
 
@@ -355,6 +356,13 @@ def prepare_dataset(
 
     `vad=False` 时整条音频作为一段保存：调用方已经保证“一条音频对应完整
     文本”（TTS 单句 / 参考音频切片），再做 VAD 切段会把子段配上整句音素。
+
+    `normalize_loudness=True`（默认）：训练管线内**强制响度归一化** —— 目标
+    电平取全部段的 RMS 中位数，把每段线性缩放到同一电平。IndexTTS 分段电平
+    实测可差 7.7 dB，且分段响度对齐挂在降噪开关下（可关）；mel 重建损失对
+    绝对电平敏感，条间电平漂移会直接进 loss。取中位数（而非固定目标）只消除
+    条间差异、不改变整体电平感，对交付态电平门槛（±4 倍带宽）无影响。
+    线性增益不改 F0，音区统计不受影响。
     """
     from .audio_io import decode, energy_vad, resample
     from .audio_io import save_wav
@@ -372,6 +380,8 @@ def prepare_dataset(
     mapping: dict[str, list[str]] = {}
     kept, dropped = 0, 0
     f0s = []
+    # 两遍式：先收集全部段波形并统计电平，再按中位数归一化落盘
+    pending: list[tuple[str, np.ndarray, str, str]] = []  # (name, seg16k, src_key, suffix)
     for idx, c in enumerate(clips):
         try:
             w = decode(c, 16000)
@@ -397,15 +407,32 @@ def prepare_dataset(
             if dur < min_s or dur > max_s:
                 dropped += 1
                 continue
-            w8 = resample(seg, 16000, model_sr)
             name = f"clip{idx:04d}_{si:02d}.wav"
-            save_wav(wav_dir / name, w8, model_sr)
-            mapping.setdefault(str(c), []).append(str(wav_dir / name))
-            f = f0_median(w8, model_sr)
-            if f > 0:
-                f0s.append(f)
-            kept += 1
-            entries.append((name, ""))
+            pending.append((name, seg, str(c), f"{idx:04d}"))
+
+    target_rms = 0.0
+    if normalize_loudness and pending:
+        seg_rms = [float(np.sqrt(np.mean(np.square(s[1])))) for s in pending
+                   if s[1].size > 0]
+        seg_rms = [r for r in seg_rms if r > 0]
+        if seg_rms:
+            target_rms = float(np.median(seg_rms))
+            lo, hi = float(min(seg_rms)), float(max(seg_rms))
+            if hi / max(lo, 1e-9) > 1.6:  # 4 dB 以上的条间差异才值得归一化并记录
+                log("info", f"响度归一化：条间电平差 {20 * math.log10(hi / max(lo, 1e-9)):.1f} dB，"
+                            f"统一到中位 RMS {target_rms:.4f}")
+
+    for name, seg, src_key, _suffix in pending:
+        if target_rms > 0:
+            seg = seg * (target_rms / max(float(np.sqrt(np.mean(np.square(seg)))), 1e-9))
+        w8 = resample(seg, 16000, model_sr)
+        save_wav(wav_dir / name, w8, model_sr)
+        mapping.setdefault(src_key, []).append(str(wav_dir / name))
+        f = f0_median(w8, model_sr)
+        if f > 0:
+            f0s.append(f)
+        kept += 1
+        entries.append((name, ""))
 
     # 文本 → 音素：这里语料没有转写，用"占位文本"不可接受，
     # 所以要求调用方提供 transcript 清单；没有时用音素序列本身无法训练。
