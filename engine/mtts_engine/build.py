@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import time
 from pathlib import Path
@@ -13,8 +14,9 @@ from pathlib import Path
 import numpy as np
 
 from .adapt import build_bank, optimize_speaker, target_embedding, verify_model, CALIB_SENTENCES
+from .finetune import DEFAULT_FINETUNE_LR
 from .metrics import calibrate_from_bank, f0_median, pitch_report
-from .audio_io import decode, save_wav
+from .audio_io import decode, resample, save_wav
 from .sources import CORPUS_TEXTS, build_source
 from .speaker import SpeakerEncoder
 from .util import done, log, progress, stage
@@ -126,6 +128,92 @@ def _reference_asr_pairs(spec: dict, work_dir: Path, source_kind: str,
     return [(p, texts.get(p) or (t or "")) for p, t in pairs]
 
 
+# ── 语料内容一致性回验（2026-11-13 新增，N1/2.2c）────────────────────────
+# 三大模型语料的"文本"只是**应然标签**（合成用 num_beams=1 + do_sample=True，
+# 存在漏字/串词概率），此前从不校验**实然音频**是否真的说了这句话；一条漏了
+# 半句的语料会带着完整句子的音素标签进训练，比"没有文本"伤害更大。
+# ASR 就绪时逐条转写回验，字错率（CER）超阈值整条丢弃。
+
+_RE_NON_CJK = re.compile(r"[^\u4e00-\u9fff]")
+# 数字读法在 ASR 输出里常变成阿拉伯数字（"二零二六年"→"2026年"），读法不唯一；
+# 语料表的数字也全是汉字读法。比较前两边统一剔除中文数字字符。
+_RE_CN_NUM = re.compile(r"[零〇一二三四五六七八九十百千万亿两]")
+
+
+def _norm_zh(s: str) -> str:
+    """只保留通用汉字并剔除中文数字（内容比对的归一化口径）。"""
+    return _RE_CN_NUM.sub("", _RE_NON_CJK.sub("", s or ""))
+
+
+def _cer(hyp: str, ref: str) -> float:
+    """字符错误率 = 编辑距离 / 参考长度（ref 为参考文本）。"""
+    if not ref:
+        return 0.0
+    if not hyp:
+        return 1.0
+    prev = list(range(len(ref) + 1))
+    for i, ca in enumerate(hyp, 1):
+        cur = [i]
+        for j, cb in enumerate(ref, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1] / len(ref)
+
+
+def _corpus_asr_gate(spec: dict, pairs: list[tuple[str, str]],
+                     decoded: dict, progress) -> list[tuple[str, str]]:
+    """合成语料的内容一致性回验：转写与源文本 CER > 0.5 整条丢弃。
+
+    - 只验"仿音"条目（路径不在 corpus/reference/ 下）：真声切片的文本来自
+      ASR 本身，自己验自己没有意义；
+    - ASR 未就绪 → 降级为日志，绝不阻断构建（与真声入训的 ASR 策略一致）；
+    - CER 阈值 0.5：int8 Paraformer 对清晰 TTS 音频的本底错误率（~3-8%）
+      远低于此，超过即说明音频内容与文本明显不符；
+    - 单条转写异常按"无法确认一致"保守保留（与"漏字"性质不同，不误杀）。
+    """
+    sim_pairs = [(w, t) for w, t in pairs
+                 if t.strip() and Path(w).parent.name != "reference"]
+    if not sim_pairs:
+        return pairs
+    from . import asr as asr_mod
+    recognizer = asr_mod.try_load(spec.get("data_dir"))
+    if recognizer is None:
+        log("warn", "ASR 未就绪：跳过语料内容一致性回验"
+                    "（建议在引擎中心下载「语音识别」模型，否则漏字/串词语料可能混入训练集）")
+        return pairs
+    stats = {"checked": 0, "kept": 0, "dropped": 0}
+    bad: set[str] = set()
+    for i, (w, t) in enumerate(sim_pairs):
+        progress(i + 1, len(sim_pairs), f"语料内容回验 {i + 1}/{len(sim_pairs)}")
+        try:
+            hyp = asr_mod.clean_text(recognizer.transcribe(decoded[w]))
+        except Exception as e:  # noqa: BLE001
+            log("warn", f"语料 {Path(w).name} 回验转写失败（保守保留）：{e}")
+            continue
+        ref = _norm_zh(t)
+        if not ref:
+            continue  # 源文本无可比对内容（纯数字/标点），不比对也不丢弃
+        hyp_n = _norm_zh(hyp)
+        stats["checked"] += 1
+        if not hyp_n:
+            stats["dropped"] += 1
+            bad.add(w)
+            log("warn", f"语料 {Path(w).name} 回验转写为空（音频无有效语音），已整条丢弃")
+            continue
+        e_rate = _cer(hyp_n, ref)
+        if e_rate > 0.5:
+            stats["dropped"] += 1
+            bad.add(w)
+            log("warn", f"语料 {Path(w).name} 内容回验不合格（CER {e_rate:.2f}）："
+                        f"源「{ref[:16]}…」→ ASR「{hyp_n[:16]}…」，已整条丢弃")
+        else:
+            stats["kept"] += 1
+    if stats["checked"] or stats["dropped"]:
+        log("info", f"语料内容回验：{stats['checked'] + stats['dropped']} 条仿音中 "
+                    f"{stats['kept']} 条通过、{stats['dropped']} 条与源文本不符被丢弃")
+    return [(w, t) for w, t in pairs if w not in bad]
+
+
 # 交付态回归语料：覆盖陈述、疑问、数字/量词、长句，配合不同 length_scale
 # 检查“换内容/换语速后是否仍然稳定出声”。真正逐个试听仍需人工，但静音、
 # 截断、模型结构损坏这类问题必须在构建阶段拦住。
@@ -176,6 +264,47 @@ def _delivery_probe(model: VitsModel, frontend: TextFrontend, speaker_id: int,
                 problems.append(f"第 {ti + 1} 句 @{speed:.1f}x 输出异常（{reason}）")
     return {"ok": not problems, "checks": checks, "problems": problems,
             "ref_rms": round(float(ref_rms), 5)}
+
+
+def _intelligibility_probe(model: VitsModel, frontend: TextFrontend,
+                           speaker_id: int, data_dir: str | None,
+                           max_sentences: int = 2) -> dict:
+    """交付态可懂度回验（2026-11-13 新增，N13）：把交付模型合成的句子用 ASR
+    转写回来与源文本比对 —— 拦「音区对上了但发音糊掉/说不出字」的坏模型。
+
+    - CER ≥ 0.8 计入 problems（合成音频几乎无法辨识内容，阻断构建）；
+      0.5~0.8 仅告警（8 kHz 电话音质下 ASR 的本底误差区间，不阻断避免误杀）；
+    - ASR 未就绪 → 跳过（增强项，绝不因缺少 ASR 而阻断构建）；
+    - 采样参数与交付态一致（noise_scale=0.667 / noise_scale_w=0.8 / 1.0x）。
+    """
+    from . import asr as asr_mod
+    rec = asr_mod.try_load(data_dir)
+    if rec is None:
+        return {"ok": True, "skipped": "ASR 未就绪，跳过可懂度回验", "checks": []}
+    checks: list[dict] = []
+    problems: list[str] = []
+    for text in DELIVERY_TEXTS[:max(1, max_sentences)]:
+        ids = frontend(text)
+        wav = model.synth(ids, speaker_id, noise_scale=0.667,
+                          noise_scale_w=0.8, length_scale=1.0)
+        # ASR 工作在 16 kHz：交付模型是 8 kHz，先升采样再送（频带对应关系不变）
+        try:
+            wav16 = resample(np.asarray(wav, np.float32), model.sample_rate, 16000)
+            hyp = asr_mod.clean_text(rec.transcribe(wav16))
+        except Exception as e:  # noqa: BLE001
+            log("warn", f"可懂度回验转写失败（跳过该句）：{e}")
+            continue
+        ref = _norm_zh(text)
+        if not ref:
+            continue
+        cer = _cer(_norm_zh(hyp), ref)
+        checks.append({"text": ref[:12], "cer": round(cer, 3), "asr": hyp[:24]})
+        if cer >= 0.8:
+            problems.append(f"「{text[:12]}…」CER {cer:.2f}（合成音频几乎无法辨识内容）")
+        elif cer >= 0.5:
+            log("warn", f"可懂度告警：「{text[:12]}…」CER {cer:.2f}"
+                        "（落在 8k 音质下 ASR 本底误差区间，未阻断）")
+    return {"ok": not problems, "checks": checks, "problems": problems}
 
 
 def run_build(spec: dict) -> dict:
@@ -238,17 +367,34 @@ def run_build(spec: dict) -> dict:
     src_wavs = [p for p, _ in pairs]
     # 逐文件解码：单条语料损坏（服务端错误页、截断文件）只丢弃该条，
     # 不再让整个构建失败。坏文件会在日志里列出，便于定位来源。
+    # ── 语料质量门（2026-11-13 新增，N1）──
+    # 解码成功的语料还要过三查（电平/削波/静音占比，audio_io.quick_quality_check）：
+    # 修不好的脏（近静音、大面积削波、大段静音）带着整句文本进微调集，
+    # 比少几条语料伤害更大。不合格条目同步从 pairs 剔除（否则后面音素化还会用）。
+    # 解码结果缓存到 decoded：ASR 内容回验复用，避免二次解码整批语料。
+    from .audio_io import quick_quality_check
     clips = []
+    decoded: dict[str, np.ndarray] = {}
     for p in src_wavs:
         try:
             c = decode(p, 16000)
         except Exception as e:  # noqa: BLE001
             log("warn", f"语料解码失败，已跳过 {Path(p).name}：{e}")
             continue
-        if c.size >= 8000:
-            clips.append(c)
+        ok, reason = quick_quality_check(c, 16000)
+        if not ok:
+            log("warn", f"语料 {Path(p).name} 质检不合格（{reason}），已整条丢弃")
+            continue
+        decoded[p] = c
+        clips.append(c)
+    pairs = [(w, t) for w, t in pairs if w in decoded]
+    src_wavs = [p for p, _ in pairs]
     if not clips:
-        raise RuntimeError("目标音色音频解码后为空（所有来源文件都无法解码或过短）")
+        raise RuntimeError("目标音色音频解码后为空（所有来源文件都无法解码、质检不合格或过短）")
+    # ── ASR 内容一致性回验（N1/2.2c）：拦"漏字/串词"的仿音语料 ──
+    pairs = _corpus_asr_gate(spec, pairs, decoded,
+                             lambda d, t, m, **kw: progress(d, t, m, **kw))
+    src_wavs = [p for p, _ in pairs]
 
     stage("encoder", "加载声纹编码器…")
     encoder = SpeakerEncoder(cache_dir=spec.get("encoder_cache"), prefer=spec.get("encoder", "auto"))
@@ -316,6 +462,18 @@ def run_build(spec: dict) -> dict:
         # filelist 引用了一批从未存在的 dataset/wavs/index-*.wav，
         # 微调一读就报 LibsndfileError（2026-11-07 用户实测 index-0006.wav）。
         # vad=False：每个条目已经是“整句音频 + 整句文本”，不能再切段。
+        # ── 真声加权（N3）──
+        # 用户参考音频是流水线里唯一的真声锚点，但占比极小（十几秒切片 vs
+        # 30~100 条仿音），等权混训时音色方向会被仿音淹没。混合来源时对真声
+        # 条目重复采样 3 次（filelist 重复行，等效加权）；纯 reference 来源
+        # 整集都是真声，重复只是等比放大轮数，无意义，不做。
+        _is_mixed = (source.kind != "reference" and any(
+            Path(w).parent.name == "reference" for w, _ in pair_rows))
+        ref_repeat = 3 if _is_mixed else 1
+        if ref_repeat > 1:
+            _n_ref = sum(1 for w, _ in pair_rows if Path(w).parent.name == "reference")
+            log("info", f"真声加权：{_n_ref} 条真声切片在训练集中重复采样 {ref_repeat} 次"
+                        "（唯一真声锚点，占比过小会被仿音淹没）")
         rows = []
         skipped_corpus = 0
         for w, t in pair_rows:
@@ -335,8 +493,10 @@ def run_build(spec: dict) -> dict:
                 continue
             ids = frontend(t)
             if len(ids) > 4:
+                _rep = ref_repeat if Path(w).parent.name == "reference" else 1
                 for seg_path in segs:
-                    rows.append((seg_path, " ".join(map(str, ids)), t))
+                    for _ in range(_rep):
+                        rows.append((seg_path, " ".join(map(str, ids)), t))
         if len(rows) < 5:
             raise RuntimeError(
                 f"微调数据不足：只有 {len(rows)} 条有效「音频+文本」对"
@@ -375,16 +535,19 @@ def run_build(spec: dict) -> dict:
             new_sid=model.n_speakers,
             epochs=epochs,
             batch_size=int(spec.get("batch_size", 4)),
-            lr=float(spec.get("lr", 2e-4)),
+            # 默认 1e-4（DEFAULT_FINETUNE_LR）：2e-4 是从零训练的量级，对少样本
+            # 微调偏大；显式传 lr 仍以调用方为准。
+            lr=float(spec.get("lr", DEFAULT_FINETUNE_LR)),
             device=spec.get("device", "auto"),
             # 判别器（对抗 + 特征匹配）：缺它时解码器电平/细节不稳定（实测帧能量
             # 变异系数 1.69 → 开启后 0.99，底模 0.89），默认开启。
             use_gan=bool(spec.get("use_gan", True)),
             # 热启动 + 音区探针：新说话人嵌入以声纹最接近的底模说话人为起点，
-            # 训练中真实合成量 F0 对齐参考（达标提前收敛，不足自动延长）
+            # 训练中真实合成量 F0 对齐参考（达标提前收敛，不足自动延长）。
+            # 探针两句取中位 gap：单句探针方差大（同配置重跑 1.49~3.75 半音）。
             init_from_sid=best_sid,
             target_f0=target_f0,
-            probe_ids=frontend(CALIB_SENTENCES[0]),
+            probe_ids=[frontend(t) for t in (CALIB_SENTENCES[0], CALIB_SENTENCES[1])],
             # 契约校验：底模 ONNX 的采样率/说话人数/add_blank 必须与
             # config.json + G_AISHELL.pth 完全一致，否则拒绝训练。
             expected_n_speakers=model.n_speakers,
@@ -431,7 +594,8 @@ def run_build(spec: dict) -> dict:
         exp, gen_f0, model_f0s = _export_and_verify(ft["g_pth"], speaker_id, n_speakers)
         score = calibration.z(float(np.dot(W[best_sid], target)))
         pitch = pitch_report(target_f0, gen_f0, model_f0s or [gen_f0])
-        # 交付态不达标：从上轮权重续训再复验（最多 2 次额外尝试，轮数逐次加倍）
+        # 交付态不达标：从上轮权重续训再复验（最多 2 次额外尝试，每次
+        # max(12, epochs) 轮 —— 注：两次续训轮数相同，不是逐次加倍）
         _extra = 0
         while (not pitch["reachable"] and target_f0 > 0 and _extra < 2):
             _extra += 1
@@ -447,12 +611,12 @@ def run_build(spec: dict) -> dict:
                 filelist=filelist, out_dir=work_dir / "finetuned",
                 new_sid=model.n_speakers, epochs=_more,
                 batch_size=int(spec.get("batch_size", 4)),
-                lr=float(spec.get("lr", 2e-4)), device=spec.get("device", "auto"),
+                lr=float(spec.get("lr", DEFAULT_FINETUNE_LR)), device=spec.get("device", "auto"),
                 use_gan=bool(spec.get("use_gan", True)),
                 init_from_sid=best_sid, target_f0=target_f0,
                 resume_g_pth=ft["g_pth"],
-                # 与首轮/交付态复验同源：同一句校准文本、同样的确定性采样
-                probe_ids=frontend(CALIB_SENTENCES[0]),
+                # 与首轮/交付态复验同源：同一批校准文本、同样的确定性采样
+                probe_ids=[frontend(t) for t in (CALIB_SENTENCES[0], CALIB_SENTENCES[1])],
                 # 续训权重是上一轮产物：emb_g 已是扩展后的行数，不再拿底模
                 # metadata 的 n_speakers 做相等校验（否则每次续训都误报）。
                 expected_n_speakers=None,
@@ -555,6 +719,13 @@ def run_build(spec: dict) -> dict:
         )
     log("info", f"交付态回归：{sum(1 for c in delivery['checks'] if c['ok'])}/"
                 f"{len(delivery['checks'])} 项通过（{len(DELIVERY_TEXTS)} 句 × 3 种语速）")
+    # ── 可懂度回验（N13）：拦"音区对上了但发音糊掉"的坏模型 ──
+    intel = _intelligibility_probe(final, frontend, int(speaker_id), spec.get("data_dir"))
+    if not intel.get("ok", True):
+        raise RuntimeError("交付态可懂度回验未通过："
+                           + "；".join(intel.get("problems", [])[:2]))
+    if intel.get("checks"):
+        log("info", f"可懂度回验：{len(intel['checks'])} 句合成音频经 ASR 还原比对通过")
     preview_ids = frontend(preview_text)
     preview = final.synth(preview_ids, speaker_id, noise_scale=0.667, noise_scale_w=0.8)
     preview_path = save_wav(work_dir / f"preview-{voice_code}.wav", preview, final.sample_rate)
@@ -599,6 +770,7 @@ def run_build(spec: dict) -> dict:
         "optimization": opt,
         "verification": ver,
         "delivery_checks": delivery,
+        "intelligibility": intel,
         "preview_wav": preview_path,
         "preview_text": preview_text,
         "bank": bank_info,
