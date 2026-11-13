@@ -115,6 +115,40 @@ def energy_vad(
     return segs
 
 
+def quick_quality_check(wav: np.ndarray, sr: int) -> tuple[bool, str]:
+    """轻量语料质检（用于合成语料的质量门槛，不合格整条丢弃）。
+
+    与 `quality_report` 同一套客观口径，但只做三查、不跑 VAD（够快，
+    可对每条语料执行）：
+    1. 电平：近静音（RMS < 1e-4 ≈ -80 dBFS）—— 带着整句文本进训练就是毒样本；
+    2. 削波：>2% 采样点贴顶（与 quality_report.usable 的 clipping<0.02 同阈值）；
+    3. 静音占比：以本条 90 分位帧电平为基准、低 38 dB 的帧占比 >85%
+       （energy_vad 的相对口径 —— 不用绝对阈值，避免误杀整体电平偏低的语料）。
+
+    注意这不是"修"而是"拦"：能被 denoise 修好的问题不在此拦截
+    （后处理在落盘前已完成），这里拦的是修不好的（串词/近静音/大面积削波）。
+    """
+    w = np.asarray(wav, np.float32).reshape(-1)
+    if w.size < sr // 2:  # <0.5s：与编排层旧口径一致
+        return False, "时长不足 0.5s"
+    rms = float(np.sqrt((w * w).mean()))
+    if rms < 1e-4:
+        return False, f"电平过低（RMS {rms:.2e}，近静音）"
+    clipping = float(np.mean(np.abs(w) > 0.99))
+    if clipping > 0.02:
+        return False, f"削波 {clipping:.1%}"
+    frame = max(1, int(sr * 0.03))
+    n = w.size // frame
+    if n >= 10:
+        frames = w[: n * frame].reshape(n, frame)
+        db = 20 * np.log10(np.sqrt((frames * frames).mean(axis=1)) + 1e-9)
+        ref = float(np.percentile(db, 90))
+        silence = float(np.mean(db < ref - 38.0))
+        if silence > 0.85:
+            return False, f"静音占比 {silence:.0%}"
+    return True, ""
+
+
 def quality_report(wav: np.ndarray, sr: int) -> dict:
     """给出可解释的客观质检结果（不臆造 MOS 分）。"""
     w = np.asarray(wav, np.float32)

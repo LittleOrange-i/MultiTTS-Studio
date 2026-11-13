@@ -421,15 +421,27 @@ def prepare_dataset(
 
 
 def build_filelist(rows: list[tuple[str, str, str]], out_path: str | Path, sid: int) -> str:
-    """rows = [(wav_abs, phoneme_ids_csv, text)] → 写 filelist。"""
+    """rows = [(wav_abs, phoneme_ids_csv, text)] → 写 filelist。
+
+    同时落盘 `<out_path>.texts.tsv`（wav + 原始文本，TAB 分隔）：训练格式保持
+    `wav|sid|音素id` 三段式不变（Dataset 按三段解析），原文清单仅供人工抽查
+    「音频与文本是否对得上」—— ASR 转写的语料尤其需要。
+    """
     lines = []
-    for wav, ids, _text in rows:
+    texts = []
+    for wav, ids, text in rows:
         if not ids:
             continue
         lines.append(f"{wav}|{sid}|{ids}")
+        texts.append(f"{wav}\t{text.replace(chr(9), ' ')}")
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        p.with_name(p.name + ".texts.tsv").write_text(
+            "\n".join(texts) + "\n", encoding="utf-8")
+    except OSError as e:  # noqa: BLE001 - 只是核查辅助，绝不影响训练
+        log("warn", f"文本核对清单落盘失败（不影响训练）：{e}")
     return str(p)
 
 

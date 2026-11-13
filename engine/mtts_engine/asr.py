@@ -75,13 +75,28 @@ class ParaformerAsr:
 
 
 def try_load(data_dir: str | Path | None, *, num_threads: int = 2) -> ParaformerAsr | None:
-    """尽力加载 ASR；包/模型缺失或加载失败一律返回 None（调用方降级）。"""
+    """尽力加载 ASR；包/模型缺失或加载失败一律返回 None（调用方降级）。
+
+    同一进程内按模型目录缓存实例：构建流程里参考音频转写（build.py::
+    _reference_asr_pairs）与语料回验（_corpus_asr_gate）会先后各调一次，
+    230MB 的 int8 模型只应加载一次。构建为单线程流程，无需加锁。
+    """
+    global _LOADED
     d = find_asr_model(data_dir)
     if d is None:
         return None
+    key = str(d)
+    if _LOADED and _LOADED[0] == key:
+        return _LOADED[1]
     try:
-        return ParaformerAsr(d, num_threads=num_threads)
+        m = ParaformerAsr(d, num_threads=num_threads)
     except Exception as e:  # ImportError / FileNotFoundError / 模型损坏
         from .util import log
         log("warn", f"ASR 模型加载失败（{e}），参考音频转写已跳过")
         return None
+    _LOADED = (key, m)
+    return m
+
+
+# (model_dir, instance)：同目录复用，见 try_load
+_LOADED: tuple[str, ParaformerAsr] | None = None
