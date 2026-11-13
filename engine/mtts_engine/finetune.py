@@ -472,6 +472,12 @@ def build_filelist(rows: list[tuple[str, str, str]], out_path: str | Path, sid: 
     return str(p)
 
 
+# 微调默认学习率。2e-4 是 vits_chinese 上游**从零训练**的量级；对少样本微调，
+# 大步长容易把底模已学好的韵律/发音带偏（emb_g ×3 后更甚）。1e-4 配合热启动
+# 与自动延长更稳（显式传 lr 时仍以调用方为准，不静默改写用户选择）。
+DEFAULT_FINETUNE_LR = 1e-4
+
+
 def finetune(
     base_dir: str | Path,
     g_pth: str | Path,
@@ -482,11 +488,11 @@ def finetune(
     new_sid: int,
     epochs: int = 12,
     batch_size: int = 4,
-    lr: float = 2e-4,
+    lr: float = DEFAULT_FINETUNE_LR,
     init_from_sid: int | None = None,
     target_f0: float = 0.0,
     resume_g_pth: str | None = None,
-    probe_ids: list[int] | None = None,
+    probe_ids: list[int] | list[list[int]] | None = None,
     device: str = "auto",
     freeze_text_encoder: bool = True,
     use_gan: bool = DEFAULT_USE_GAN,
@@ -500,6 +506,16 @@ def finetune(
 
     `expected_*` 来自底模 ONNX metadata：与 config.json / checkpoint 不一致时
     直接报错，避免训练出一个“能出声但音色完全不对”的模型。
+
+    `probe_ids`：音区探针文本的音素序列。单句传 `list[int]`，多句传
+    `list[list[int]]`（gap 取各句中位数）—— 单句探针方差大（同配置重跑
+    1.49~3.75 半音），多句取中位可显著压方差。
+
+    best-checkpoint（联合择优，2026-11-13 起）：训练前把 filelist 按 wav 分组
+    切出验证集（默认 ~10%）；每个探针轮次同时评估「音区 gap + 验证集 mel L1」，
+    在音区达标的轮次里选重建损失最小者，避免只按单句 F0 择优选中"音区恰好对、
+    整体不像"的轮次。无音区目标（target_f0<=0）时退化为纯 val 择优 ——
+    此前该场景 best 机制完全失效（固定轮数盲跑）。
     """
     vendor = Path(vendor_dir)
     _import_vendor(vendor)
@@ -628,6 +644,18 @@ def finetune(
         )
         log("info", f"已启用判别器（MPD，{sum(p.numel() for p in net_d.parameters())/1e6:.1f}M 参数）"
                     "：对抗 + 特征匹配损失，保证波形细节与电平稳定")
+        # 续训（自动续训/交付态复验不达标重跑）：上一轮 best ckpt 若带判别器
+        # 状态则恢复 —— 否则 D 从头初始化要重新追上 G，续训初期波动明显更大。
+        if resume_g_pth:
+            if ck.get("discriminator") is not None:
+                try:
+                    net_d.load_state_dict(ck["discriminator"])
+                    log("info", "已恢复上一轮判别器权重（GAN 博弈从续训点继续）")
+                except Exception as e:  # noqa: BLE001
+                    log("warn", f"判别器权重恢复失败（从头初始化）：{e}")
+            else:
+                log("warn", "上一轮 checkpoint 无判别器状态：判别器从头初始化"
+                            "（续训初期 GAN 波动更大）")
 
     class Corpus(Dataset):
         def __init__(self, list_path: str):
@@ -663,10 +691,47 @@ def finetune(
                 "text_len": len(ids),
             }
 
-    ds = Corpus(str(filelist))
+    # ── 训练/验证切分（按 wav 分组，防泄漏）──
+    # 同一 wav 的所有行（含真声重复加权行）必须整体归同一侧：否则同一条音频
+    # 既被训练又被验证，val loss 会虚低。组级随机（固定种子，可复现）。
+    fl_path = Path(filelist)
+    _all_lines = [l.strip() for l in
+                  fl_path.read_text(encoding="utf-8").splitlines()
+                  if len(l.strip().split("|")) == 3]
+    if len(_all_lines) == 0:
+        raise RuntimeError("训练列表为空：没有可用的「音频 + 音素」对")
+    _groups: dict[str, list[str]] = {}
+    for l in _all_lines:
+        _groups.setdefault(l.split("|", 1)[0], []).append(l)
+    _keys = list(_groups)
+    n_val_groups = min(max(1, round(len(_keys) * 0.1)), 12)
+    # 训练侧硬性下限：组数 ≥3 且总行数 ≥5，不满足则不切 val（回退纯音区择优）
+    if len(_keys) - n_val_groups < 3 or sum(len(_groups[k]) for k in _keys[n_val_groups:]) < 5:
+        n_val_groups = 0
+    if 0 < n_val_groups < len(_keys):
+        _rng = np.random.default_rng(20261106)
+        _perm = _rng.permutation(len(_keys))
+        val_keys = [_keys[i] for i in _perm[:n_val_groups]]
+        train_keys = [_keys[i] for i in _perm[n_val_groups:]]
+        val_lines = [l for k in val_keys for l in _groups[k]]
+        train_lines = [l for k in train_keys for l in _groups[k]]
+        val_list = fl_path.with_name(fl_path.name + ".val")
+        train_list = fl_path.with_name(fl_path.name + ".train")
+        val_list.write_text("\n".join(val_lines) + "\n", encoding="utf-8")
+        train_list.write_text("\n".join(train_lines) + "\n", encoding="utf-8")
+    else:
+        n_val_groups = 0
+        train_lines = _all_lines
+        val_lines = []
+        train_list = fl_path
+        val_list = None
+    ds = Corpus(str(train_list))
     if len(ds) == 0:
         raise RuntimeError("训练列表为空：没有可用的「音频 + 音素」对")
-    log("info", f"训练样本 {len(ds)} 条")
+    val_ds = Corpus(str(val_list)) if (val_list and val_lines) else None
+    log("info", f"训练样本 {len(ds)} 条"
+                + (f"（验证集 {n_val_groups} 组 / {len(val_lines)} 行不参与训练，用于联合择优）"
+                   if val_ds else "（语料过少，未切验证集，best 仅按音区探针择优）"))
 
     def collate(batch):
         max_spec = max(b["spec"].shape[-1] for b in batch)
@@ -688,34 +753,99 @@ def finetune(
     dl = DataLoader(ds, batch_size=batch_size, shuffle=True, collate_fn=collate, drop_last=False)
     net_g.train()
 
-    # 音区探针：每训练几轮就用新 sid 真实合成一句、量 F0 与参考的半音差
-    # （提前收敛 / 自动延长的判定依据）。探针音素用 filelist 第一条（真实语料）。
+    # 音区探针：每训练几轮就用新 sid 真实合成、量 F0 与参考的半音差
+    # （提前收敛 / 自动延长的判定依据）。探针音素默认用 filelist 第一条（真实语料）。
     from .metrics import f0_median as _f0_median, semitones as _semitones
     c_kl = float(getattr(hps.train, "c_kl", 1.0)) or 1.0
-    # 探针必须与交付态复验**同源**：同一句校准文本、同样的确定性采样
+    # 探针必须与交付态复验**同源**：同一批校准文本、同样的确定性采样
     # （noise_scale=0）。此前探针用随机采样 + 语料句，训练内 2.08 半音
     # 而 ONNX 交付态 6.28 —— 判定不同源，"提前收敛"就是自欺。
-    _ids = list(probe_ids) if probe_ids else list(ds.items[0][2])
-    _probe_x = torch.LongTensor([_ids])
-    _probe_len = torch.LongTensor([len(_ids)])
+    # 多句取中位数：单句探针方差大（同配置重跑 gap 在 1.49~3.75 半音间波动）。
+    if probe_ids:
+        _first = probe_ids[0]
+        if isinstance(_first, (list, tuple)):
+            _probe_sents = [list(x) for x in probe_ids]
+        else:
+            _probe_sents = [list(probe_ids)]
+    else:
+        _probe_sents = [list(ds.items[0][2])]
+    _probe_batches = [(torch.LongTensor([ids]), torch.LongTensor([len(ids)]))
+                      for ids in _probe_sents]
     _probe_sid = torch.LongTensor([new_sid])
 
     @torch.no_grad()
     def _probe_gap() -> float:
-        """按交付态口径合成一句新 sid 语音，返回与参考 F0 的半音差。"""
+        """按交付态口径合成探针句，返回与参考 F0 的半音差（多句取中位数）。"""
         was_training = net_g.training
         net_g.eval()
         try:
-            out = net_g.infer(_probe_x.to(dev), _probe_len.to(dev),
-                              sid=_probe_sid.to(dev),
-                              noise_scale=0.0, length_scale=1.0, noise_scale_w=0.0)
-            o = out[0] if isinstance(out, tuple) else out
-            f0 = _f0_median(o.squeeze(0).cpu().numpy(), hps.data.sampling_rate)
-            if f0 <= 0 or target_f0 <= 0:
+            gaps = []
+            for x, xl in _probe_batches:
+                out = net_g.infer(x.to(dev), xl.to(dev),
+                                  sid=_probe_sid.to(dev),
+                                  noise_scale=0.0, length_scale=1.0, noise_scale_w=0.0)
+                o = out[0] if isinstance(out, tuple) else out
+                f0 = _f0_median(o.squeeze(0).cpu().numpy(), hps.data.sampling_rate)
+                if f0 > 0 and target_f0 > 0:
+                    gaps.append(abs(_semitones(f0, target_f0)))
+            if not gaps or target_f0 <= 0:
                 # 测不出 F0 不等于“差 0 半音”。返回一个大哨兵值，避免触发
                 # “音区达标”提前收敛（静音/纯噪声模型也会走这条路径）。
                 return 999.0
-            return abs(_semitones(f0, target_f0))
+            return float(np.median(gaps))
+        finally:
+            if was_training:
+                net_g.train()
+
+    # ── 验证集 mel 重建损失（联合择优的重建项）──
+    # 与训练 loss_mel 同口径（L1 均值，不含 c_mel 系数）：只用于同一 val 集
+    # 不同 epoch 的**相对**比较，绝对值不与训练日志可比（无 GAN 项、切片随机）。
+    val_dl = None
+    if val_ds is not None:
+        val_dl = DataLoader(val_ds, batch_size=min(batch_size, max(1, len(val_ds))),
+                            shuffle=False, collate_fn=collate, drop_last=False)
+
+    @torch.no_grad()
+    def _val_mel() -> float | None:
+        if val_dl is None:
+            return None
+        was_training = net_g.training
+        net_g.eval()
+        try:
+            tot, nb = 0.0, 0
+            for batch in val_dl:
+                batch = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in batch.items()}
+                o, _l_len, _attn, ids_slice, _xm, _ym, _st = net_g(
+                    batch["text"].long(), batch["text_len"].long(),
+                    batch["spec"], batch["spec_len"].long(),
+                    batch["sid"].long(),
+                )
+                y_slice = commons.slice_segments(
+                    batch["wav"].unsqueeze(1),
+                    ids_slice * hps.data.hop_length,
+                    hps.train.segment_size,
+                )
+                spec_y = mel_mod.spectrogram_torch(
+                    y_slice.squeeze(1), hps.data.filter_length, hps.data.sampling_rate,
+                    hps.data.hop_length, hps.data.win_length, center=False,
+                )
+                mel_y = mel_mod.spec_to_mel_torch(
+                    spec_y, hps.data.filter_length, hps.data.n_mel_channels,
+                    hps.data.sampling_rate, hps.data.mel_fmin, hps.data.mel_fmax,
+                )
+                o_wave = o.squeeze(1) if o.dim() == 3 else o
+                spec_o = mel_mod.spectrogram_torch(
+                    o_wave, hps.data.filter_length, hps.data.sampling_rate,
+                    hps.data.hop_length, hps.data.win_length, center=False,
+                )
+                mel_o = mel_mod.spec_to_mel_torch(
+                    spec_o, hps.data.filter_length, hps.data.n_mel_channels,
+                    hps.data.sampling_rate, hps.data.mel_fmin, hps.data.mel_fmax,
+                )
+                n = min(mel_o.shape[-1], mel_y.shape[-1])
+                tot += float(torch.abs(mel_o[..., :n] - mel_y[..., :n]).mean())
+                nb += 1
+            return tot / nb if nb else None
         finally:
             if was_training:
                 net_g.train()
@@ -726,11 +856,38 @@ def finetune(
     max_epochs = epochs * 2 if target_f0 > 0 else epochs
     probe_every = max(3, epochs // 4)
     final_gap: float | None = None
+    final_vmel: float | None = None
     extended = False
     ep = 0
-    # best-checkpoint：按探针 gap 保存最优权重（训练震荡时防止"越练越差"
-    # 还把最差状态交付出去 —— 实测 ep24 差 2.08，延长到 ep48 反而 5.92）
-    best = {"gap": None, "ep": 0, "state": None}
+    # best-checkpoint（联合择优）：训练震荡时防止"越练越差"还把最差状态交付出去
+    # （实测 ep24 差 2.08，延长到 ep48 反而 5.92）。判据：音区达标的轮次里选
+    # 验证集重建损失最小者；音区从不达标则选 val 最小；val 不可用回退纯音区。
+    # 同时保存判别器状态：续训时 GAN 博弈从续训点继续，否则 D 从头初始化要
+    # 重新追上 G，续训初期波动明显更大。
+    best = {"gap": None, "vmel": None, "ep": 0, "state": None, "d_state": None}
+
+    def _tier(gap: float | None) -> int:
+        """音区分层：达标（≤2.5 半音）=0，未达标/测不出/无目标 =1。"""
+        if gap is None or target_f0 <= 0:
+            return 1
+        return 0 if gap <= 2.5 else 1
+
+    def _is_better(gap: float | None, vmel: float | None) -> bool:
+        """联合择优判据（返回 True 表示当前轮次优于 best）。"""
+        if best["state"] is None:
+            return True
+        if vmel is None and best["vmel"] is None:
+            # val 全程不可用：回退旧口径（纯 gap）
+            return gap is not None and (best["gap"] is None or gap < best["gap"])
+        if _tier(gap) != _tier(best["gap"]):
+            return _tier(gap) < _tier(best["gap"])
+        if vmel is not None and best["vmel"] is not None:
+            return vmel < best["vmel"]
+        if vmel is not None and best["vmel"] is None:
+            return True
+        if vmel is None and best["vmel"] is not None:
+            return False
+        return (gap is not None and best["gap"] is not None and gap < best["gap"])
     while ep < max_epochs:
         ep += 1
         run = 0.0
@@ -862,42 +1019,71 @@ def finetune(
             f" / gan {metrics['gen']:.3f}+fm {metrics['fm']:.3f} / grad {metrics['grad']:.1f}）"
             f"  用时 {time.time()-t0:.0f}s",
             metrics=metrics)
-        # 音区探针：达标提前收敛；到目标轮数仍不达标则自动延长一次（用轮数补数据）
-        if target_f0 > 0 and (ep % probe_every == 0 or ep == epochs):
-            final_gap = _probe_gap()
-            log("info", f"音区探针：合成 F0 与参考差 {final_gap:.2f} 半音（参考 {target_f0:.0f}Hz）")
-            if best["gap"] is None or final_gap < best["gap"]:
-                best = {"gap": final_gap, "ep": ep,
-                        "state": {k: v.detach().cpu().clone()
-                                  for k, v in net_g.state_dict().items()}}
-            if final_gap <= 2.0:
+        # 探针 + 验证集评估（epoch 边界）：达标提前收敛；到目标轮数仍不达标
+        # 则自动延长一次（用轮数补数据）。
+        if (ep % probe_every == 0 or ep == epochs) and (target_f0 > 0 or val_ds is not None):
+            final_gap = _probe_gap() if target_f0 > 0 else None
+            final_vmel = _val_mel()
+            _parts = []
+            if final_gap is not None:
+                _parts.append(f"音区差 {final_gap:.2f} 半音（参考 {target_f0:.0f}Hz）")
+            if final_vmel is not None:
+                _parts.append(f"val mel L1 {final_vmel:.3f}")
+            log("info", "探针评估：" + "；".join(_parts) if _parts else "探针评估：无可用指标")
+            if _is_better(final_gap, final_vmel):
+                best = {
+                    "gap": final_gap, "vmel": final_vmel, "ep": ep,
+                    "state": {k: v.detach().cpu().clone()
+                              for k, v in net_g.state_dict().items()},
+                    "d_state": ({k: v.detach().cpu().clone()
+                                 for k, v in net_d.state_dict().items()}
+                                if net_d is not None else None),
+                }
+            if final_gap is not None and final_gap <= 2.0:
                 log("info", f"音区达标（差 {final_gap:.2f} 半音），epoch {ep} 提前收敛")
                 break
             if ep == epochs and not extended:
                 extended = True
                 log("warn", f"{epochs} 轮后音区缺口仍有 {final_gap:.2f} 半音："
                             f"自动延长训练到 {max_epochs} 轮（数据少时用轮数补）")
-            elif extended and ep > epochs and best["gap"] is not None                     and final_gap > best["gap"] + 1.0:
+            elif (extended and ep > epochs and final_gap is not None
+                  and best["gap"] is not None and final_gap > best["gap"] + 1.0):
                 log("warn", f"延长训练后探针劣化（{final_gap:.2f} vs 最优 "
                             f"{best['gap']:.2f}）：早停，恢复最优权重")
                 break
 
-    # 恢复音区最优权重再落盘（best-checkpoint 早停保护）
+    # 恢复联合最优权重再落盘（best-checkpoint 早停保护）：G 之外连同判别器
+    # 一起恢复，保证落盘 ckpt 里 G 与 D 来自同一轮次（续训的 GAN 状态一致）。
     if best["state"] is not None and best["ep"] != ep:
         net_g.load_state_dict({k: v.to(dev) for k, v in best["state"].items()})
-        final_gap = best["gap"]
-        log("info", f"已恢复音区最优权重（epoch {best['ep']}，差 {best['gap']:.2f} 半音）")
+        if net_d is not None and best.get("d_state") is not None:
+            net_d.load_state_dict({k: v.to(dev) for k, v in best["d_state"].items()})
+        final_gap = best["gap"] if best["gap"] is not None else final_gap
+        final_vmel = best.get("vmel", final_vmel)
+        _b = (f"epoch {best['ep']}，"
+              + (f"音区差 {best['gap']:.2f} 半音" if best["gap"] is not None else "无音区探针")
+              + (f"，val mel {best['vmel']:.3f}" if best.get("vmel") is not None else ""))
+        log("info", f"已恢复联合最优权重（{_b}）")
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     g_path = out / f"G_{Path(g_pth).stem}_ft.pth"
-    torch.save({"model": net_g.state_dict(), "iteration": ep, "learning_rate": lr}, str(g_path))
-    log("info", f"微调权重已保存：{g_path}（实际 {ep} 轮）")
+    _ckpt = {"model": net_g.state_dict(), "iteration": ep, "learning_rate": lr}
+    if net_d is not None:
+        # 判别器随 best 一并落盘：续训时恢复，避免 D 从头初始化重新追 G
+        _ckpt["discriminator"] = net_d.state_dict()
+    torch.save(_ckpt, str(g_path))
+    log("info", f"微调权重已保存：{g_path}（实际 {ep} 轮"
+                + ("，含判别器状态" if net_d is not None else "") + "）")
     return {
         "g_pth": str(g_path),
         "n_speakers": n_new,
         "new_sid": new_sid,
         "epochs": ep,
         "gap_semitones": final_gap,
+        "val_mel": final_vmel,
+        "val_size": (len(val_ds) if val_ds else 0),
+        "best_epoch": best["ep"] if best["state"] is not None else None,
+        "probe_sentences": len(_probe_sents),
         "extended": extended,
         "losses": losses,
         "use_gan": bool(use_gan),
