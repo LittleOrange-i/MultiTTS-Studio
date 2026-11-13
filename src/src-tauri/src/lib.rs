@@ -643,6 +643,66 @@ fn is_elevated() -> bool {
     false
 }
 
+/// 关闭 WebView2 的「浏览器默认行为」：自带右键菜单与浏览器快捷键（刷新等）。
+///
+/// WebView2 本质是一个浏览器：不处理时右键会弹出含「刷新 / 检查」的菜单，
+/// F5、Ctrl+R、Ctrl+Shift+R 会**直接重载页面** —— 对需要保持页面状态的桌面应用，
+/// 这等于绕过应用逻辑把用户未提交的编辑清空。这类动作由 WebView2 原生层处理，
+/// 页面的 `preventDefault` 拦不住，只能在宿主侧通过 `ICoreWebView2Settings` 关闭：
+/// - `AreDefaultContextMenusEnabled = false`：禁用默认右键菜单；
+/// - `AreBrowserAcceleratorKeysEnabled = false`（Settings3）：禁用 F5/Ctrl+R/Ctrl+F/F12 等
+///   浏览器快捷键，Ctrl+C/V/A 等通用编辑快捷键不受影响。
+#[cfg(windows)]
+fn disable_webview2_browser_behaviors<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> tauri::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+    use windows_core::Interface;
+
+    window.with_webview(|webview| unsafe {
+        // 创建流程中拿到 controller 后立即设置；任何一步失败都不影响应用启动
+        let Ok(core) = webview.controller().CoreWebView2() else {
+            return;
+        };
+        let Ok(settings) = core.Settings() else {
+            return;
+        };
+        let _ = settings.SetAreDefaultContextMenusEnabled(false);
+        // 该开关在 Settings3 上（WebView2 88+ 均支持），cast 失败则静默跳过
+        if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+            let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+        }
+    })
+}
+
+/// 跨平台兜底脚本：拦截自带右键菜单与刷新快捷键。
+///
+/// - Windows (WebView2)：F5 / Ctrl+R 是**浏览器加速键**，由原生层处理、JS 拦不住，
+///   已通过 [`disable_webview2_browser_behaviors`] 从宿主侧关闭；本脚本在此只是兜底。
+/// - macOS (WKWebView) / Linux (WebKitGTK)：没有浏览器加速键，但右键会弹出系统菜单
+///   （Linux 上带「Reload / Inspect Element」），两者都尊重 `contextmenu` 的
+///   `preventDefault`，页面侧拦掉即可；macOS 用 `Cmd` 代替 `Ctrl`。
+///
+/// 在页面加载完成时注入（当前为单页应用，实际只在启动时执行一次）。
+const BROWSER_BEHAVIOR_GUARD_JS: &str = r#"
+(() => {
+  if (window.__multittsBrowserGuardInstalled) return;
+  window.__multittsBrowserGuardInstalled = true;
+
+  // 自带右键菜单（含「刷新 / 检查元素」）
+  document.addEventListener('contextmenu', (event) => event.preventDefault(), true);
+
+  // 刷新快捷键：F5、Ctrl+R、Cmd+R（含 Ctrl+Shift+R / Cmd+Shift+R 变体）
+  document.addEventListener('keydown', (event) => {
+    const refreshCombo =
+      (event.ctrlKey || event.metaKey) && (event.key === 'r' || event.key === 'R');
+    if (event.key === 'F5' || refreshCombo) {
+      event.preventDefault();
+    }
+  }, true);
+})();
+"#;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -651,12 +711,30 @@ pub fn run() {
         .manage(RuntimeTasks::default())
         .manage(PackTasks::default())
         .manage(voice_builder::VoiceBuildTasks::default())
-        .setup(|_app| {
+        // 页面加载完成后注入跨平台兜底脚本（右键菜单 / F5 / Ctrl+R / Cmd+R）；
+        // Windows 的浏览器加速键 JS 拦不住，另由 setup 中的原生设置关闭
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                let _ = webview.eval(BROWSER_BEHAVIOR_GUARD_JS);
+            }
+        })
+        .setup(|app| {
             // 启动即清理退役路线的孤儿运行时目录（如旧 ONNX 环境的 800MB 遗留）——
             // 它们在环境清单 UI 里不可见也不可删，不依赖用户点「安装」在这里兜底回收。
             let cleaned = runtime::cleanup_orphan_envs();
             if !cleaned.is_empty() {
                 println!("[cleanup] 已清理孤儿运行时目录：{}", cleaned.join("、"));
+            }
+
+            // 禁用 WebView2 自带的右键菜单与刷新快捷键（F5 / Ctrl+R 等）
+            #[cfg(windows)]
+            {
+                use tauri::Manager;
+                if let Some(window) = app.get_webview_window("main") {
+                    if let Err(err) = disable_webview2_browser_behaviors(&window) {
+                        eprintln!("[webview] 禁用默认右键菜单/浏览器快捷键失败：{err}");
+                    }
+                }
             }
             Ok(())
         })
