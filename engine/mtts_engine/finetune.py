@@ -114,64 +114,58 @@ def _import_vendor(vendor_dir: Path):
         stub = types.ModuleType("monotonic_align")
 
         def maximum_path(neg_cent, mask):
-            """纯 PyTorch 版最大路径（training-time alignment）。
+            """纯 NumPy 版最大路径（training-time alignment）。
 
-            与 Cython 版语义一致：在 [b, t_t, t_s] 上求单调最大路径。
-            DP 按 (j,k) 对所有 batch 同时计算，避免逐样本的 Python 三重循环
-            —— 这是没有 Cython 扩展时最主要的训练开销之一。
+            必须与 `vendor/vits_chinese/monotonic_align/core.pyx` **逐行为**对齐：
+            - DP 只在 `[max(0, t_x + y - t_y), min(t_x, y + 1))` 对角带内累加；
+            - 回溯按音频帧逐行写 1，文本索引只单调前进。
+
+            ⚠️ 旧实现是「无约束整网格 DP + 自由回溯」，路径可以斜着走，
+            点数远少于音频帧数。而 `SynthesizerTrn.forward` 用
+            `w = attn.sum(2)` 作为 duration predictor 的时长监督 —— 路径漏帧
+            会让监督总帧数从真实音频帧数缩到接近「文本 token 数」，dp 因此
+            学会「每个 token 只占一帧」。交付态合成时长被压掉近一半，音素挤在
+            一起，ASR 完全听不出内容（2026-11-16 实测 CER 0.8~1.0，底模正常）。
+            第一维是音频帧（t_y），第二维是文本 token（t_x）。
             """
             import torch
-            neg = neg_cent.detach().cpu().numpy()
+            # 与 Cython 版一致：value 用副本累加，不污染上游 neg_cent
+            neg = neg_cent.detach().cpu().numpy().astype(np.float32)
             m = mask.detach().cpu().numpy()
-            b, t_t, t_s = neg.shape
-            path = np.zeros((b, t_t, t_s), dtype=np.int32)
-            t_t_max = m[:, :, 0].sum(axis=1).astype(np.int64)
-            t_s_max = m[:, 0, :].sum(axis=1).astype(np.int64)
-            # DP：value[:, j, k] = 到 (j,k) 的最优累积（batch 维一起算）
-            val = np.full((b, t_t, t_s), -1e18, dtype=np.float64)
-            ptr = np.zeros((b, t_t, t_s), dtype=np.int8)
-            val[:, 0, 0] = neg[:, 0, 0]
-            for j in range(t_t):
-                for k in range(t_s):
-                    if j == 0 and k == 0:
-                        continue
-                    best = np.full(b, -1e18, dtype=np.float64)
-                    arg = np.zeros(b, dtype=np.int8)
-                    if j > 0:
-                        v = val[:, j - 1, k]
-                        upd = v > best
-                        best[upd] = v[upd]
-                        arg[upd] = 0
-                    if k > 0:
-                        v = val[:, j, k - 1]
-                        upd = v > best
-                        best[upd] = v[upd]
-                        arg[upd] = 1
-                    if j > 0 and k > 0:
-                        v = val[:, j - 1, k - 1]
-                        upd = v > best
-                        best[upd] = v[upd]
-                        arg[upd] = 2
-                    val[:, j, k] = best + neg[:, j, k]
-                    ptr[:, j, k] = arg
-            # 回溯仍是逐样本的，但只做 O(t_t+t_s) 步
+            b, t_y_all, t_x_all = neg.shape
+            path = np.zeros((b, t_y_all, t_x_all), dtype=np.int32)
+            t_ys = m.sum(axis=1)[:, 0].astype(np.int32)  # 音频帧有效长度
+            t_xs = m.sum(axis=2)[:, 0].astype(np.int32)  # 文本 token 有效长度
+            max_neg = np.float32(-1e9)
             for i in range(b):
-                tt = int(t_t_max[i])
-                ts = int(t_s_max[i])
-                if tt == 0 or ts == 0:
+                t_y, t_x = int(t_ys[i]), int(t_xs[i])
+                if t_y <= 0 or t_x <= 0:
                     continue
-                j, k = tt - 1, ts - 1
-                while j > 0 or k > 0:
-                    path[i, j, k] = 1
-                    a = ptr[i, j, k]
-                    if a == 0:
-                        j -= 1
-                    elif a == 1:
-                        k -= 1
-                    else:
-                        j -= 1
-                        k -= 1
-                path[i, 0, 0] = 1
+                value = neg[i, :t_y, :t_x].copy()
+                # 带约束 DP（内层对同一 y 的 x 区间做向量化，语义同 core.pyx）
+                for y in range(t_y):
+                    lo = max(0, t_x + y - t_y)
+                    hi = min(t_x, y + 1)
+                    if lo >= hi:
+                        continue
+                    xs = np.arange(lo, hi)
+                    # 前驱 1：(y-1, x)，文本前进而音频不动；上游约定 x==y 时禁用
+                    v_cur = np.where(xs == y, max_neg, value[y - 1, xs])
+                    # 前驱 2：(y-1, x-1)，文本与音频同时前进；x==0 时无前驱
+                    v_prev = np.where(
+                        xs == 0,
+                        np.float32(0.0) if y == 0 else max_neg,
+                        value[y - 1, np.maximum(xs - 1, 0)],
+                    )
+                    value[y, xs] += np.maximum(v_prev, v_cur)
+                # 回溯：每个音频帧恰好一个 1（attn 必须覆盖整个时序），
+                # 文本索引只减不增 —— 这是 dp 时长监督正确的关键不变量
+                index = t_x - 1
+                for y in range(t_y - 1, -1, -1):
+                    path[i, y, index] = 1
+                    if index != 0 and (index == y or value[y - 1, index] < value[y - 1, index - 1]):
+                        index -= 1
+                assert int(path[i, :t_y].sum()) == t_y
             return torch.from_numpy(path).to(device=neg_cent.device, dtype=neg_cent.dtype)
 
         stub.maximum_path = maximum_path
@@ -519,6 +513,7 @@ def finetune(
     probe_ids: list[int] | list[list[int]] | None = None,
     device: str = "auto",
     freeze_text_encoder: bool = True,
+    freeze_dp: bool = True,
     use_gan: bool = DEFAULT_USE_GAN,
     probe_gap_semitones: float = DEFAULT_PROBE_GAP_SEMITONES,
     expected_n_speakers: int | None = None,
@@ -636,18 +631,29 @@ def finetune(
     _load_state_dict(net_g, sd, context=f"微调（{Path(resume_g_pth or g_pth).name}）")
     log("info", f"已加载预训练权重，说话人 {n_old} → {n_new}（本次训练 sid={new_sid}）")
 
-    # 冻结策略：文本编码器冻结，其余小学习率
+    # 冻结策略：文本编码器 + 时长预测器冻结，其余小学习率。
+    # dp（StochasticDurationPredictor）在 60 条级小样本上实测会把时长分布
+    # 训短：修复最大路径（path 漏帧）后依然从底模的 ~4.5s 压到 ~2.1s，音素
+    # 挤在一起，ASR CER 仍为 1.0（2026-11-16 实测）。交付态首要目标是「可懂 +
+    # 音色接近」，时长沿用底模即可；等语料与训练步数达到 VITS 常规量级
+    # （≥100 句 / ≥5000 step）再考虑放开。
     if freeze_text_encoder:
         for name, p in net_g.named_parameters():
             if name.startswith("enc_p."):
                 p.requires_grad = False
+    if freeze_dp:
+        for name, p in net_g.named_parameters():
+            if name.startswith("dp."):
+                p.requires_grad = False
+        net_g.dp.eval()  # 冻结 SDP 的 dropout，避免训练日志里的 dur 项无意义波动
     emb_params = [net_g.emb_g.weight]
     other_params = [p for n, p in net_g.named_parameters()
                     if p.requires_grad and n != "emb_g.weight"]
     trainable = emb_params + other_params
     log("info", f"可训练参数：{sum(p.numel() for p in trainable)/1e6:.1f}M / "
                 f"总 {sum(p.numel() for p in net_g.parameters())/1e6:.1f}M"
-                f"（emb_g lr={lr * 3:.1e}，其余 lr={lr:.1e}）")
+                f"（emb_g lr={lr * 3:.1e}，其余 lr={lr:.1e}）"
+                + ("；时长预测器已冻结（沿用底模时长）" if freeze_dp else ""))
     opt = torch.optim.AdamW(
         [{"params": emb_params, "lr": lr * 3.0}, {"params": other_params, "lr": lr}],
         betas=tuple(hps.train.betas), eps=hps.train.eps,
@@ -931,6 +937,10 @@ def finetune(
         net_g.train()
         if net_d is not None:
             net_d.train()
+        if freeze_dp:
+            # net_g.train() 会把子模块递归切回 train；dp 参数已冻结，
+            # 这里保持 eval 只为关掉 SDP 的 dropout，让 dur 日志稳定可比
+            net_g.dp.eval()
         for batch in dl:
             batch = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in batch.items()}
             # SynthesizerTrn.forward 的真实签名（vendor/vits_chinese/models.py:459-497）：
