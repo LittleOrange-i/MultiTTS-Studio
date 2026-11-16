@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import time
@@ -15,7 +16,7 @@ import numpy as np
 
 from .adapt import build_bank, optimize_speaker, target_embedding, verify_model, CALIB_SENTENCES
 from .finetune import DEFAULT_FINETUNE_LR
-from .metrics import calibrate_from_bank, f0_median, pitch_report
+from .metrics import calibrate_from_bank, f0_median, pitch_report, semitones
 from .audio_io import decode, resample, save_wav
 from .sources import CORPUS_TEXTS, build_source
 from .speaker import SpeakerEncoder
@@ -162,15 +163,22 @@ def _cer(hyp: str, ref: str) -> float:
 
 def _corpus_asr_gate(spec: dict, pairs: list[tuple[str, str]],
                      decoded: dict, progress) -> list[tuple[str, str]]:
-    """合成语料的内容一致性回验：转写与源文本 CER > 0.5 整条丢弃。
+    """合成语料的内容一致性回验：转写与源文本 CER 超阈值整条丢弃。
 
     - 只验"仿音"条目（路径不在 corpus/reference/ 下）：真声切片的文本来自
       ASR 本身，自己验自己没有意义；
     - ASR 未就绪 → 降级为日志，绝不阻断构建（与真声入训的 ASR 策略一致）；
-    - CER 阈值 0.5：int8 Paraformer 对清晰 TTS 音频的本底错误率（~3-8%）
-      远低于此，超过即说明音频内容与文本明显不符；
+    - CER 阈值：int8 Paraformer 对清晰 TTS 音频的本底错误率（~3-8%）远低于此。
+      此前写死 0.5 —— 漏 1~2 个字的条目全放行进微调集，音素/音频错位直接伤
+      音色。现收紧到 0.15（约等于 6 字句漏 1 字），可用 MTTS_CORPUS_CER_GATE
+      环境变量覆盖（极速档可放回 0.5 减少丢弃）；
     - 单条转写异常按"无法确认一致"保守保留（与"漏字"性质不同，不误杀）。
     """
+    try:
+        cer_gate = float(os.environ.get("MTTS_CORPUS_CER_GATE", "0.15"))
+    except ValueError:
+        cer_gate = 0.15
+    cer_gate = min(max(cer_gate, 0.05), 0.9)
     sim_pairs = [(w, t) for w, t in pairs
                  if t.strip() and Path(w).parent.name != "reference"]
     if not sim_pairs:
@@ -201,10 +209,10 @@ def _corpus_asr_gate(spec: dict, pairs: list[tuple[str, str]],
             log("warn", f"语料 {Path(w).name} 回验转写为空（音频无有效语音），已整条丢弃")
             continue
         e_rate = _cer(hyp_n, ref)
-        if e_rate > 0.5:
+        if e_rate > cer_gate:
             stats["dropped"] += 1
             bad.add(w)
-            log("warn", f"语料 {Path(w).name} 内容回验不合格（CER {e_rate:.2f}）："
+            log("warn", f"语料 {Path(w).name} 内容回验不合格（CER {e_rate:.2f} > {cer_gate:.2f}）："
                         f"源「{ref[:16]}…」→ ASR「{hyp_n[:16]}…」，已整条丢弃")
         else:
             stats["kept"] += 1
@@ -223,6 +231,51 @@ DELIVERY_TEXTS = [
     "请把这份文件打印三份，下午交给我。",
     "你吃晚饭了没有？",
 ]
+
+
+def calibrate_synth_params(target_f0: float, gen_f0: float,
+                           model_f0s: list[float], *,
+                           corpus_seconds: float = 0.0) -> dict:
+    """按目标音色标定交付态采样参数（写入 ONNX metadata，组包器优先采用）。
+
+    此前包内 param 恒为底模通用缺省 0.667/0.8/1.0（`packager.rs` 写死、
+    Python 侧交付探针也各写一套），没有任何按音色标定的逻辑。而 11-11
+    报告 §5.3 实测：对高音目标（语料 F0 高于底模中位）更贴合的取值约为
+    **0.8/1.0/1.15 并需 ~8% 电平补偿** —— 手机会用一组与"最像目标"无关的
+    参数合成，听感薄/快/亮，即「本地试听像、手机上不像」的直接原因之一。
+
+    标定规则（全部由实测指标驱动，无硬编码音色档位）：
+    - `noise_scale`：合成 F0 相对目标越高频越细，先验方差应越收敛 → 目标
+      F0 高于底模中位 100Hz 以上时收紧（0.8），否则用底模缺省 0.667；
+    - `noise_scale_w`：与 noise_scale 同向但幅度减半（时长先验对音色影响
+      小于频谱先验）；
+    - `length_scale`：合成 F0 低于目标时语速偏慢（音区与时长正相关），按
+      半音差线性补偿，钳制 1.0~1.2（实测 1.15 最优，超 1.2 韵律会拖沓）；
+    - 语料 <60s 时补偿减半：短语料训练出的音区本身方差大，过度补偿会把
+      随机噪声放大成系统性偏移。
+
+    返回的三个键会随 `export_full_onnx` 写进 ONNX metadata
+    `mtts_noise_scale` / `mtts_noise_scale_w` / `mtts_length_scale`。
+    """
+    ns, nsw, ls = 0.667, 0.8, 1.0
+    f0s = [f for f in model_f0s if f > 0]
+    if target_f0 > 0:
+        med = float(np.median(f0s)) if f0s else 0.0
+        if med > 0 and target_f0 > med + 100.0:
+            ns, nsw = 0.8, 0.9
+        if gen_f0 > 0:
+            gap = abs(semitones(gen_f0, target_f0))
+            # 只在合成偏低（听感拖沓/音区未到）时补偿语速；偏高时不加速
+            # —— 加速会同时压短元音时长，进一步推高 F0 造成过补偿。
+            direction = semitones(gen_f0, target_f0)  # 正=合成低于目标
+            if direction > 0 and gap > 0.5:
+                factor = 0.5 if corpus_seconds < 60.0 else 1.0
+                ls = min(1.2, max(1.0, 1.0 + min(gap, 4.0) * 0.05 * factor))
+    return {
+        "noise_scale": round(float(ns), 4),
+        "noise_scale_w": round(float(nsw), 4),
+        "length_scale": round(float(ls), 4),
+    }
 
 
 def _delivery_probe(model: VitsModel, frontend: TextFrontend, speaker_id: int,
@@ -442,6 +495,9 @@ def run_build(spec: dict) -> dict:
         # ── 真正学会目标音色：微调 VITS（而非在底模里挑一个最像的）──
         stage("dataset", "准备微调语料（切段 + 音素化）…")
         from .finetune import build_filelist, finetune as do_finetune, prepare_dataset
+        # 音区探针文本：3 句校准句 + 第 1 条语料句（4 句中位数压方差）
+        probe_probe_texts = list(CALIB_SENTENCES) + [
+            (corpus_texts[0] if corpus_texts else CALIB_SENTENCES[0])]
 
         # 需要「音频 + 文本」配对；语料没有文本时（如纯参考音频切片）无法微调
         pair_rows = [(w, t) for w, t in pairs if t.strip()]
@@ -517,14 +573,44 @@ def run_build(spec: dict) -> dict:
         g_pth = base_dir / "G_AISHELL.pth"
         if not g_pth.is_file():
             raise RuntimeError(f"找不到预训练权重 {g_pth}，无法微调")
-        # 语料过短时只如实告警，不再**静默改写**用户选择的轮数：
-        # 极速档明确承诺 3 轮，偷偷抬到 12 会让 UI 时间估计与日志自相矛盾。
-        # 真正的质量兜底由 finetune() 的音区探针/自动延长负责。
+        # ── 训练预算自适应（B 修复，2026-11-16）──
+        # 此前 epochs 默认写死 12，而项目自己的实测记录（sources.py 语料注释、
+        # 11-11 报告）表明：高音女声（target_f0 高于底模范围）需要 ≥100 句语料
+        # + 30~50 epochs 才能音区达标；12 轮只够"初步成形"。
+        # 现按两个实测指标自适应：
+        # 1. 音区难度 = target_f0 超出底模 F0 分布的程度（半音）；
+        # 2. 语料量 = 实际入训秒数。
+        # 显式传 epochs 的调用方仍以其为准（不静默改写 UI 承诺），只告警。
         corpus_seconds = sum(c.size / 16000 for c in clips)
-        epochs = int(spec.get("epochs", 12))
-        if corpus_seconds < 180.0 and epochs < 12:
-            log("warn", f"语料仅 {corpus_seconds:.0f}s（<3 分钟），当前档位 {epochs} 轮；"
+        _explicit_epochs = spec.get("epochs") is not None
+        epochs = int(spec.get("epochs") or 0) or 12  # 未指定时的原始基线
+        if not _explicit_epochs or epochs < 12:
+            # 音区难度：底模 F0 分布中位数来自 bank 抽样（24 档采样足够稳）
+            bank_f0s = []
+            for sid in range(0, model.n_speakers, max(1, model.n_speakers // 24)):
+                f = f0_median(model.synth(frontend(CALIB_SENTENCES[0]), sid,
+                                          noise_scale=0.0, noise_scale_w=0.0),
+                              model.sample_rate)
+                if f > 0:
+                    bank_f0s.append(f)
+            _med = float(np.median(bank_f0s)) if bank_f0s else 0.0
+            _diff = abs(semitones(target_f0, _med)) if (target_f0 > 0 and _med > 0) else 0.0
+            # 语料量：项目实测 100 句 ≈ 400s 需要 30~50 轮；每 120s 一档
+            _by_corpus = 12 + min(28, int(corpus_seconds // 120) * 6)
+            # 音区难度：每超 1 个半音 +4 轮（5.2 半音 → +20）
+            _by_pitch = 12 + int(_diff * 4)
+            _auto = min(max(_by_corpus, _by_pitch), 50)
+            if _auto > epochs:
+                log("info", f"训练预算自适应：{epochs} → {_auto} 轮"
+                            f"（语料 {corpus_seconds:.0f}s → {_by_corpus} 档；"
+                            f"音区难度 {_diff:.1f} 半音 → {_by_pitch} 档；上限 50）")
+                epochs = _auto
+        if corpus_seconds < 180.0:
+            log("warn", f"语料仅 {corpus_seconds:.0f}s（<3 分钟），当前 {epochs} 轮；"
                         "音色可能只初步成形，音区不达标时训练会自动延长")
+        elif epochs < 30 and target_f0 > 0:
+            log("warn", f"当前 {epochs} 轮对音区对齐偏低（实测 30~50 轮才稳）；"
+                        "音区不达标时训练会自动延长，但建议用更高转译档位")
         stage("finetune", f"微调 VITS（{epochs} epochs）…")
         ft = do_finetune(
             base_dir=base_dir,
@@ -547,7 +633,9 @@ def run_build(spec: dict) -> dict:
             # 探针两句取中位 gap：单句探针方差大（同配置重跑 1.49~3.75 半音）。
             init_from_sid=best_sid,
             target_f0=target_f0,
-            probe_ids=[frontend(t) for t in (CALIB_SENTENCES[0], CALIB_SENTENCES[1])],
+            # 探针 4 句取中位数：单句探针方差 1.49~3.75 半音（项目自证），
+            # 2 句仍不够稳；CALIB_SENTENCES 全部 3 句 + 1 条语料句。
+            probe_ids=[frontend(t) for t in probe_probe_texts],
             # 契约校验：底模 ONNX 的采样率/说话人数/add_blank 必须与
             # config.json + G_AISHELL.pth 完全一致，否则拒绝训练。
             expected_n_speakers=model.n_speakers,
@@ -595,11 +683,12 @@ def run_build(spec: dict) -> dict:
         score = calibration.z(float(np.dot(W[best_sid], target)))
         pitch = pitch_report(target_f0, gen_f0, model_f0s or [gen_f0])
         # 交付态不达标：从上轮权重续训再复验（最多 2 次额外尝试，每次
-        # max(12, epochs) 轮 —— 注：两次续训轮数相同，不是逐次加倍）
+        # max(20, epochs) 轮 —— 首轮已按音色自适应，续训取首轮与 20 的较大值，
+        # 不再写死 12：高音目标的续训 12 轮往往只前进不到半个半音）
         _extra = 0
         while (not pitch["reachable"] and target_f0 > 0 and _extra < 2):
             _extra += 1
-            _more = max(12, epochs)
+            _more = max(20, epochs)
             _gap_abs = abs(float(pitch["gap_semitones"]))
             log("warn", f"交付态复验音区差 {_gap_abs:.1f} 半音"
                         f"（参考音区在底模范围内，属训练不足）："
@@ -616,7 +705,9 @@ def run_build(spec: dict) -> dict:
                 init_from_sid=best_sid, target_f0=target_f0,
                 resume_g_pth=ft["g_pth"],
                 # 与首轮/交付态复验同源：同一批校准文本、同样的确定性采样
-                probe_ids=[frontend(t) for t in (CALIB_SENTENCES[0], CALIB_SENTENCES[1])],
+                # 探针 4 句取中位数：单句探针方差 1.49~3.75 半音（项目自证），
+            # 2 句仍不够稳；CALIB_SENTENCES 全部 3 句 + 1 条语料句。
+            probe_ids=[frontend(t) for t in probe_probe_texts],
                 # 续训权重是上一轮产物：emb_g 已是扩展后的行数，不再拿底模
                 # metadata 的 n_speakers 做相等校验（否则每次续训都误报）。
                 expected_n_speakers=None,
@@ -627,12 +718,25 @@ def run_build(spec: dict) -> dict:
             exp, gen_f0, model_f0s = _export_and_verify(
                 ft["g_pth"], int(ft["new_sid"]), int(ft["n_speakers"]))
             pitch = pitch_report(target_f0, gen_f0, model_f0s or [gen_f0])
+        # ── 交付态采样参数标定（C 修复，2026-11-16）──
+        # 按本音色的实测指标（目标 F0 / 交付态合成 F0 / 底模 F0 分布 / 语料时长）
+        # 标定 noise_scale / noise_scale_w / length_scale；metadata 统一在
+        # 各模式分支之后写入（见下方 `_patch_synth_meta`）。
+        synth_params = calibrate_synth_params(
+            target_f0, gen_f0, model_f0s or [gen_f0],
+            corpus_seconds=sum(c.size / 16000 for c in clips),
+        )
+        log("info", f"交付态采样参数标定：noise_scale={synth_params['noise_scale']} "
+                    f"noise_scale_w={synth_params['noise_scale_w']} "
+                    f"length_scale={synth_params['length_scale']}（写入 ONNX metadata，"
+                    "组包时同步进 config.yaml param）")
         opt = {"mode": "finetune", "score": round(score, 3), "cosine": 0.0,
                "baseline_score": round(score, 3), "improvement": 0.0,
                "evaluations": int(ft.get("samples", 0)),
                "calibration": calibration.describe(),
                "pitch": pitch,
                "f0_generated": round(gen_f0, 1),
+               "synth_params": synth_params,
                "verdict": ("微调完成，音区已达目标" if pitch["reachable"]
                            else f"微调完成（含 {_extra} 次自动续训），但音区未达标："
                                 f"{pitch.get('verdict') or '未测出参考/合成音区'}"),
@@ -667,6 +771,17 @@ def run_build(spec: dict) -> dict:
                                         else "音区超出底模能力"),
                "top_sids": [int(x) for x in np.argsort(-sims)[:10]],
                "top_cosines": [round(float(sims[x]), 4) for x in np.argsort(-sims)[:10]]}
+        # match 模式同样标定：底模音色也有自己的 F0 落点（检索选出的 sid），
+        # 手机端参数同样不该吃底模通用缺省。
+        synth_params = calibrate_synth_params(
+            target_f0, mf0, mf0s,
+            corpus_seconds=sum(c.size / 16000 for c in clips),
+        )
+        log("info", f"交付态采样参数标定：noise_scale={synth_params['noise_scale']} "
+                    f"noise_scale_w={synth_params['noise_scale_w']} "
+                    f"length_scale={synth_params['length_scale']}（写入 ONNX metadata，"
+                    "组包时同步进 config.yaml param）")
+        opt["synth_params"] = synth_params
     else:
         stage("optimize", "求解专属说话人向量（每一轮都真实合成并比对声纹）…")
         opt = optimize_speaker(
@@ -689,6 +804,36 @@ def run_build(spec: dict) -> dict:
         log("info" if opt["verdict"] == "匹配良好" else "warn",
             f"裁定：{opt['verdict']}；音区 {opt['pitch']['verdict']}"
             f"（参考 {opt['pitch']['reference_f0']}Hz / 生成 {opt['pitch']['model_best_f0']}Hz）")
+        # adapt 模式同样标定（生成 F0 取优化器实测值，底模范围取 bank 抽样）
+        synth_params = calibrate_synth_params(
+            target_f0, float(opt.get("f0_generated") or 0.0),
+            [float(f) for f in (opt.get("pitch") or {}).get("model_range") or [] if f > 0],
+            corpus_seconds=sum(c.size / 16000 for c in clips),
+        )
+        log("info", f"交付态采样参数标定：noise_scale={synth_params['noise_scale']} "
+                    f"noise_scale_w={synth_params['noise_scale_w']} "
+                    f"length_scale={synth_params['length_scale']}（写入 ONNX metadata，"
+                    "组包时同步进 config.yaml param）")
+        opt["synth_params"] = synth_params
+
+    # ── 把标定参数统一写进交付态 ONNX metadata（三种模式共用）──
+    # 权重不变、只改 metadata：比整体重导 ONNX 快得多。键名与
+    # finetune.build_export_metadata 的产出一致，组包器按同一组键解析。
+    _sp = (opt or {}).get("synth_params") or {}
+    if _sp:
+        import onnx as _onnx
+        _mo = _onnx.load(str(out_onnx))
+        _existing = {p.key: p for p in _mo.metadata_props}
+        for k, v in (("mtts_noise_scale", _sp["noise_scale"]),
+                     ("mtts_noise_scale_w", _sp["noise_scale_w"]),
+                     ("mtts_length_scale", _sp["length_scale"])):
+            if k in _existing:
+                _existing[k].value = str(v)
+            else:
+                _e = _mo.metadata_props.add()
+                _e.key = k
+                _e.value = str(v)
+        _onnx.save(_mo, str(out_onnx))
 
     stage("verify", "用交付态模型独立复验…")
     ver = verify_model(out_onnx, frontend, encoder, target, speaker_id, model.sample_rate,
@@ -777,6 +922,7 @@ def run_build(spec: dict) -> dict:
         "calibration": calibration.describe(),
         "target_f0": round(float(target_f0), 1),
         "similarity_z": similarity_z,
+        "synth_params": (opt or {}).get("synth_params"),
         "verdict": verdict,
         "pitch": opt.get("pitch"),
         "seconds": round(time.time() - t_start, 1),

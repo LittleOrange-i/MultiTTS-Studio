@@ -276,7 +276,13 @@ pub struct ParamJson {
 }
 
 impl ParamJson {
-    /// 本项目默认参数（对照文档 §3.3 的示例值）
+    /// 通用缺省参数（对照文档 §3.3 的示例值）。
+    ///
+    /// ⚠️ 仅作**缺省回退**：本项目构建产物（finetune/adapt/match）会把按音色
+    /// 标定的采样参数写进 ONNX metadata（`mtts_noise_scale` 等键，由
+    /// `build.calibrate_synth_params` 产出），`resolve_speaker_params`
+    /// 会用 metadata 值覆盖这里。第三方底模没有这些键时才落到这里的
+    /// 通用缺省 —— 不再对任何音色硬编码采样参数。
     pub fn for_model(model_dir: impl Into<String>) -> Self {
         Self {
             model_dir: model_dir.into(),
@@ -1310,15 +1316,36 @@ pub fn onnx_metadata(path: &std::path::Path) -> std::collections::HashMap<String
     out
 }
 
+/// 交付态采样参数（可选）：ONNX metadata 标定值优先，全部缺省时才回退通用值。
+#[derive(Debug, Clone, Default)]
+pub struct SynthParams {
+    pub noise_scale: Option<f64>,
+    pub noise_scale_w: Option<f64>,
+    pub length_scale: Option<f64>,
+}
+
+impl SynthParams {
+    /// 与 ParamJson 通用缺省合并：None 的键用缺省值补齐。
+    fn or_defaults(&self) -> (f64, f64, f64) {
+        (
+            self.noise_scale.unwrap_or(0.667),
+            self.noise_scale_w.unwrap_or(0.8),
+            self.length_scale.unwrap_or(1.0),
+        )
+    }
+}
+
 /// 解析本次打包应写入的实际参数：sample_rate、speaker_id、n_speakers、
-/// 以及模型导出时记录的 `mtts_speaker_id`（用于一致性校验）。
+/// 模型导出时记录的 `mtts_speaker_id`（用于一致性校验），以及**按音色标定**
+/// 的交付态采样参数（`mtts_noise_scale` 等键；第三方底模缺省为 None）。
 fn resolve_speaker_params(
     req: &PackRequest,
     model_root: &std::path::Path,
-) -> (u32, String, Option<u32>, Option<String>) {
+) -> (u32, String, Option<u32>, Option<String>, SynthParams) {
     let mut sample_rate = req.sample_rate;
     let mut n_speakers: Option<u32> = None;
     let mut recorded_sid: Option<String> = None;
+    let mut synth_params = SynthParams::default();
     let mut speaker_id = req.speaker_id.clone().unwrap_or_else(|| "0".to_string());
 
     // 优先读主模型 model.onnx；旧实现取 read_dir 的第一个 .onnx，
@@ -1349,6 +1376,17 @@ fn resolve_speaker_params(
             .get("mtts_speaker_id")
             .filter(|s| s.parse::<u32>().is_ok())
             .cloned();
+        // 按音色标定的采样参数（Python 侧 calibrate_synth_params 写入）。
+        // 解析失败（缺键/非法浮点）保持 None → 回退通用缺省，不阻断打包。
+        synth_params.noise_scale = meta
+            .get("mtts_noise_scale")
+            .and_then(|v| v.parse::<f64>().ok());
+        synth_params.noise_scale_w = meta
+            .get("mtts_noise_scale_w")
+            .and_then(|v| v.parse::<f64>().ok());
+        synth_params.length_scale = meta
+            .get("mtts_length_scale")
+            .and_then(|v| v.parse::<f64>().ok());
         if req.speaker_id.is_none() {
             // 本项目微调/适配产物会把新音色写在 ONNX metadata。没有该标记的
             // 第三方底模保持旧的 0 号缺省。
@@ -1360,7 +1398,7 @@ fn resolve_speaker_params(
     if sample_rate == 0 {
         sample_rate = 8000;
     }
-    (sample_rate, speaker_id, n_speakers, recorded_sid)
+    (sample_rate, speaker_id, n_speakers, recorded_sid, synth_params)
 }
 
 /// README.txt 内容 —— 手机端三步图文（文档 §5 Step 5 要求"自动附一份"）
@@ -1538,7 +1576,7 @@ pub fn pack_offline_package(
 
     // ── 阶段 2：生成 config.yaml ──
     send_stage("config", "正在生成 config.yaml…");
-    let (sample_rate, speaker_id, n_speakers, recorded_sid) =
+    let (sample_rate, speaker_id, n_speakers, recorded_sid, synth_params) =
         resolve_speaker_params(req, &model_root);
     // 音色参数一致性：调用方显式传入的 speakerId 必须与模型导出时记录的
     // 实际训练行一致。不一致时宁可拒绝打包，也不产出“能导入但播放错误
@@ -1577,6 +1615,20 @@ pub fn pack_offline_package(
     }
     let mut param = ParamJson::for_model(&req.voice_code);
     param.speaker_id = speaker_id.clone();
+    // 按音色标定的交付态采样参数（ONNX metadata `mtts_noise_scale` 等键）
+    // 优先于通用缺省 —— 这是「手机端按目标音色的最佳参数合成」的关键路径。
+    // 全部缺省（第三方底模）时 or_defaults() 回退通用值，行为与旧版一致。
+    let (ns, nsw, ls) = synth_params.or_defaults();
+    param.noise_scale = ns;
+    param.noise_scale_w = nsw;
+    param.length_scale = ls;
+    if synth_params.noise_scale.is_some() || synth_params.noise_scale_w.is_some()
+        || synth_params.length_scale.is_some()
+    {
+        send_stage("config", &format!(
+            "采用按音色标定的采样参数：noiseScale={ns} / noiseScaleW={nsw} / lengthScale={ls}"
+        ));
+    }
     sp.param = Some(param.to_json()?);
     let config_yaml = generate_config_yaml(&SpeakerGroup {
         engine_code: req.engine_code.clone(),
@@ -2056,6 +2108,75 @@ fn app_data_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 按音色标定的采样参数（mtts_noise_scale 等键）必须被 resolve_speaker_params
+    /// 读出并覆盖通用缺省（2026-11-16 C 修复的回归防护）。
+    #[test]
+    fn synth_params_read_from_onnx_metadata() {
+        // 构造一个带标定 metadata 的最小 ONNX：直接用 onnx_metadata 能解析的
+        // protobuf 布局（ModelProto metadata_props field 14）。
+        fn entry(buf: &mut Vec<u8>, key: &str, val: &str) {
+            // StringStringEntryProto{key=1,value=2}，wire type 2
+            let mut sub = Vec::new();
+            for (n, s) in [(1u32, key), (2u32, val)] {
+                sub.push((n << 3 | 2) as u8);
+                sub.push(s.len() as u8);
+                sub.extend_from_slice(s.as_bytes());
+            }
+            buf.push((14u32 << 3 | 2) as u8);
+            // varint 长度（sub 不超过 127 字节即可）
+            assert!(sub.len() < 128);
+            buf.push(sub.len() as u8);
+            buf.extend_from_slice(&sub);
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "mtts-test-synth-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut buf = b"\x0a\x0dir_model".to_vec(); // graph field，最小占位
+        entry(&mut buf, "sample_rate", "8000");
+        entry(&mut buf, "n_speakers", "175");
+        entry(&mut buf, "mtts_speaker_id", "174");
+        entry(&mut buf, "mtts_noise_scale", "0.8");
+        entry(&mut buf, "mtts_noise_scale_w", "0.9");
+        entry(&mut buf, "mtts_length_scale", "1.15");
+        std::fs::write(dir.join("model.onnx"), &buf).unwrap();
+        let req = PackRequest {
+            voice_name: "t".into(),
+            voice_code: "t".into(),
+            engine_code: "sherpa".into(),
+            model_dir: dir.to_string_lossy().into_owned(),
+            avatar_path: None,
+            sample_rate: 0,
+            speaker_id: None,
+            gender: 0,
+            desc: None,
+            out_dir: dir.to_string_lossy().into_owned(),
+        };
+        let (_sr, sid, n, rec, sp) = resolve_speaker_params(&req, &dir);
+        assert_eq!(sid, "174");
+        assert_eq!(n, Some(175));
+        assert_eq!(rec.as_deref(), Some("174"));
+        assert_eq!(sp.noise_scale, Some(0.8));
+        assert_eq!(sp.noise_scale_w, Some(0.9));
+        assert_eq!(sp.length_scale, Some(1.15));
+        let (ns, nsw, ls) = sp.or_defaults();
+        assert_eq!(ns, 0.8);
+        assert_eq!(nsw, 0.9);
+        assert_eq!(ls, 1.15);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 第三方底模（无 mtts_* 采样参数键）必须回退通用缺省，不阻断打包。
+    #[test]
+    fn synth_params_fallback_to_defaults() {
+        let sp = SynthParams::default();
+        let (ns, nsw, ls) = sp.or_defaults();
+        assert_eq!(ns, 0.667);
+        assert_eq!(nsw, 0.8);
+        assert_eq!(ls, 1.0);
+    }
 
     /// 定位仓库根的 fixtures 目录。
     ///

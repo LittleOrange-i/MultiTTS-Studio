@@ -312,12 +312,22 @@ def build_export_metadata(
     sample_rate: int,
     add_blank: bool,
     punctuation: str = ", . : ; ! ? ， 。 ： ； ！ ？ 、",
+    noise_scale: float | None = None,
+    noise_scale_w: float | None = None,
+    length_scale: float | None = None,
 ) -> dict:
     """生成 ONNX metadata（纯函数，便于单测）。
 
     ⚠️ `mtts_speaker_id` 必须写**本次实际训练的那一行**，不能写
     `n_speakers-1`：底模 ONNX metadata 与 checkpoint 行数不一致时，
     两者会指向不同的说话人，手机会播放一个从未训练过的底模音色。
+
+    ⚠️ `mtts_noise_scale` / `mtts_noise_scale_w` / `mtts_length_scale` 是
+    **按目标音色标定的交付态采样参数**（build.calibrate_synth_params 产出）。
+    组包器优先读这三个键写进 config.yaml 的 param；缺省（第三方底模等）
+    才回退 sherpa 通用缺省。此前包内参数恒为 0.667/0.8/1.0，对高音目标
+    实测听感薄/快（docs/离线语音包技术链路分析报告-2026-11-11.md §5.3），
+    这是「本地试听像、手机上不像」的直接原因之一。
     """
     n = int(n_speakers)
     sid = int(speaker_id)
@@ -325,7 +335,7 @@ def build_export_metadata(
         raise ValueError(f"n_speakers 必须为正数，当前 {n}")
     if not 0 <= sid < n:
         raise ValueError(f"speaker_id={sid} 越界（合法范围 0..{n - 1}）")
-    return {
+    meta = {
         "model_type": "vits",
         "comment": "mtts-finetune-full",
         "language": "Chinese",
@@ -335,6 +345,13 @@ def build_export_metadata(
         "punctuation": punctuation,
         "mtts_speaker_id": sid,
     }
+    # 标定参数：仅在调用方给出时写入（None = 交给组包器回退缺省）
+    for key, val in (("mtts_noise_scale", noise_scale),
+                     ("mtts_noise_scale_w", noise_scale_w),
+                     ("mtts_length_scale", length_scale)):
+        if val is not None:
+            meta[key] = round(float(val), 4)
+    return meta
 
 
 def prepare_dataset(
@@ -477,6 +494,13 @@ def build_filelist(rows: list[tuple[str, str, str]], out_path: str | Path, sid: 
 # 与自动延长更稳（显式传 lr 时仍以调用方为准，不静默改写用户选择）。
 DEFAULT_FINETUNE_LR = 1e-4
 
+# 音区达标线（半音）。此前写死 2.0（提前收敛）/ 2.5（分层择优）—— 那是
+# 「可用」线：2 个半音的音高差人耳明确可辨，且单句探针方差就有 1.49~3.75
+# 半音（同配置重跑实测），2.0 的门槛被方差淹没。现在分层线收紧到 1.0
+# （"贴近"线），提前收敛线取分层线（达标即止，避免为凑轮数过训练）。
+# build.py 的高质量档可通过 probe_target_gap_semitones 进一步收紧。
+DEFAULT_PROBE_GAP_SEMITONES = 1.0
+
 
 def finetune(
     base_dir: str | Path,
@@ -496,6 +520,7 @@ def finetune(
     device: str = "auto",
     freeze_text_encoder: bool = True,
     use_gan: bool = DEFAULT_USE_GAN,
+    probe_gap_semitones: float = DEFAULT_PROBE_GAP_SEMITONES,
     expected_n_speakers: int | None = None,
     expected_sample_rate: int | None = None,
     expected_add_blank: bool | None = None,
@@ -665,7 +690,9 @@ def finetune(
                 if len(parts) != 3:
                     continue
                 wav, sid, ids = parts
-                ids_arr = np.fromstring(ids, dtype=np.int64, sep=" ")
+                # np.fromstring 的文本模式在 NumPy 2.0 已移除（曾在此处踩坑）；
+                # split + array 是等价且版本无关的写法
+                ids_arr = np.array(ids.split(), dtype=np.int64)
                 if ids_arr.size == 0:
                     continue
                 self.items.append((wav, int(sid), ids_arr))
@@ -853,7 +880,9 @@ def finetune(
     t0 = time.time()
     losses = []
     # 只有存在有效目标 F0 时才需要“自动延长”；否则双倍轮数只是白跑。
-    max_epochs = epochs * 2 if target_f0 > 0 else epochs
+    # 延长上限不再是写死的 ×2：默认 ×3（epochs=12 → 最多 36 轮，覆盖实测
+    # 30~50 轮的下沿）；显式 max_epochs 可再放宽。
+    max_epochs = epochs * 3 if target_f0 > 0 else epochs
     probe_every = max(3, epochs // 4)
     final_gap: float | None = None
     final_vmel: float | None = None
@@ -867,10 +896,13 @@ def finetune(
     best = {"gap": None, "vmel": None, "ep": 0, "state": None, "d_state": None}
 
     def _tier(gap: float | None) -> int:
-        """音区分层：达标（≤2.5 半音）=0，未达标/测不出/无目标 =1。"""
+        """音区分层：达标（≤probe_gap_semitones 半音）=0，未达标/测不出/无目标 =1。
+
+        达标线不再写死 2.5 半音（人耳可辨），默认 1.0；调用方可按档位收紧。
+        """
         if gap is None or target_f0 <= 0:
             return 1
-        return 0 if gap <= 2.5 else 1
+        return 0 if gap <= probe_gap_semitones else 1
 
     def _is_better(gap: float | None, vmel: float | None) -> bool:
         """联合择优判据（返回 True 表示当前轮次优于 best）。"""
@@ -1039,8 +1071,9 @@ def finetune(
                                  for k, v in net_d.state_dict().items()}
                                 if net_d is not None else None),
                 }
-            if final_gap is not None and final_gap <= 2.0:
-                log("info", f"音区达标（差 {final_gap:.2f} 半音），epoch {ep} 提前收敛")
+            if final_gap is not None and final_gap <= probe_gap_semitones:
+                log("info", f"音区达标（差 {final_gap:.2f} 半音 ≤ {probe_gap_semitones}），"
+                            f"epoch {ep} 提前收敛")
                 break
             if ep == epochs and not extended:
                 extended = True
@@ -1102,12 +1135,20 @@ def export_full_onnx(
     n_speakers: int,
     speaker_id: int | None = None,
     opset: int = 13,
+    noise_scale: float | None = None,
+    noise_scale_w: float | None = None,
+    length_scale: float | None = None,
 ) -> dict:
     """把**完整微调权重**（dec/dp/flow 全在内）导出成 sherpa-onnx 可加载的 ONNX。
 
     区别于 `vits.py::VitsModel.bake`（只替换 emb_g 一行）：
     bake 能保证契约不变，但**音色改善几乎为零**，因为音高/音质由 dec/dp/flow 决定。
     本函数才是让"微调"真正生效的出口。
+
+    `noise_scale` / `noise_scale_w` / `length_scale`：按目标音色标定的交付态
+    采样参数（build.calibrate_synth_params 产出），写入 ONNX metadata
+    `mtts_noise_scale` 等键；组包器优先采用，缺省回退 sherpa 通用缺省。
+    不再让包内参数恒为底模缺省 0.667/0.8/1.0。
 
     ## torch 2.9 的两个坑（已处理）
 
@@ -1198,6 +1239,9 @@ def export_full_onnx(
         speaker_id=sid_val,
         sample_rate=int(hps.data.sampling_rate),
         add_blank=bool(hps.data.add_blank),
+        noise_scale=noise_scale,
+        noise_scale_w=noise_scale_w,
+        length_scale=length_scale,
     )
     for k, v in meta.items():
         e = mo.metadata_props.add()

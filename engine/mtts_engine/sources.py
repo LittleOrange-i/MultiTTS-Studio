@@ -213,9 +213,13 @@ def main():
                       # 笑声/背景声会被情感通道全强度放大（同试听链路口径）。
                       emo_audio_prompt=ref, emo_alpha=emo_alpha,
                       use_random=False,
-                      # 语料生成不需要束搜索：num_beams=1 比默认 3 快约 3 倍，
-                      # 对训练数据质量影响很小（训练看的是音色，不是逐字最优）
-                      num_beams=1, do_sample=True,
+                      # 束搜索：语料是**训练数据**，漏字/串词会直接污染音素-
+                      # 音频对齐（_corpus_asr_gate 只拦 CER>0.5 的极端坏条目，
+                      # 漏 1-2 个字的条目全放行进微调集）。此前写死
+                      # num_beams=1 用 3 倍速度换质量，对「音色贴近」目标不划算；
+                      # 可用 MTTS_CORPUS_NUM_BEAMS 覆盖（试听链路仍用 1 快速出声）。
+                      num_beams=max(1, int(os.environ.get(
+                          "MTTS_CORPUS_NUM_BEAMS", "3"))), do_sample=True,
                       max_text_tokens_per_segment=400)
             # 产物后处理：去直流/低频轰鸣、修削波、轻度谱门（与试听同一口径）
             if denoise_on:
@@ -756,10 +760,8 @@ class BreezeTtsSource(CorpusSource):
         root = Path(out_dir) / self.kind
         root.mkdir(parents=True, exist_ok=True)
         data: dict = {"texts": json.dumps(list(texts), ensure_ascii=False)}
-        files: dict = {}
         if mode == "clone":
             data["ref_text"] = self.ref_text
-            files["ref_audio"] = open(self.cfg["ref_audio"], "rb")  # noqa: SIM115 - with 块中统一关闭
         else:
             data["instruction"] = self.instruction
             data["cfg_scale"] = str(self.cfg_scale)
@@ -770,8 +772,15 @@ class BreezeTtsSource(CorpusSource):
         # 降级为整批单文件时没有逐句对应关系，文本必须留空（只参与声纹/F0，
         # 不能进微调集），否则整段音频会被错误标注成 texts[0]。
         segmented = False
+        if mode == "clone":
+            # ref_audio 文件句柄用 with 管理（2026-11-16 P3-2）：异常路径
+            # （requests.post 抛出/409 重试）不再依赖 finally 手动 close
+            with open(self.cfg["ref_audio"], "rb") as fh:
+                files = {"ref_audio": fh}
+                resp = requests.post(self.batch_endpoint, data=data, files=files, timeout=3600)
+        else:
+            resp = requests.post(self.batch_endpoint, data=data, timeout=3600)
         try:
-            resp = requests.post(self.batch_endpoint, data=data, files=files, timeout=3600)
             if resp.status_code == 409:
                 raise RuntimeError("服务正被其它请求占用（409），请稍后重试")
             resp.raise_for_status()
@@ -795,8 +804,7 @@ class BreezeTtsSource(CorpusSource):
                 paths.append(self._pcm_to_wav(pcm, p))
                 progress_fn(1, 1, "Breeze 语料合成 1/1")
         finally:
-            for f in files.values():
-                f.close()
+            pass
         self._last_pairs = [(p, texts[i] if segmented and i < len(paths) and i < len(texts) else "")
                             for i, p in enumerate(paths)]
         return paths

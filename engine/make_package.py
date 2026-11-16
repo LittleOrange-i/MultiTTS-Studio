@@ -35,8 +35,18 @@ ENGINE_TAG = "!!org.nobody.multitts.tts.engine.EngineConfig"
 ENGINE_NAMES = {"sherpa": "Sherpa ONNX", "bdetts": "BDeTTS", "xiaomi": "小米语音", "sougou": "搜狗TTS"}
 
 
-def verdict_ok(verdict: str | None) -> bool:
-    """与前端 verdictOk 一致：匹配良好 / 均已达目标都算成功。"""
+def verdict_ok(verdict: str | None, *, pitch: dict | None = None,
+               similarity_z: float | None = None) -> bool:
+    """构建成功的数值判定（与 build.py 的双门槛同源，不再靠子串匹配）。
+
+    达标 = 音区可达（pitch.reachable）且（有相似度分数时 z ≥ 2.5）。
+    `verdict` 字符串仅作为缺省回退（旧调用方只传 verdict 时保留原行为），
+    但只要传了 pitch / similarity_z 就以数值为准 —— 上游措辞变化不再影响判定。
+    """
+    if pitch is not None or similarity_z is not None:
+        pitch_ok = bool(pitch.get("reachable")) if pitch else True
+        sim_ok = (similarity_z is None) or (float(similarity_z) >= 2.5)
+        return pitch_ok and sim_ok
     return bool(verdict) and ("匹配良好" in verdict or "均已达目标" in verdict)
 
 
@@ -282,8 +292,10 @@ def main() -> int:
     opt = meta.get("optimization") or {}
     verdict = meta.get("verdict") or opt.get("verdict") or ""
     pitch = meta.get("pitch")
-    # 如实告警：音区或相似度不达标时不能让用户以为"做得很好"
-    if verdict and not verdict_ok(verdict):
+    similarity_z = meta.get("similarity_z")
+    # 如实告警：音区或相似度不达标时不能让用户以为"做得很好"。
+    # 判定改用数值门槛（与 build.py 双门槛同源），verdict 子串仅作回退。
+    if not verdict_ok(verdict, pitch=pitch, similarity_z=similarity_z):
         log("warn", f"音色质量裁定：{verdict}")
         if pitch and not pitch.get("reachable", True):
             log("warn", pitch.get("verdict", ""))
@@ -296,7 +308,7 @@ def main() -> int:
          verdict=verdict, pitch=pitch, calibration=meta.get("calibration"),
          target_f0=meta.get("target_f0"), verification=meta.get("verification"))
     print(f"\n✅ 离线语音包已生成：{out_zip}", file=sys.stderr)
-    if verdict and not verdict_ok(verdict):
+    if not verdict_ok(verdict, pitch=pitch, similarity_z=similarity_z):
         print(f"⚠️  但音色质量不达标：{verdict}", file=sys.stderr)
     print("   传到手机 → MultiTTS「⋮ → 导入数据」选这个 zip（不要解压）", file=sys.stderr)
     return 0
