@@ -19,7 +19,6 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sysinfo = "0.36.1"
-windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 # 应用设置持久化 + 跨平台桌面/配置目录解析
 dirs = "7"
 # 权重下载：异步 HTTP（rustls 避免 Windows schannel / Linux openssl 依赖）
@@ -38,6 +37,13 @@ tauri-plugin-dialog = "2"
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
 windows-core = "0.62"
+# 注册表/DXGI 探测（hardware.rs，全部 #[cfg(windows)] 门控）。
+# ⚠️ 必须留在 cfg(windows) 下：windows 0.61 会拉入 windows-future 0.2.1，
+# 该 crate 无条件引用 windows_core::imp::IMarshal（此符号在 windows-core
+# 里是 cfg(windows) 门控），在 Linux CI 目标上编译必炸（E0425）。
+# 2026-11-16 修复：此前写在无条件的 [dependencies] 里，本地 Windows 能过、
+# CI Linux 必挂。
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 
 [dev-dependencies]
 # 仅供测试使用：async 测试宏、多线程运行时与延时（生产依赖不含 macros/time）
