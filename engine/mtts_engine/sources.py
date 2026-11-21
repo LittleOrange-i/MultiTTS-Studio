@@ -24,8 +24,8 @@ ProgressFn = Callable[[int, int, str], None]
 
 # 音素覆盖较均衡的中文语料（数字、多音字、常见声韵母、长句短句混合）
 # 语料设计原则（实测调优）：
-# 1. **短句优先**：IndexTTS 在 8GB 卡上单句约 4-5 分钟（自回归 mel 步数与文本长度强相关），
-#    把句子控制在 8–14 字能把单句压到 1.5–2 分钟；
+# 1. **短句优先**：自回归 mel 步数与文本长度强相关，把句子控制在 8–14 字
+#    能把单句压到数秒（GPU）/ 1-2 分钟（CPU），也降低采样跑飞的概率；
 # 2. **音素覆盖优先于语义**：微调主要学说话人的频谱与音区，不需要长句；
 # 3. 保留少量长句让模型见过连贯语调。
 CORPUS_TEXTS = [
@@ -149,6 +149,33 @@ def load_timbre_module(engine_dir, src_dir=None):
     return None
 
 
+def _mel_cap(text):
+    """按句长收紧 GPT 生成上限（mel token）。
+
+    IndexTTS-2.5 输出 ≈25 mel token/s（实测默认上限 1500 ≈ 59.9s 音频），
+    中文语速 ≈4 字/秒 → 期望 ≈6.25 token/字；取 3 倍余量 + 200 底座，封顶 1500。
+    采样跑飞的句子最多烧到 ~20s 音频，而不是把 60s 上限烧满。
+    """
+    n = max(1, len((text or "").strip()))
+    return min(1500, max(300, n * 20 + 200))
+
+
+def _dur_limit(text):
+    """产物时长哨兵：期望秒数（4 字/秒 + 1s 首尾余量）× 2.5，下限 10s。
+
+    超限即判为生成失控（复读 / 长静音），拦在语料阶段，避免垃圾音频
+    烧掉一小时之后才被下游 ASR 门（CER>0.5）兜住。
+    """
+    n = max(1, len((text or "").strip()))
+    return max(10.0, (n / 4.0 + 1.0) * 2.5)
+
+
+def _wav_seconds(path):
+    import contextlib, wave
+    with contextlib.closing(wave.open(str(path))) as w:
+        return w.getnframes() / float(w.getframerate() or 1)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", required=True)
@@ -157,12 +184,12 @@ def main():
     ap.add_argument("--src-dir", default=None)
     ap.add_argument("--engine-dir", default=None)
     ap.add_argument("--denoise", default="auto", choices=("auto", "on", "off"))
+    ap.add_argument("--beams", type=int, default=0,
+                    help=">0 强制 num_beams（父进程看门狗重启用）；0=按机器能力自动")
     a = ap.parse_args()
     if a.src_dir:
         sys.path.insert(0, a.src_dir)
     spec = json.load(open(a.spec, encoding="utf-8"))
-    from indextts.infer_v2_5 import IndexTTS2
-    cfg = os.path.join(a.model_dir, "config.yaml")
 
     # 降噪默认开启（MTTS_DENOISE=0 可关）：克隆前净化参考音频，
     # 否则背景声会进入 wav2vec2-BERT / CAMPPlus 条件，污染整批语料。
@@ -195,60 +222,175 @@ def main():
     print("[mt] timbre=%s module=%s" % ("on" if timbre_on else "off",
                                          "ok" if tm else "missing"))
 
+    out_dir = Path(spec["out_wavs"][0]).parent
+    os.makedirs(out_dir, exist_ok=True)
+    # 断点续跑标记：以「语料文本 + 参考音频内容」哈希为键——语料或参考音频变了，
+    # 旧产物一律不复用；同规格重跑（含看门狗重启）已完成且非空的句子直接跳过。
+    # 父进程按 JSON 事件记账，跳过句也会发事件，计数与进度不受影响。
+    # 扫描放在模型加载**之前**：全部完成的重跑/重启直接秒退，不白等 45-70s 冷启动。
+    import hashlib
+    ref_hash = hashlib.sha256(Path(a.ref).read_bytes()).hexdigest()[:16]
+    spec_key = hashlib.sha256(json.dumps(
+        {"texts": spec["texts"], "ref": ref_hash}, ensure_ascii=False,
+        sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    marker = out_dir / f".corpus_{spec_key}.resumed"
+    marker.touch(exist_ok=True)
+    pending = []
+    for i, (text, out) in enumerate(zip(spec["texts"], spec["out_wavs"])):
+        if Path(out).is_file() and Path(out).stat().st_size > 44:
+            print(json.dumps({"i": i, "ok": True, "skipped": True},
+                             ensure_ascii=False), flush=True)
+        else:
+            pending.append(i)
+    if not pending:
+        print("[mt] all sentences already done (resume scan), exiting without model load")
+        if clean_ref:
+            try:
+                os.remove(clean_ref)
+            except OSError:
+                pass
+        return
+
     # 不指定 device，交给 IndexTTS2 按机器实际能力自动选择（CUDA / XPU / MPS / CPU）；
     # 硬编码 device="cuda" 会在 CPU 版 torch 的环境里一构造就崩。
     # use_bf16=True 只在 GPU 分支生效，构造器在 CPU 分支会强制回退 fp32。
+    from indextts.infer_v2_5 import IndexTTS2
+    cfg = os.path.join(a.model_dir, "config.yaml")
     tts = IndexTTS2(cfg_path=cfg, model_dir=a.model_dir, use_bf16=True)
-    os.makedirs(os.path.dirname(spec["out_wavs"][0]), exist_ok=True)
-    for i, (text, out) in enumerate(zip(spec["texts"], spec["out_wavs"])):
+
+    # 设备/显存如实上报（2026-11-21 排障补的观测点）：用户分不清"没在用 GPU"
+    # 和"显存溢写导致 30-60 倍减速"，日志里必须能直接看到设备与剩余显存。
+    try:
+        import torch as _torch
+        if _torch.cuda.is_available():
+            free_b, total_b = _torch.cuda.mem_get_info()
+            print("[mt] GPU=%s | 已用 %.1fGB / 总 %.1fGB（空闲 %.1fGB）" % (
+                _torch.cuda.get_device_name(0), (total_b - free_b) / 2**30,
+                total_b / 2**30, free_b / 2**30))
+            if free_b / 2**30 < 1.5:
+                print("[mt] 警告：空闲显存不足 1.5GB，长句可能触发驱动内存溢写"
+                      "（Sysmem Fallback，速度骤降 30-60 倍）；建议关闭其它占显存的程序。")
+        else:
+            print("[mt] 未检测到可用 CUDA，IndexTTS 将在 CPU 上推理（每句约 1-3 分钟）。")
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 束搜索档位：父进程看门狗重启时用 --beams 1 强制降束；平时按机器能力自动——
+    # 低显存卡（IndexTTS2 自判 <10GB）上束 3 的 KV cache 会顶爆显存，触发驱动
+    # Sysmem Fallback（实测 2026-11-16：8GB 卡一局构建从第 31 句起劣化 3 倍，
+    # 2026-11-21 第 13 句劣化 30-60 倍）。宁可束 1 保全程流畅；语料另有 ASR 门
+    # （CER>0.5）兜底。MTTS_CORPUS_NUM_BEAMS 仍可覆盖（试听链路仍用 1 快速出声）。
+    if a.beams > 0:
+        num_beams = a.beams
+    else:
+        env_beams = os.environ.get("MTTS_CORPUS_NUM_BEAMS", "").strip()
+        if env_beams.isdigit() and int(env_beams) >= 1:
+            num_beams = int(env_beams)
+        else:
+            num_beams = 1 if getattr(tts, "low_vram", False) else 3
+    print("[mt] num_beams=%d low_vram=%s" % (num_beams,
+                                             bool(getattr(tts, "low_vram", False))))
+
+    out_dir = Path(spec["out_wavs"][0]).parent
+    os.makedirs(out_dir, exist_ok=True)
+
+    for i in pending:
+        text = spec["texts"][i]
+        out = spec["out_wavs"][i]
         # **原子写**：先写 .part，成功后 os.replace 改名 —— 进程被杀/断电不会把
         # 半截 wav 留在正式名字下（残缺语料曾一路溜进微调数据集才报错）
         # 临时名保留 .wav 扩展名：torchaudio 按扩展名识别格式，".part" 会报 Unsupported format
         tmp = out + ".part.wav"
+        ok = False
+        err = ""
         try:
-            tts.infer(spk_audio_prompt=ref, text=text, lang="zh",
-                      output_path=tmp, verbose=False,
-                      # 显式隔离情感参考：官方在 emo_audio_prompt=None 时会强制
-                      # 回退到 spk_audio_prompt 且 emo_alpha=1.0，带噪参考里的
-                      # 笑声/背景声会被情感通道全强度放大（同试听链路口径）。
-                      emo_audio_prompt=ref, emo_alpha=emo_alpha,
-                      use_random=False,
-                      # 束搜索：语料是**训练数据**，漏字/串词会直接污染音素-
-                      # 音频对齐（_corpus_asr_gate 只拦 CER>0.5 的极端坏条目，
-                      # 漏 1-2 个字的条目全放行进微调集）。此前写死
-                      # num_beams=1 用 3 倍速度换质量，对「音色贴近」目标不划算；
-                      # 可用 MTTS_CORPUS_NUM_BEAMS 覆盖（试听链路仍用 1 快速出声）。
-                      num_beams=max(1, int(os.environ.get(
-                          "MTTS_CORPUS_NUM_BEAMS", "3"))), do_sample=True,
-                      max_text_tokens_per_segment=400)
-            # 产物后处理：去直流/低频轰鸣、修削波、轻度谱门（与试听同一口径）
-            if denoise_on:
+            for attempt in range(2):
+                # 失控重试降到束 1：采样跑飞是随机事件，束 1（近贪心 +
+                # repetition_penalty=10）复跑飞概率低得多，显存也只有束 3 的 1/3
+                beams_try = 1 if attempt else num_beams
                 try:
-                    dn.denoise_wav(tmp, None, stage="output")
+                    tts.infer(spk_audio_prompt=ref, text=text, lang="zh",
+                              output_path=tmp, verbose=False,
+                              # 显式隔离情感参考：官方在 emo_audio_prompt=None 时会强制
+                              # 回退到 spk_audio_prompt 且 emo_alpha=1.0，带噪参考里的
+                              # 笑声/背景声会被情感通道全强度放大（同试听链路口径）。
+                              emo_audio_prompt=ref, emo_alpha=emo_alpha,
+                              use_random=False,
+                              # 束搜索：语料是**训练数据**，漏字/串词会直接污染音素-
+                              # 音频对齐（_corpus_asr_gate 只拦 CER>0.5 的极端坏条目，
+                              # 漏 1-2 个字的条目全放行进微调集）。档位推导见上方注释。
+                              num_beams=beams_try, do_sample=True,
+                              max_text_tokens_per_segment=400,
+                              # **生成上限按句长收紧**（2026-11-21 卡死修复）：默认
+                              # 1500 token ≈ 60s 音频，16 字短句采样跑飞会烧满上限，
+                              # 8GB 卡上顶爆显存触发驱动 Sysmem Fallback（界面表现
+                              # 为"卡死"，实测一句烧掉 62 分钟）。
+                              max_mel_tokens=_mel_cap(text))
                 except Exception as e:  # noqa: BLE001
-                    print("[mt] denoise output failed (raw wav kept): %s" % e)
-            # 音色对齐：以净化后的参考音频为目标做零相位限幅 EQ，
-            # 让整批语料的厚度/明亮度/共振特征与参考一致（不改变基频与时长）。
-            if timbre_on:
+                    err = str(e)
+                    break
+                # **时长哨兵**：产物超过期望时长 2.5 倍（≥10s 下限）判为失控
+                #（2026-11-21 实测：16 字句产出 59.9s 音频、其中 20s 纯静音）
+                dur = _wav_seconds(tmp)
+                lim = _dur_limit(text)
+                if dur <= lim:
+                    ok = True
+                    break
+                err = "生成时长 %.1fs 超限 %.1fs（疑似采样失控）" % (dur, lim)
+                print("[mt] 第 %d 句疑似生成失控（%d 字 -> %.1fs > %.1fs 限），%s" % (
+                    i + 1, len(text), dur, lim,
+                    "改用 num_beams=1 重试" if attempt == 0 else "放弃本句"))
                 try:
-                    tm.match_file(tmp, ref)
-                except Exception as e:  # noqa: BLE001
-                    print("[mt] timbre EQ failed (raw wav kept): %s" % e)
-            # EQ 后收尾：再查一遍残余气声并重新对齐段电平（静态 EQ 会拉开段间电平）
-            if denoise_on and dn is not None:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            if ok:
+                # 产物后处理：去直流/低频轰鸣、修削波、轻度谱门（与试听同一口径）
+                if denoise_on:
+                    try:
+                        dn.denoise_wav(tmp, None, stage="output")
+                    except Exception as e:  # noqa: BLE001
+                        print("[mt] denoise output failed (raw wav kept): %s" % e)
+                # 音色对齐：以净化后的参考音频为目标做零相位限幅 EQ，
+                # 让整批语料的厚度/明亮度/共振特征与参考一致（不改变基频与时长）。
+                if timbre_on:
+                    try:
+                        tm.match_file(tmp, ref)
+                    except Exception as e:  # noqa: BLE001
+                        print("[mt] timbre EQ failed (raw wav kept): %s" % e)
+                # EQ 后收尾：再查一遍残余气声并重新对齐段电平（静态 EQ 会拉开段间电平）
+                if denoise_on and dn is not None:
+                    try:
+                        dn.post_clean_wav(tmp)
+                    except Exception as e:  # noqa: BLE001
+                        print("[mt] post clean failed (kept EQ result): %s" % e)
+                os.replace(tmp, out)
+                print(json.dumps({"i": i, "ok": True}, ensure_ascii=False), flush=True)
+            else:
                 try:
-                    dn.post_clean_wav(tmp)
-                except Exception as e:  # noqa: BLE001
-                    print("[mt] post clean failed (kept EQ result): %s" % e)
-            os.replace(tmp, out)
-            print(json.dumps({"i": i, "ok": True}, ensure_ascii=False), flush=True)
-        except Exception as e:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except OSError:
+                    pass
+                print(json.dumps({"i": i, "ok": False, "error": err},
+                                 ensure_ascii=False), flush=True)
+        except Exception as e:  # noqa: BLE001
             try:
                 if os.path.exists(tmp):
                     os.remove(tmp)
             except OSError:
                 pass
-            print(json.dumps({"i": i, "ok": False, "error": str(e)}, ensure_ascii=False), flush=True)
+            print(json.dumps({"i": i, "ok": False, "error": str(e)},
+                             ensure_ascii=False), flush=True)
+        finally:
+            # 每句回收缓存显存：束搜索的 KV/激活碎片不清理会在 8GB 卡上累积，
+            # 触发驱动内存溢写（实测 2026-11-16 构建第 31 句起速度劣化 3 倍）
+            try:
+                import torch as _torch2
+                if _torch2.cuda.is_available():
+                    _torch2.cuda.empty_cache()
+            except Exception:  # noqa: BLE001
+                pass
     if clean_ref:
         try:
             os.remove(clean_ref)
@@ -489,80 +631,151 @@ class IndexTtsSource(CorpusSource):
         out_wavs = [str(root / f"index-{i:04d}.wav") for i in range(len(texts))]
         spec = root / "corpus_spec.json"
         spec.write_text(json.dumps({"texts": texts, "out_wavs": out_wavs}, ensure_ascii=False), encoding="utf-8")
-        cmd = [str(self.python), str(script), "--model-dir", str(self.model_dir),
-               "--ref", str(ref_audio), "--spec", str(spec)]
-        if self.src_dir:
-            cmd += ["--src-dir", str(self.src_dir)]
         # 降噪模块在仓库 engine/mtts_engine/denoise.py；把 engine/ 目录交给脚本
         # 按文件路径加载，避免依赖 mtts_engine 包内的其它模块。
         engine_dir = Path(__file__).resolve().parents[1]
-        if (engine_dir / "mtts_engine" / "denoise.py").is_file():
-            cmd += ["--engine-dir", str(engine_dir)]
+        has_denoise = (engine_dir / "mtts_engine" / "denoise.py").is_file()
         env = dict(os.environ)
         if self.src_dir:
             env["PYTHONPATH"] = str(self.src_dir) + os.pathsep + env.get("PYTHONPATH", "")
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True, encoding="utf-8", errors="replace", env=env,
-                             creationflags=creationflags)
+
+        def launch(force_beams: int) -> subprocess.Popen:
+            cmd = [str(self.python), str(script), "--model-dir", str(self.model_dir),
+                   "--ref", str(ref_audio), "--spec", str(spec)]
+            if self.src_dir:
+                cmd += ["--src-dir", str(self.src_dir)]
+            if has_denoise:
+                cmd += ["--engine-dir", str(engine_dir)]
+            if force_beams > 0:
+                cmd += ["--beams", str(force_beams)]
+            return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, encoding="utf-8", errors="replace", env=env,
+                                    creationflags=creationflags)
+
+        # 看门狗（2026-11-21 卡死修复）：单句超过预算即杀掉子进程重启续跑。
+        # 触发场景：8GB 卡显存溢写后单句实测 62 分钟（正常 4-5 秒）——脚本侧的
+        # 生成上限/时长哨兵已把概率压到很低，这里是最后一道兜底，把"无限卡死"
+        # 变成"重启续跑"（脚本按 spec 哈希跳过已完成句子，重启代价 ≈ 冷启动 45s）。
+        try:
+            sentence_timeout = max(5.0, float(os.environ.get(
+                "MTTS_SENTENCE_TIMEOUT_S", "900")))
+        except ValueError:
+            sentence_timeout = 900.0
+        import threading as _threading
 
         total = max(1, len(texts))
-        produced: list[str] = []
+        produced: dict[int, str] = {}
         failures = 0
-        cur_idx = 0       # 正在合成的句子下标（0 基）
-        cur_pct = 0       # 当前句的 tqdm 百分比（0~100）
-        assert p.stdout is not None
+        wd_state = {"cur_started": 0.0, "cur_idx": 0, "killed": False}
+        wd_stop = _threading.Event()
 
-        # 批量子进程把 tqdm 进度条（stderr）合并进了 stdout，且 tqdm 用 **\r** 分帧
-        # （只在句末补 \n）——按行迭代会让整句的帧黏成一条巨行、进度失去实时性。
-        # 这里按 \r / \n 双分隔符逐帧读取：JSON 行照旧解析，tqdm 帧实时折算成
-        # 「整体进度 =（已完成句数 + 本句百分比）/ 总句数」。
-        buf = ""
-        while True:
-            ch = p.stdout.read(1)
-            if not ch:
-                break
-            if ch not in "\r\n":
-                buf += ch
-                continue
-            line = buf.strip()
-            buf = ""
-            if not line:
-                continue
-            if line.startswith("{"):
-                try:
-                    ev = json.loads(line)
-                except Exception:
+        def watchdog(proc: subprocess.Popen) -> None:
+            while not wd_stop.wait(5.0):
+                if wd_state["killed"]:
                     continue
-                i = int(ev.get("i", cur_idx))
-                cur_idx = i + 1
-                cur_pct = 0
-                if ev.get("ok"):
-                    produced.append(out_wavs[i])
-                    progress_fn(len(produced), total,
-                                f"语料合成 {len(produced)}/{total} 句 · 失败 {failures}")
+                if time.monotonic() - wd_state["cur_started"] > sentence_timeout:
+                    wd_state["killed"] = True
+                    log("warn", f"语料合成看门狗：第 {wd_state['cur_idx'] + 1} 句超过 "
+                                f"{sentence_timeout:.0f}s 无进展（疑似显存溢写或生成失控），"
+                                f"终止子进程并将剩余句子降束续跑…")
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    return
+
+        restarts = 0
+        killed = False
+        while True:
+            force_beams = 1 if restarts > 0 else 0
+            if restarts:
+                log("info", f"语料合成续跑（第 {restarts + 1} 次启动，已完成的 "
+                            f"{len(produced)} 句将跳过，剩余句子改用束 1）…")
+            p = launch(force_beams)
+            wd_state.update({"cur_started": time.monotonic(), "cur_idx": 0,
+                             "killed": False})
+            wd = _threading.Thread(target=watchdog, args=(p,), daemon=True)
+            wd.start()
+            cur_idx = 0       # 正在合成的句子下标（0 基）
+            cur_pct = 0       # 当前句的 tqdm 百分比（0~100）
+            failures = 0      # 每次启动独立计数（失败句会在续跑时重试，以末次为准）
+            assert p.stdout is not None
+
+            # 批量子进程把 tqdm 进度条（stderr）合并进了 stdout，且 tqdm 用 **\r** 分帧
+            # （只在句末补 \n）——按行迭代会让整句的帧黏成一条巨行、进度失去实时性。
+            # 这里按 \r / \n 双分隔符逐帧读取：JSON 行照旧解析，tqdm 帧实时折算成
+            # 「整体进度 =（已完成句数 + 本句百分比）/ 总句数」。
+            buf = ""
+            while True:
+                ch = p.stdout.read(1)
+                if not ch:
+                    break
+                if ch not in "\r\n":
+                    buf += ch
+                    continue
+                line = buf.strip()
+                buf = ""
+                if not line:
+                    continue
+                if line.startswith("{"):
+                    try:
+                        ev = json.loads(line)
+                    except Exception:
+                        continue
+                    i = int(ev.get("i", cur_idx))
+                    cur_idx = i + 1
+                    cur_pct = 0
+                    wd_state["cur_idx"] = cur_idx
+                    wd_state["cur_started"] = time.monotonic()
+                    if ev.get("ok"):
+                        produced[i] = out_wavs[i]
+                        progress_fn(len(produced), total,
+                                    f"语料合成 {len(produced)}/{total} 句 · 失败 {failures}")
+                    else:
+                        failures += 1
+                        log("warn", f"IndexTTS 第 {i + 1} 句失败：{str(ev.get('error'))[:160]}")
+                        progress_fn(len(produced), total,
+                                    f"语料合成 {len(produced)}/{total} 句 · 第 {i + 1} 句失败")
                 else:
-                    failures += 1
-                    log("warn", f"IndexTTS 第 {i + 1} 句失败：{str(ev.get('error'))[:160]}")
-                    progress_fn(len(produced), total,
-                                f"语料合成 {len(produced)}/{total} 句 · 第 {i + 1} 句失败")
-            else:
-                # tqdm 帧：取帧内最后一个百分比（句末整行可能黏多帧）
-                import re as _re
-                matches = _re.findall(r"(\d{1,3})%\|", line)
-                if matches:
-                    cur_pct = int(matches[-1])
-                    overall = 100.0 * (len(produced) + cur_pct / 100.0) / total
-                    progress_fn(len(produced), total,
-                                f"语料合成 第 {cur_idx + 1}/{total} 句 · 本句 {cur_pct}%",
-                                percent=overall)
-        p.wait()
+                    # tqdm 帧：取帧内最后一个百分比（句末整行可能黏多帧）
+                    import re as _re
+                    matches = _re.findall(r"(\d{1,3})%\|", line)
+                    if matches:
+                        cur_pct = int(matches[-1])
+                        overall = 100.0 * (len(produced) + cur_pct / 100.0) / total
+                        progress_fn(len(produced), total,
+                                    f"语料合成 第 {cur_idx + 1}/{total} 句 · 本句 {cur_pct}%",
+                                    percent=overall)
+                    elif line.startswith("[mt]") or line.startswith(">>"):
+                        # IndexTTS 的关键运行时输出（设备/显存/Low-VRAM/失控重试）
+                        # 此前被静默丢弃——排障时（如 2026-11-21 卡死）这些是唯一线索
+                        if line.startswith("[mt]"):
+                            wd_state["cur_started"] = time.monotonic()
+                        log("info", line[:200])
+            wd_stop.set()
+            wd.join(timeout=2.0)
+            wd_stop.clear()
+            p.wait()
+            killed = wd_state["killed"]
+            if killed and restarts < 2:
+                restarts += 1
+                continue
+            break
+
+        if killed:
+            raise RuntimeError(
+                f"IndexTTS 批量合成反复停滞，看门狗已重启 {restarts} 次仍无进展"
+                f"（多为显存不足触发驱动内存溢写：请关闭其它占显存的程序，或减少后台负载后重试）")
         if p.returncode != 0:
             raise RuntimeError(f"IndexTTS 批量合成退出码 {p.returncode}")
         # 产物校验：只有**存在且非空**的 wav 才算数（防残缺文件溜进数据集）
-        valid = [w for w in produced if Path(w).is_file() and Path(w).stat().st_size > 44]
-        if len(valid) != len(produced):
-            log("warn", f"IndexTTS 有 {len(produced) - len(valid)} 个产物文件缺失/为空，已剔除")
+        produced_list = [out_wavs[i] for i in sorted(produced)]
+        valid = [w for w in produced_list if Path(w).is_file() and Path(w).stat().st_size > 44]
+        if len(valid) != len(produced_list):
+            log("warn", f"IndexTTS 有 {len(produced_list) - len(valid)} 个产物文件缺失/为空，已剔除")
+        if failures:
+            log("warn", f"IndexTTS 语料有 {failures} 句合成失败/失控被放弃（不影响其余句子）")
         self._last_pairs = [(w, texts[int(Path(w).stem.split("-")[-1])] if texts else "")
                             for w in valid if Path(w).stem.split("-")[-1].isdigit()]
         return valid
