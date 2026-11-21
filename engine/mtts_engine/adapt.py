@@ -279,23 +279,58 @@ def verify_model(model_path: str | Path, frontend: TextFrontend, encoder: Speake
                  target_f0: float = 0.0) -> dict:
     """用**交付态** model.onnx（已烘焙）独立复验，杜绝"优化时用动态表、交付时对不上"。
 
+    2026-11-21 复核轮（P2-2）：相似度终审不再建立在单句上 —— 单句长期平均谱
+    受文本内容影响明显，finetune 探针的同源原则（单句 F0 方差 1.49~3.75 半音，
+    见 finetune.py）对声纹同样成立。改为全部校准句逐句合成、各算余弦后取
+    **中位数**再换算 z；f0/rms 同口径取中位数。个别句子未产出有效音频
+    （静音/截断）不参与统计，全部失败时如实返回 loadable=False 交由调用方拦截。
+
     除余弦外还报告：校准 z 分数、百分位、生成音频的 F0 与音区差距 ——
     避免再用一个没有区分度的余弦冒充"匹配成功"。
     """
     s = VitsModel(model_path)
-    ids = frontend(CALIB_SENTENCES[0])
-    wav = s.synth(ids, sid, noise_scale=0.0, noise_scale_w=0.0)
-    emb = encoder.embed(wav, s.sample_rate, model_sr=s.sample_rate)
-    cos = _cos(emb, target)
-    f0 = f0_median(wav, s.sample_rate)
+    # ── 多句取中位（2026-11-21 复核轮，P2-2）────────────────────────────
+    # 全部校准句逐句合成，余弦/F0/RMS 各取中位数，压掉单句方差。
+    coss: list[float] = []
+    f0s: list[float] = []
+    rmss: list[float] = []
+    lens: list[int] = []
+    for text in CALIB_SENTENCES:
+        wav = s.synth(frontend(text), sid, noise_scale=0.0, noise_scale_w=0.0)
+        if wav.size < sample_rate * 0.2:
+            continue  # 该句没合成出有效音频（静音/截断），不参与统计
+        emb = encoder.embed(wav, s.sample_rate, model_sr=s.sample_rate)
+        coss.append(_cos(emb, target))
+        f = f0_median(wav, s.sample_rate)
+        if f > 0:
+            f0s.append(f)
+        rmss.append(float(np.sqrt((wav * wav).mean())))
+        lens.append(int(wav.size))
+    if not coss:
+        # 全部校准句都没产出有效音频：rms=0 + loadable=False，
+        # build.run_build 会以「交付态模型无法合成有效语音」拦截
+        return {
+            "n_speakers": s.n_speakers,
+            "sample_rate": s.sample_rate,
+            "cosine": 0.0,
+            "waveform_len": 0,
+            "rms": 0.0,
+            "f0": 0.0,
+            "loadable": False,
+        }
+    cos = float(np.median(coss))
+    f0 = float(np.median(f0s)) if f0s else 0.0
     out = {
         "n_speakers": s.n_speakers,
         "sample_rate": s.sample_rate,
-        "cosine": round(float(cos), 4),
-        "waveform_len": int(wav.size),
-        "rms": round(float(np.sqrt((wav * wav).mean())), 5),
+        "cosine": round(cos, 4),
+        "waveform_len": int(lens[0]),
+        "rms": round(float(np.median(rmss)), 5),
         "f0": round(float(f0), 1),
-        "loadable": bool(wav.size > sample_rate * 0.2),
+        "loadable": True,
+        # 逐句余弦与参与统计的句数：交付 z 的方差证据，排障时可直接看
+        "sentences": len(coss),
+        "cosine_all": [round(c, 4) for c in coss],
     }
     if calibration is not None:
         out["z"] = round(calibration.z(cos), 3)

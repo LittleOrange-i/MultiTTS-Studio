@@ -354,7 +354,9 @@ def prepare_dataset(
     base_model_dir: str | Path,
     *,
     model_sr: int = 8000,
-    min_s: float = 1.0,
+    # 1.2s 起步（2026-11-21 复核轮，原 1.0）：VITS 训练切片需要 ≥ segment_size
+    # 帧（8192/hop256 = 32 帧 ≈ 1.12s @8kHz），理由见下方 docstring。
+    min_s: float = 1.2,
     max_s: float = 11.0,
     vad: bool = True,
     frontend: TextFrontend | None = None,
@@ -372,8 +374,15 @@ def prepare_dataset(
     电平取全部段的 RMS 中位数，把每段线性缩放到同一电平。IndexTTS 分段电平
     实测可差 7.7 dB，且分段响度对齐挂在降噪开关下（可关）；mel 重建损失对
     绝对电平敏感，条间电平漂移会直接进 loss。取中位数（而非固定目标）只消除
-    条间差异、不改变整体电平感，对交付态电平门槛（±4 倍带宽）无影响。
+    条间差异、不改变整体电平感，对交付态电平门槛（±3 倍带宽，2026-11-21
+    从 ±4 收紧）无影响。
     线性增益不改 F0，音区统计不受影响。
+
+    `min_s` 默认 1.2（2026-11-21 复核轮，原 1.0）：训练切片要求 ≥ segment_size
+    帧（8192/hop256 = 32 帧 ≈ 1.12s @8kHz）。1.0~1.12s 的条目会让
+    `commons.rand_slice_segments` 的 `ids_str_max = 帧数 − 32 + 1 ≤ 0`，
+    `torch.rand × 负数` 转 long 得到负起始帧，切片回绕产生无意义梯度；
+    1.2s 在 8k / 16k 底模下都留足裕量。
     """
     from .audio_io import decode, energy_vad, resample
     from .audio_io import save_wav

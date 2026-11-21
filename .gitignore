@@ -52,6 +52,8 @@ analysis/star_files/
 # WorkBuddy 会话本地数据（含记忆与运行时状态）
 .workbuddy/
 analysis/__pycache__/
+# 引擎本地缓存（build_bank 按底模哈希自动重建，2026-11-21 复核轮清出仓库）
+engine/bank*.npy
 *.pyc
 .DS_Store
 Thumbs.db

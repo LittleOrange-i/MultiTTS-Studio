@@ -123,13 +123,25 @@ def cmd_synth(args) -> None:
         p["noise_scale_w"] = float(spec["noise_scale_w"])
     if spec.get("length_scale") is not None:
         p["length_scale"] = float(spec["length_scale"])
-    wav = model.synth(ids, int(spec.get("sid", 0)),
+    # sid 与交付标定参数同源（2026-11-21 复核轮，P3-2）：显式传入以调用方为准
+    # （0 也是合法 sid，不能用 truthiness 判断）；未传入时读交付态 metadata 的
+    # mtts_speaker_id —— 与 packager.rs::resolve_speaker_params 同源，避免脚本/
+    # 未来功能忘传 sid 时试听到底模第 0 号音色、误判「音色不一致」。
+    sid_spec = spec.get("sid")
+    if sid_spec is None:
+        try:
+            sid = int(float(model.meta.get("mtts_speaker_id", "")))
+        except (TypeError, ValueError):
+            sid = 0
+    else:
+        sid = int(sid_spec)
+    wav = model.synth(ids, sid,
                       noise_scale=p["noise_scale"],
                       noise_scale_w=p["noise_scale_w"],
                       length_scale=p["length_scale"])
     out = save_wav(spec["out"], wav, model.sample_rate)
     done(out=out, sample_rate=model.sample_rate, samples=int(wav.size),
-         n_speakers=model.n_speakers, synth_params=p)
+         n_speakers=model.n_speakers, synth_params=p, sid=sid)
 
 
 def main(argv=None) -> int:

@@ -397,7 +397,7 @@ def _intelligibility_probe(model: VitsModel, frontend: TextFrontend,
     转写回来与源文本比对 —— 拦「音区对上了但发音糊掉/说不出字」的坏模型。
 
     - 阈值**按底模本底校准**（2026-11-21 P2-2）：先用底模（`baseline_model`，
-      同带宽同文本）合成同批句子测 ASR 基线 CER，阻断线 = min(0.8, max(0.5,
+      同带宽同文本）合成同批句子测 ASR 基线 CER，阻断线 = min(0.8, max(0.35,
       基线 + 0.25))、告警线 = min(阻断线, max(0.3, 基线 + 0.15))。旧实现写死
       0.5/0.8：0.5~0.8 的宽告警带正好可能放进"发音糊但没到完全不可辨"的坏
       模型；本底校准后，正常底模基线（实测约 0.05~0.15）会把阻断线收紧到
@@ -437,7 +437,11 @@ def _intelligibility_probe(model: VitsModel, frontend: TextFrontend,
             base_cers.append(_cer(_norm_zh(bhyp), ref))
         if base_cers:
             baseline_cer = float(np.median(base_cers))
-    block = 0.8 if baseline_cer is None else min(0.8, max(0.5, baseline_cer + 0.25))
+    # 阻断线下限 0.35（2026-11-21 复核轮修正）：首版下限误取 0.5，健康底模
+    # 基线（0.05~0.25）经 max(0.5, 基线+0.25) 恒等于 0.5 —— “按本底收紧阻断
+    # 线”从未生效、与旧固定值完全相同。0.35 让基线 0.05~0.15 的阻断线落到
+    # 0.35~0.40（真正收紧），0.35 兜底仍防基线测量噪声误杀。
+    block = 0.8 if baseline_cer is None else min(0.8, max(0.35, baseline_cer + 0.25))
     warn_at = 0.5 if baseline_cer is None else min(block, max(0.3, baseline_cer + 0.15))
 
     for text in texts:
@@ -808,9 +812,14 @@ def run_build(spec: dict) -> dict:
                 fv = f0_median(wv, vf.sample_rate)
                 if fv > 0:
                     model_f0s.append(fv)
-            # 采样步长可能跳过新说话人位 —— 底模范围语义应含它
-            if gen_f0 > 0 and gen_f0 not in model_f0s:
-                model_f0s.append(gen_f0)
+            # ⚠️ 不把 gen_f0（新说话人自身）并入 model_f0s（2026-11-21 复核轮
+            # 修正，撤销首版“底模范围语义应含它”的注释）：该集合语义是底模/
+            # 旧说话人的 F0 能力范围，供 pitch_report 的 in_range 判定与
+            # calibrate_synth_params 的中位数（ns=0.8 的 +100Hz 门）使用。
+            # 混入本次合成结果会让 in_range 变成循环论证（模型产出什么范围就
+            # 含什么）、中位数被新说话人拉偏。gen_f0 已单独作为 pitch_report
+            # 的第二参数传入；各裁定分支实测不受影响（不可达时 target 必在
+            # 范围外，两种口径同判）。
             return exp, gen_f0, model_f0s
 
         speaker_id = ft["new_sid"]
