@@ -1022,11 +1022,17 @@ fn install_pytorch(
         }
         // CPU / macOS（MPS 后端走 CPU 构建）/ Linux：uv 从镜像装（带版本 pin）；
         // 若用户已离线导入轮子，上方 locally_ready_wheels 已拦截。
+        // 提示按平台区分（2026-11-21 设备适配）：Apple Silicon 实际走 MPS 加速，
+        // "未检测到 NVIDIA 显卡" 的措辞对 Mac 用户是误导。
         TorchVariant::CpuWindows | TorchVariant::MacosArm64 | TorchVariant::CpuLinux => {
+            let msg = if variant == TorchVariant::MacosArm64 {
+                "Apple Silicon：安装 PyTorch（推理走内置 MPS/CPU 后端，无需 NVIDIA 显卡）…"
+            } else {
+                "未检测到可用的 NVIDIA 显卡：安装 CPU 版 PyTorch（推理会明显较慢）…"
+            };
             let _ = on_event.send(RuntimeEvent::Stage {
                 stage: "torch".into(),
-                message: "未检测到可用的 NVIDIA 显卡：安装 CPU 版 PyTorch（推理会明显较慢）…"
-                    .into(),
+                message: msg.into(),
             });
             let mut args: Vec<&str> = vec!["pip", "install", "--python", python_arg];
             args.extend_from_slice(TORCH_PIN);
@@ -2196,30 +2202,24 @@ fn setup_env(
     Ok(())
 }
 
-/// 是否检测到 NVIDIA 显卡（决定装 CUDA 版还是 CPU 版 PyTorch）
+/// 是否检测到 NVIDIA 显卡（决定装 CUDA 版还是 CPU 版 PyTorch）。
+///
+/// 2026-11-21 修复：原先这里只裸调 PATH 上的 `nvidia-smi`，nvidia-smi 不在
+/// PATH（Windows 默认装在 System32/NVSMI 目录）的 N 卡机器会被误判为无卡，
+/// **静默装成 CPU 版 torch**。现在统一委托 `hardware.rs` 的三级降级检测
+/// （nvidia-smi 多路径 → 注册表 → DXGI），与硬件页结论同源。
 fn has_nvidia_gpu() -> bool {
-    let mut cmd = Command::new("nvidia-smi");
-    cmd.arg("-L");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd.stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    crate::hardware::has_nvidia_gpu()
 }
 
-/// GPU 检测结果按进程缓存：`status()` 会被 UI 反复调用，别每次都 spawn nvidia-smi。
+/// GPU 检测结果按进程缓存：`status()` 会被 UI 反复调用，别每次都做全套探测。
 /// GPU 是否存在在应用生命周期内不会变化，缓存是安全的。
 fn has_nvidia_gpu_cached() -> bool {
     static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHE.get_or_init(has_nvidia_gpu)
 }
 
-/// 本机 NVIDIA 显存（GB，第一块卡）；无 N 卡或检测失败返回 None。进程内缓存。
+/// 本机 NVIDIA 显存（GB，取最大的一块卡）；无 N 卡或检测失败返回 None。进程内缓存。
 ///
 /// 供 HTTP 型模型（GSV / Breeze）的适配器做**分档建议**用 —— 它们的推理跑在
 /// 用户自己启动的服务里，工作台代码够不着运行参数，但可以按显存告诉用户
@@ -2231,24 +2231,7 @@ pub fn nvidia_vram_gb_cached() -> Option<f64> {
     if let Some(v) = CACHE.get() {
         return Some(*v);
     }
-    let mut cmd = Command::new("nvidia-smi");
-    cmd.args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    // 多卡时取显存最大者，避免读到非推理卡/核显所在的首行。
-    let mib = text
-        .lines()
-        .filter_map(|l| l.trim().parse::<u64>().ok())
-        .max()?;
+    let mib = crate::hardware::nvidia_max_vram_mb()?;
     if mib == 0 {
         return None;
     }

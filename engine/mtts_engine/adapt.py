@@ -83,11 +83,17 @@ def build_bank(model: VitsModel, frontend: TextFrontend, encoder: SpeakerEncoder
     n = model.n_speakers
     W = np.zeros((n, encoder.dim), np.float32)
     t0 = time.time()
+    # n 是**底模内置**的说话人槽位数（AISHELL3 底模为 174；微调新增的第 175 个
+    # 说话人在导出时才烘焙进去，不在本库里）。这个数字只由底模决定，与本次
+    # 音色、语料无关，也不是写死的常量 —— 换底模（如 16kHz 备选）会自动变化。
+    # 用途仅限本地构建期的声纹校准/检索（z 分数分布 + 最相似 sid 热启动），
+    # 不进离线包，因此它的大小不会影响包内容或包体积。
+    log("info", f"底模内置说话人数：{n}（声纹库将逐个采样这 {n} 个音色）")
     for sid in range(n):
         wav = model.synth(ids, sid, noise_scale=0.0, noise_scale_w=0.0)
         W[sid] = encoder.embed(wav, model.sample_rate, model_sr=model.sample_rate)
         if sid % 10 == 0 or sid == n - 1:
-            progress(sid + 1, n, f"正在建立底模声纹库 {sid + 1}/{n}")
+            progress(sid + 1, n, f"正在建立底模声纹库 {sid + 1}/{n}（底模内置说话人）")
     np.savez_compressed(cache, W=W, ids=np.asarray(ids, np.int64))
     log("info", f"声纹库建立完成：{n} 个说话人，耗时 {time.time()-t0:.1f}s")
     return W, ids, {"cached": False, "cache": str(cache), "seconds": round(time.time() - t0, 1)}

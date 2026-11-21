@@ -61,6 +61,27 @@ pub struct HardwareInfo {
     pub os_version: String,
 }
 
+/// 是否检测到 NVIDIA 独显（runtime 据此决定装 cu128 还是 CPU 版 torch）。
+///
+/// 2026-11-21 修复：runtime.rs 原先裸调 PATH 上的 `nvidia-smi`，nvidia-smi
+/// 装了但不在 PATH 的 N 卡机器会被误判为"无 N 卡"→ **静默装成 CPU 版
+/// torch**（显卡闲置、慢数倍，UI 还提示"未检测到 NVIDIA 显卡"）。
+/// 现在统一走本模块的三级降级（nvidia-smi 多路径 → 注册表 → DXGI），
+/// 与硬件页结论同源，杜绝两套检测互相矛盾。
+pub fn has_nvidia_gpu() -> bool {
+    detect_gpus().iter().any(|g| g.vendor == "nvidia" && g.is_accelerator)
+}
+
+/// NVIDIA 独显的最大显存（MB）；无 N 卡返回 None。
+/// 多卡取最大者，避免读到非推理卡/核显所在的首行。
+pub fn nvidia_max_vram_mb() -> Option<u64> {
+    detect_gpus()
+        .iter()
+        .filter(|g| g.vendor == "nvidia" && g.is_accelerator)
+        .filter_map(|g| g.vram_total_mb)
+        .max()
+}
+
 /// 查询 GPU：三级降级 + 结果合并。
 ///
 /// 关键现实：注册表能拿到显卡名，但对核显（Intel/AMD 集显）**无专用显存字段**；

@@ -528,6 +528,9 @@ def finetune(
     expected_n_speakers: int | None = None,
     expected_sample_rate: int | None = None,
     expected_add_blank: bool | None = None,
+    intel_probe_ids: list[list[int]] | None = None,
+    intel_refs: list[str] | None = None,
+    asr_data_dir: str | Path | None = None,
 ) -> dict:
     """在 G_AISHELL.pth 上微调，新增第 `new_sid` 个说话人。
 
@@ -545,6 +548,13 @@ def finetune(
     在音区达标的轮次里选重建损失最小者，避免只按单句 F0 择优选中"音区恰好对、
     整体不像"的轮次。无音区目标（target_f0<=0）时退化为纯 val 择优 ——
     此前该场景 best 机制完全失效（固定轮数盲跑）。
+
+    `intel_probe_ids` / `intel_refs` / `asr_data_dir`（2026-11-21 失败成本修复）：
+    训练中**可懂度探针**——音区探针只保证"音高对上"，拦不住"发音糊掉"
+    （历史上两次坏模型都训满全场才在交付态回验暴雷：11-16 36 轮后 CER 0.95、
+    11-21 113 轮后 CER 0.79，各浪费数十分钟）。ASR 就绪时在音区探针的同批
+    轮次上合成探针句 → ASR 转写 → CER，连续无改善且高企即提前抛错。
+    ASR 未就绪 → 探针自动跳过（与交付态回验同一降级策略）。
     """
     vendor = Path(vendor_dir)
     _import_vendor(vendor)
@@ -560,7 +570,17 @@ def finetune(
 
     dev = device
     if device == "auto":
+        # 自动设备选择（2026-11-21 设备适配）：auto 只在 cuda/cpu 间选择 ——
+        # Apple Silicon（MPS）上**训练**相关的算子支持未经本项目实测，
+        # 静默切 MPS 可能中途崩在某个算子上；Mac 用户可显式传 device="mps"
+        # 自行尝试（推理类模块已启用 MPS），auto 保持保守的 CPU 兜底。
+        # 提示只在 auto 分支发：显式 device="cpu" 是用户自己的选择
         dev = "cuda" if torch.cuda.is_available() else "cpu"
+        _mps_ok = (getattr(torch.backends, "mps", None) is not None
+                   and torch.backends.mps.is_available())
+        if dev == "cpu" and _mps_ok:
+            log("info", "检测到 Apple Silicon MPS：微调训练暂未在 MPS 上验证，"
+                        "auto 落到 CPU（结果正确但较慢）；可显式指定 device=mps 尝试加速")
     log("info", f"微调设备：{dev}")
     # 硬件快照：显存不足/被其他进程占用会直接表现为 OOM 或被迫小 batch，
     # 事后排障必须能看到当时的真实值（否则只能看结果猜）。
@@ -892,6 +912,104 @@ def finetune(
             if was_training:
                 net_g.train()
 
+    # ── 训练中可懂度探针（2026-11-21 失败成本修复）─────────────────
+    # 音区探针只保证"音高对上"，拦不住"发音糊掉/说不出字"。历史上两次坏
+    # 模型都训满全场才在交付态回验暴雷（11-16：36 轮后 CER 0.95；11-21：
+    # 113 轮后 CER 0.79），各浪费数十分钟。这里在音区探针的同批轮次上，
+    # 用当前权重合成探针句 → ASR 转写 → CER：连续两次无改善且高企即
+    # **提前抛错**，把失败成本从"整场训练"压到前半场。
+    # 阈值刻意远宽于交付态（0.75/两次 vs 交付 ~0.35-0.4）：torch 域与 ONNX
+    # 交付态存在系统性偏差（见 build.py 交付态闭环注释），这里只拦"彻底
+    # 学废"，精判仍交给交付态回验。阈值可用环境变量覆盖（误杀时放宽）。
+    def _env_float(name: str, default: float) -> float:
+        try:
+            v = float(os.environ.get(name, ""))
+            return v if v > 0 else default
+        except ValueError:
+            return default
+
+    _INTEL_STUCK_CER = _env_float("MTTS_INTEL_STUCK_CER", 0.75)
+    _INTEL_MIN_DELTA = _env_float("MTTS_INTEL_MIN_DELTA", 0.05)
+    _INTEL_HOPELESS_CER = _env_float("MTTS_INTEL_HOPELESS_CER", 0.85)
+    _intel_rec = None
+    if intel_probe_ids and intel_refs:
+        from . import asr as _asr_mod
+        _intel_rec = _asr_mod.try_load(asr_data_dir)
+        if _intel_rec is None:
+            log("info", "ASR 未就绪：跳过训练中可懂度探针（交付态回验仍会兜底，"
+                        "建议在引擎中心下载「语音识别」模型以便提前止损）")
+    _intel_batches = [(torch.LongTensor([ids]), torch.LongTensor([len(ids)]))
+                      for ids in intel_probe_ids or []]
+
+    @torch.no_grad()
+    def _intel_cer() -> float | None:
+        """按探针口径（确定性采样）合成 → 16k 重采样 → ASR → CER 中位数。"""
+        if _intel_rec is None or not _intel_batches:
+            return None
+        was_training = net_g.training
+        net_g.eval()
+        try:
+            from .audio_io import resample as _resample
+            from .util import cer as _cer_fn, norm_zh as _norm_fn
+            from . import asr as _asr_mod
+            cers = []
+            for (x, xl), ref in zip(_intel_batches, intel_refs or []):
+                out = net_g.infer(x.to(dev), xl.to(dev),
+                                  sid=_probe_sid.to(dev),
+                                  noise_scale=0.0, length_scale=1.0, noise_scale_w=0.0)
+                o = out[0] if isinstance(out, tuple) else out
+                wav = o.squeeze(0).cpu().numpy()
+                if wav.size == 0:
+                    cers.append(1.0)
+                    continue
+                wav16 = _resample(np.asarray(wav, np.float32),
+                                  hps.data.sampling_rate, 16000)
+                hyp = _asr_mod.clean_text(_intel_rec.transcribe(wav16))
+                cers.append(_cer_fn(_norm_fn(hyp), ref))
+            return float(np.median(cers)) if cers else None
+        except Exception as e:  # noqa: BLE001
+            # 探针自身故障不阻断训练（增强项）：记日志后跳过本轮
+            log("warn", f"可懂度探针执行失败（跳过本轮）：{e}")
+            return None
+        finally:
+            if was_training:
+                net_g.train()
+
+    intel_history: list[float] = []
+
+    def _intel_gate(ep_now: int) -> None:
+        """可懂度止损判定：连续无改善即提前终止（直接抛错结束训练）。
+
+        - 前半场（ep ≥ max(6, epochs//2)）才开始记录：新说话人嵌入需要预热，
+          开局 CER 高是正常的，不能误杀；
+        - 连续两次 ≥ STUCK 且改善 < MIN_DELTA → 判定"发音糊化且训练无望"；
+        - 计划轮数（ep == epochs）单次 ≥ HOPELESS → 延训段也不可能修复
+          构音问题，直接终止（省掉最多 2×epochs 的延训）。
+        """
+        if ep_now < max(6, epochs // 2):
+            return
+        cer = _intel_cer()
+        if cer is None:
+            return
+        intel_history.append(cer)
+        log("info", f"可懂度探针：CER {cer:.2f}（止损线：连续两次 ≥{_INTEL_STUCK_CER:.2f} "
+                    f"且无改善；torch 域口径偏乐观，精判以交付态回验为准）")
+        if ep_now == epochs and cer >= _INTEL_HOPELESS_CER:
+            raise RuntimeError(
+                f"可懂度探针：计划 {epochs} 轮结束时 CER 仍达 {cer:.2f}（≥"
+                f"{_INTEL_HOPELESS_CER:.2f}）—— 发音糊化，延长训练也难以修复，"
+                "提前终止以节省时间。建议：检查语料质量（是否混入噪声/静音句）、"
+                "降低学习率或减少轮数后重试")
+        if (len(intel_history) >= 2
+                and intel_history[-1] >= _INTEL_STUCK_CER
+                and intel_history[-2] >= _INTEL_STUCK_CER
+                and (intel_history[-2] - intel_history[-1]) < _INTEL_MIN_DELTA):
+            raise RuntimeError(
+                f"可懂度探针：连续两次 CER 无改善且 ≥{_INTEL_STUCK_CER:.2f}"
+                f"（{intel_history[-2]:.2f} → {intel_history[-1]:.2f}，"
+                f"epoch {ep_now}）—— 训练方向无望，提前终止以节省时间。"
+                "建议：检查语料质量、降低学习率或减少轮数后重试")
+
     t0 = time.time()
     losses = []
     # 只有存在有效目标 F0 时才需要“自动延长”；否则双倍轮数只是白跑。
@@ -1072,6 +1190,11 @@ def finetune(
             metrics=metrics)
         # 探针 + 验证集评估（epoch 边界）：达标提前收敛；到目标轮数仍不达标
         # 则自动延长一次（用轮数补数据）。
+        # 可懂度探针先行（2026-11-21 失败成本修复）：放在音区探针之前，
+        # "发音糊化"的提前终止优先于"音区达标即止"—— 音区对上了但 CER 高企
+        # 的模型交付态照样会拦下，早抛错能把失败成本压到前半场。
+        if _intel_rec is not None and (ep % probe_every == 0 or ep == epochs):
+            _intel_gate(ep)
         if (ep % probe_every == 0 or ep == epochs) and (target_f0 > 0 or val_ds is not None):
             final_gap = _probe_gap() if target_f0 > 0 else None
             final_vmel = _val_mel()

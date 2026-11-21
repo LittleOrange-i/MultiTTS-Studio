@@ -951,8 +951,26 @@ export interface VoiceBuildSpec {
 }
 
 export type BuildEvent =
-  | { type: "stage"; stage: string; message: string }
-  | { type: "progress"; done: number; total: number; percent: number; message: string }
+  | {
+      type: "stage";
+      stage: string;
+      message: string;
+      /** 分阶段真实进度（2026-11-21）：阶段序号/总数由引擎附带，旧引擎无此字段 */
+      stage_index?: number;
+      stage_total?: number;
+    }
+  | {
+      type: "progress";
+      done: number;
+      total: number;
+      /** 全程加权总百分比（引擎带阶段上下文时单调递增） */
+      percent: number;
+      message: string;
+      stage_index?: number;
+      stage_total?: number;
+      /** 当前阶段内的百分比（0-100） */
+      stage_percent?: number;
+    }
   | { type: "log"; level: string; message: string }
   | {
       type: "done";

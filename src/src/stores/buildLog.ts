@@ -97,7 +97,11 @@ export const useBuildLogStore = defineStore("buildLog", () => {
     switch (e.type) {
       case "stage":
         stageText.value = e.message;
-        append("info", "stage", e.message, { stage: e.stage });
+        append("info", "stage", e.message, {
+          stage: e.stage,
+          stage_index: e.stage_index ?? null,
+          stage_total: e.stage_total ?? null,
+        });
         break;
       case "progress":
         percent.value = e.percent;
@@ -105,6 +109,10 @@ export const useBuildLogStore = defineStore("buildLog", () => {
           percent: e.percent,
           done: e.done,
           total: e.total,
+          // 分阶段真实进度（2026-11-21）：阶段序号与阶段内百分比随日志留证
+          stage_index: e.stage_index ?? null,
+          stage_total: e.stage_total ?? null,
+          stage_percent: e.stage_percent ?? null,
         });
         break;
       case "log":

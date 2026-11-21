@@ -22,8 +22,32 @@ pub struct VoiceBuildTasks(pub Mutex<std::collections::HashMap<String, Arc<Atomi
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum BuildEvent {
-    Stage { stage: String, message: String },
-    Progress { done: u64, total: u64, percent: f64, message: String },
+    Stage {
+        stage: String,
+        message: String,
+        /// 分阶段真实进度（2026-11-21）：阶段序号/总数由 Python util.stage 附带，
+        /// 前端据此显示「阶段 N/M」。旧版引擎不带这两个字段 → None 不序列化，
+        /// 新旧引擎兼容。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stage_index: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stage_total: Option<u64>,
+    },
+    Progress {
+        done: u64,
+        total: u64,
+        /// 全程加权总百分比（引擎带阶段上下文时单调递增；无阶段上下文时
+        /// 与旧协议一致 = done/total）
+        percent: f64,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stage_index: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stage_total: Option<u64>,
+        /// 当前阶段内的百分比（0-100），供前端分区展示
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stage_percent: Option<f64>,
+    },
     Log { level: String, message: String },
     Done {
         model_dir: String,
@@ -327,12 +351,20 @@ fn extra_detail(v: &serde_json::Value, reserved: &[&str]) -> Option<serde_json::
 fn event_from_json(v: &serde_json::Value) -> Option<BuildEvent> {
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     match v.get("type").and_then(|t| t.as_str())? {
-        "stage" => Some(BuildEvent::Stage { stage: s("stage"), message: s("message") }),
+        "stage" => Some(BuildEvent::Stage {
+            stage: s("stage"),
+            message: s("message"),
+            stage_index: v.get("stage_index").and_then(|x| x.as_u64()),
+            stage_total: v.get("stage_total").and_then(|x| x.as_u64()),
+        }),
         "progress" => Some(BuildEvent::Progress {
             done: v.get("done").and_then(|x| x.as_u64()).unwrap_or(0),
             total: v.get("total").and_then(|x| x.as_u64()).unwrap_or(1),
             percent: v.get("percent").and_then(|x| x.as_f64()).unwrap_or(0.0),
             message: s("message"),
+            stage_index: v.get("stage_index").and_then(|x| x.as_u64()),
+            stage_total: v.get("stage_total").and_then(|x| x.as_u64()),
+            stage_percent: v.get("stage_percent").and_then(|x| x.as_f64()),
         }),
         "log" => Some(BuildEvent::Log { level: s("level"), message: s("message") }),
         "error" => Some(BuildEvent::Error {
@@ -536,10 +568,10 @@ pub async fn build_voice_model(
             if let Some(ev) = event_from_json(&v) {
                 // ── 落盘（进度带节流，见 BuildLogWriter::push_progress）──
                 match &ev {
-                    BuildEvent::Stage { stage, message } => {
+                    BuildEvent::Stage { stage, message, .. } => {
                         log.push("info", "stage", message, Some(serde_json::json!({ "stage": stage })));
                     }
-                    BuildEvent::Progress { done, total, percent, message } => {
+                    BuildEvent::Progress { done, total, percent, message, .. } => {
                         log.push_progress(
                             "progress",
                             *percent,

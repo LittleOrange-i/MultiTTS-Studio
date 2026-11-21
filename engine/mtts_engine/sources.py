@@ -164,7 +164,7 @@ def _dur_limit(text):
     """产物时长哨兵：期望秒数（4 字/秒 + 1s 首尾余量）× 2.5，下限 10s。
 
     超限即判为生成失控（复读 / 长静音），拦在语料阶段，避免垃圾音频
-    烧掉一小时之后才被下游 ASR 门（CER>0.5）兜住。
+    烧掉一小时之后才被下游语料 ASR 门（默认 CER>0.15）兜住。
     """
     n = max(1, len((text or "").strip()))
     return max(10.0, (n / 4.0 + 1.0) * 2.5)
@@ -225,23 +225,27 @@ def main():
     out_dir = Path(spec["out_wavs"][0]).parent
     os.makedirs(out_dir, exist_ok=True)
     # 断点续跑标记：以「语料文本 + 参考音频内容」哈希为键——语料或参考音频变了，
-    # 旧产物一律不复用；同规格重跑（含看门狗重启）已完成且非空的句子直接跳过。
-    # 父进程按 JSON 事件记账，跳过句也会发事件，计数与进度不受影响。
-    # 扫描放在模型加载**之前**：全部完成的重跑/重启直接秒退，不白等 45-70s 冷启动。
+    # 旧产物一律不复用；同规格重跑（含看门狗重启/用户取消后重试）已完成且非空
+    # 的句子直接跳过。父进程按 JSON 事件记账，跳过句也会发事件，计数不受影响。
+    # 扫描放在模型加载**之前**：全部完成的重跑直接秒退，不白等 45-70s 冷启动。
+    # ⚠️ resumable 必须在 touch **之前**判定：touch 放前面的话，新规格第一次
+    # 运行也会自造标记，把上一规格留下的同名 wav 错误复用（哈希守门失效，
+    # 2026-11-21 复查时抓到的回归）。
     import hashlib
     ref_hash = hashlib.sha256(Path(a.ref).read_bytes()).hexdigest()[:16]
     spec_key = hashlib.sha256(json.dumps(
         {"texts": spec["texts"], "ref": ref_hash}, ensure_ascii=False,
         sort_keys=True).encode("utf-8")).hexdigest()[:16]
     marker = out_dir / f".corpus_{spec_key}.resumed"
-    marker.touch(exist_ok=True)
+    resumable = marker.exists()
     pending = []
     for i, (text, out) in enumerate(zip(spec["texts"], spec["out_wavs"])):
-        if Path(out).is_file() and Path(out).stat().st_size > 44:
+        if resumable and Path(out).is_file() and Path(out).stat().st_size > 44:
             print(json.dumps({"i": i, "ok": True, "skipped": True},
                              ensure_ascii=False), flush=True)
         else:
             pending.append(i)
+    marker.touch(exist_ok=True)
     if not pending:
         print("[mt] all sentences already done (resume scan), exiting without model load")
         if clean_ref:
@@ -260,18 +264,26 @@ def main():
 
     # 设备/显存如实上报（2026-11-21 排障补的观测点）：用户分不清"没在用 GPU"
     # 和"显存溢写导致 30-60 倍减速"，日志里必须能直接看到设备与剩余显存。
+    # 按构造器**实际选中**的后端上报（cuda/mps/xpu/cpu），不写死 CUDA ——
+    # Apple Silicon（MPS）/ Intel XPU / 纯 CPU 机器上也能给出正确的观测信息。
     try:
+        _dev = str(getattr(tts, "device", "") or "?")
         import torch as _torch
-        if _torch.cuda.is_available():
-            free_b, total_b = _torch.cuda.mem_get_info()
-            print("[mt] GPU=%s | 已用 %.1fGB / 总 %.1fGB（空闲 %.1fGB）" % (
-                _torch.cuda.get_device_name(0), (total_b - free_b) / 2**30,
-                total_b / 2**30, free_b / 2**30))
+        if _dev.startswith("cuda"):
+            _idx = int(_dev.split(":")[-1]) if ":" in _dev else 0
+            free_b, total_b = _torch.cuda.mem_get_info(_idx)
+            print("[mt] GPU=%s（%s）| 已用 %.1fGB / 总 %.1fGB（空闲 %.1fGB）" % (
+                _torch.cuda.get_device_name(_idx), _dev,
+                (total_b - free_b) / 2**30, total_b / 2**30, free_b / 2**30))
             if free_b / 2**30 < 1.5:
                 print("[mt] 警告：空闲显存不足 1.5GB，长句可能触发驱动内存溢写"
                       "（Sysmem Fallback，速度骤降 30-60 倍）；建议关闭其它占显存的程序。")
+        elif _dev == "mps":
+            print("[mt] 设备=%s（Apple Silicon MPS 统一内存，无独立显存上限观测）" % _dev)
+        elif _dev == "xpu":
+            print("[mt] 设备=%s（Intel XPU）" % _dev)
         else:
-            print("[mt] 未检测到可用 CUDA，IndexTTS 将在 CPU 上推理（每句约 1-3 分钟）。")
+            print("[mt] 设备=cpu（未检测到可用 GPU 后端，每句约 1-3 分钟）。")
     except Exception:  # noqa: BLE001
         pass
 
@@ -279,7 +291,8 @@ def main():
     # 低显存卡（IndexTTS2 自判 <10GB）上束 3 的 KV cache 会顶爆显存，触发驱动
     # Sysmem Fallback（实测 2026-11-16：8GB 卡一局构建从第 31 句起劣化 3 倍，
     # 2026-11-21 第 13 句劣化 30-60 倍）。宁可束 1 保全程流畅；语料另有 ASR 门
-    # （CER>0.5）兜底。MTTS_CORPUS_NUM_BEAMS 仍可覆盖（试听链路仍用 1 快速出声）。
+    # （语料 ASR 门，默认 CER>0.15，MTTS_CORPUS_CER_GATE 可调）兜底。
+    # MTTS_CORPUS_NUM_BEAMS 仍可覆盖（试听链路仍用 1 快速出声）。
     if a.beams > 0:
         num_beams = a.beams
     else:
@@ -317,7 +330,7 @@ def main():
                               emo_audio_prompt=ref, emo_alpha=emo_alpha,
                               use_random=False,
                               # 束搜索：语料是**训练数据**，漏字/串词会直接污染音素-
-                              # 音频对齐（_corpus_asr_gate 只拦 CER>0.5 的极端坏条目，
+                              # 音频对齐（_corpus_asr_gate 拦 CER 超标的坏条目——默认线 0.15，
                               # 漏 1-2 个字的条目全放行进微调集）。档位推导见上方注释。
                               num_beams=beams_try, do_sample=True,
                               max_text_tokens_per_segment=400,
@@ -830,16 +843,24 @@ class HttpTtsSource(CorpusSource):
         """按本机显存给出分档启动/精度建议（GSV 的设备与半精度在 tts_infer.yaml，
         api_v2 没有对应命令行参数 —— 2026-11-07 联网核实）。"""
         if self.kind == "gsv":
+            # 设备建议按**本机是否检测到 NVIDIA**给（2026-11-21 设备适配）：
+            # `vram_gb` 只可能来自 NVIDIA 检测，None 即无 N 卡/未知 —— 此时
+            # "device: cuda + is_half: true" 是一条用户无法执行的建议
+            #（AMD/Intel 独显、核显、纯 CPU 机器都没有 CUDA 可设）。
+            if self.vram_gb is None:
+                return ("请先在本机启动 api_v2（本机未检测到 NVIDIA 显卡，"
+                        "请在 tts_infer.yaml 里设 device: cpu、is_half: false；"
+                        "若使用其它 GPU 后端请按官方文档配置）；语料合成请求会自动带上"
+                        " batch_size/sample_steps 等性能参数（如已配置）")
             hint = ("请先在本机启动 api_v2，并在 tts_infer.yaml 里设 device: cuda、"
                     "is_half: true（fp16 可省一半显存）；语料合成请求会自动带上"
                     " batch_size/sample_steps 等性能参数（如已配置）")
-            if self.vram_gb is not None:
-                if self.vram_gb >= 6:
-                    hint += f"。本机显存 {self.vram_gb:.0f}GB：半精度绰绰有余"
-                elif self.vram_gb >= 4:
-                    hint += f"。本机显存 {self.vram_gb:.0f}GB：半精度可跑（官方称 4GB 级），长文本注意分句"
-                else:
-                    hint += f"。本机显存 {self.vram_gb:.0f}GB：建议 device: cpu 或换更大显存"
+            if self.vram_gb >= 6:
+                hint += f"。本机显存 {self.vram_gb:.0f}GB：半精度绰绰有余"
+            elif self.vram_gb >= 4:
+                hint += f"。本机显存 {self.vram_gb:.0f}GB：半精度可跑（官方称 4GB 级），长文本注意分句"
+            else:
+                hint += f"。本机显存 {self.vram_gb:.0f}GB：建议 device: cpu 或换更大显存"
             return hint
         return f"请先在本机启动 {self.label} 推理服务，并在设置中填写端点"
 

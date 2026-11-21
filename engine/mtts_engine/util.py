@@ -28,17 +28,135 @@ def emit(payload: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+# ── 分阶段加权总进度（2026-11-21「进度不真实」修复）──────────────────
+# 旧协议里 progress.percent 是「当前阶段内部」的百分比：语料合成冲到 100% 后
+# 微调又从 0% 开始，导出/回验阶段干脆停在半路不动 —— 用户看到"进度完成了
+# 怎么后面还有一段"，或以为卡死。这里引入每模式的阶段权重表 + era（纪元）模型：
+# * stage() 切换阶段并累计已完成权重，事件附带 stage_index/stage_total；
+# * progress() 把「阶段内百分比」自动折算成**全程单调**的总百分比，
+#   同时携带 stage_percent（本阶段内百分比）供前端分区展示；
+# * 阶段重入（交付态不达标 → 续训 → 再导出）会开启新 era：把当前总百分比
+#   封账为基线，后续工作映射到剩余区间 —— 总进度绝不回退、也绝不会在
+#   还有工作未做时提前顶到 100%。
+# 阶段上下文为空（试听/合成等非构建流程）时行为与旧协议完全一致。
+_STAGE_PLANS: dict[str, list[tuple[str, float]]] = {
+    # 权重只是相对占比（归一化在折算时进行，总和不必为 100）
+    "finetune": [("probe", 2), ("source", 18), ("encoder", 2), ("bank", 6),
+                 ("dataset", 3), ("finetune", 55), ("export", 4), ("verify", 10)],
+    "match": [("probe", 2), ("source", 18), ("encoder", 2), ("bank", 10),
+              ("bake", 8), ("verify", 10)],
+    "adapt": [("probe", 2), ("source", 14), ("encoder", 2), ("bank", 8),
+              ("optimize", 60), ("bake", 4), ("verify", 10)],
+}
+_STAGE_STATE: dict[str, Any] = {
+    "plan": [],         # 当前模式的全量阶段计划 [[name, weight], ...]
+    "current": None,    # 当前阶段名
+    "era_order": [],    # 本 era 已封账的阶段顺序
+    "era_done": 0.0,    # 本 era 已封账权重
+    "banked_pct": 0.0,  # era 基线（重入时封账的全程百分比）
+    "seen": set(),      # 历史上出现过的阶段（跨 era）—— era 分母只算未跑过的计划阶段
+}
+
+
+def reset_stage_progress(mode: str | None = None) -> None:
+    """构建开始时调用：按构建模式装载阶段计划，清零累计状态。
+
+    引擎进程一次只跑一场构建，全局状态是安全的；但仍显式 reset，
+    避免同一进程内连续两次 run_build（未来可能的批处理）互相污染。
+    """
+    _STAGE_STATE["plan"] = [list(p) for p in _STAGE_PLANS.get(mode or "", [])]
+    _STAGE_STATE["current"] = None
+    _STAGE_STATE["era_order"] = []
+    _STAGE_STATE["era_done"] = 0.0
+    _STAGE_STATE["banked_pct"] = 0.0
+    _STAGE_STATE["seen"] = set()
+
+
+def _plan_weight(name: str) -> float:
+    """阶段权重；未列入计划的阶段兜底 2，并动态补进计划（分母同步生长）。"""
+    for row in _STAGE_STATE["plan"]:
+        if row[0] == name:
+            return float(row[1])
+    _STAGE_STATE["plan"].append([name, 2])
+    return 2.0
+
+
+def _era_overall(fraction: float) -> tuple[float, int, int]:
+    """折算全程总百分比（0~100）与「阶段 N/M」序号。
+
+    `fraction` 是当前阶段内的完成度（0~1）。era 分母 = 本 era 已封账阶段 +
+    当前阶段 + 计划中**尚未跑过**的阶段 —— 尾部工作永远占有一段可见区间
+    （不会在还有回验/组包时提前显示 100%），而上一 era 已跑过的阶段
+    （续训场景）不再重复占权重。
+    """
+    st = _STAGE_STATE
+    cur = st["current"]
+    # era 全量阶段集合：本 era 已封账 + 当前 + 计划里还没跑过的
+    names: list[str] = list(st["era_order"])
+    if cur and cur not in names:
+        names.append(cur)
+    for row in st["plan"]:
+        if row[0] not in names and row[0] not in st["seen"]:
+            names.append(row[0])
+    total_w = sum(_plan_weight(n) for n in names) or 1.0
+    # 当前阶段若已在本 era 封账名单里（重入封账时刻），其权重已在 era_done
+    # 内 —— 不再加 cur_w，避免同一阶段被计两次
+    cur_w = _plan_weight(cur) if (cur and cur not in st["era_order"]) else 0.0
+    frac = (st["era_done"] + cur_w * min(max(fraction, 0.0), 1.0)) / total_w
+    frac = min(max(frac, 0.0), 1.0)
+    overall = st["banked_pct"] + (100.0 - st["banked_pct"]) * frac
+    idx = names.index(cur) + 1 if cur in names else 0
+    return round(overall, 1), idx, len(names)
+
+
 def stage(name: str, message: str, **extra: Any) -> None:
-    emit({"type": "stage", "stage": name, "message": message, **extra})
+    st = _STAGE_STATE
+    # 上一个未封账的阶段权重落账
+    if st["current"] and st["current"] not in st["era_order"]:
+        st["era_order"].append(st["current"])
+        st["era_done"] += _plan_weight(st["current"])
+    # 阶段重入（导出 → 续训 → 再导出）：该阶段此前跑过（本 era 已封账，
+    # 或更早 era 出现过）→ 封账当前总百分比为新 era 基线。
+    # 当前阶段（如 export）已完成，按 frac=1 计入后再封账。
+    if (name in st["era_order"]) or (name in st["seen"]):
+        st["era_done"] = sum(_plan_weight(n) for n in st["era_order"])
+        st["banked_pct"] = _era_overall(1.0)[0]
+        st["era_order"] = []
+        st["era_done"] = 0.0
+    st["current"] = name
+    st["seen"].add(name)
+    overall, idx, tot = _era_overall(0.0)
+    emit({"type": "stage", "stage": name, "message": message,
+          "stage_index": idx, "stage_total": tot,
+          "percent": overall, **extra})
 
 
 def progress(done: int, total: int, message: str = "", **extra: Any) -> None:
     total = max(1, int(total))
+    # 调用方显式传 percent=（如语料合成的句内平滑百分比）时，优先作为
+    # 「阶段内百分比」参与折算；无阶段上下文时保持旧语义（直接覆盖）。
+    override = extra.pop("percent", None)
+    if not _STAGE_STATE["current"]:
+        emit({
+            "type": "progress",
+            "done": int(done),
+            "total": total,
+            "percent": round(float(override) if override is not None
+                             else 100.0 * done / total, 1),
+            "message": message,
+            **extra,
+        })
+        return
+    fraction = (float(override) / 100.0) if override is not None else done / total
+    overall, idx, tot = _era_overall(fraction)
     emit({
         "type": "progress",
         "done": int(done),
         "total": total,
-        "percent": round(100.0 * done / total, 1),
+        "percent": overall,
+        "stage_index": idx,
+        "stage_total": tot,
+        "stage_percent": round(min(max(fraction, 0.0), 1.0) * 100.0, 1),
         "message": message,
         **extra,
     })
@@ -46,6 +164,37 @@ def progress(done: int, total: int, message: str = "", **extra: Any) -> None:
 
 def log(level: str, message: str, **extra: Any) -> None:
     emit({"type": "log", "level": level, "message": message, **extra})
+
+
+# ── 中文文本归一化与 CER（build.py 与 finetune.py 共用的比对口径）────────
+# 原先只在 build.py 里定义；可懂度探针下沉到 finetune.py 后需要同一套口径，
+# 移到公共工具层避免两处定义漂移（口径变了必须两边同时生效）。
+import re as _re
+
+_RE_NON_CJK = _re.compile(r"[^\u4e00-\u9fff]")
+# 数字读法在 ASR 输出里常变成阿拉伯数字（"二零二六年"→"2026年"），读法不唯一；
+# 比较前统一剔除中文数字字符。
+_RE_CN_NUM = _re.compile(r"[零〇一二三四五六七八九十百千万亿两]")
+
+
+def norm_zh(s: str) -> str:
+    """只保留通用汉字并剔除中文数字（内容比对的归一化口径）。"""
+    return _RE_CN_NUM.sub("", _RE_NON_CJK.sub("", s or ""))
+
+
+def cer(hyp: str, ref: str) -> float:
+    """字符错误率 = 编辑距离 / 参考长度（ref 为参考文本）。"""
+    if not ref:
+        return 0.0
+    if not hyp:
+        return 1.0
+    prev = list(range(len(ref) + 1))
+    for i, ca in enumerate(hyp, 1):
+        cur = [i]
+        for j, cb in enumerate(ref, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1] / len(ref)
 
 
 def done(**payload: Any) -> None:

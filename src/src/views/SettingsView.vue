@@ -53,6 +53,15 @@ import { cn } from "@/lib/utils";
  * 数据目录可在桌面端更改（默认系统桌面，改目录时可选择迁移旧数据）。 */
 const store = useAppStore();
 
+/** 本机是否有 NVIDIA 独显（决定"CPU 构建"是否算装错需要修复）。
+ *  AMD/Intel 独显没有对应的 torch GPU 构建（Windows 无 ROCm/DirectML 官方轮子），
+ *  这类机器上 CPU 版就是正确选择，不能再引导用户去"换 GPU 版"。 */
+const hasNvidiaGpu = computed(() =>
+  store.hardwareReady
+    ? store.hardware.gpus.some((g) => /nvidia/i.test(`${g.vendor} ${g.name}`))
+    : false,
+);
+
 /** 下载镜像选项（默认魔搭社区，与 Rust DownloadMirror 对齐） */
 const MIRRORS: { id: DownloadMirror; label: string; hint: string }[] = [
   { id: "modelscope", label: "魔搭社区", hint: "魔搭社区（国内直连 · 默认）" },
@@ -646,11 +655,15 @@ function segClass(active: boolean) {
               <dt class="text-muted-foreground">PyTorch 构建</dt>
               <dd class="flex items-center gap-1.5">
                 <Badge
-                  :variant="store.engineEnvStatus.torch.cuda ? 'success' : 'warning'"
+                  :variant="
+                    store.engineEnvStatus.torch.cuda || !hasNvidiaGpu ? 'success' : 'warning'
+                  "
                   :title="
                     store.engineEnvStatus.torch.cuda
                       ? `CUDA ${store.engineEnvStatus.torch.cuda} 构建，推理走独立显卡`
-                      : 'CPU 构建：有独立显卡的机器上推理会慢数倍，点「补齐 / 重新安装」换 GPU 版'
+                      : hasNvidiaGpu
+                        ? 'CPU 构建：本机有 NVIDIA 显卡，推理会慢数倍，点「补齐 / 重新安装」换 GPU 版'
+                        : 'CPU 构建：本机未检测到 NVIDIA 显卡，这就是正确选择（AMD/Intel 显卡暂无官方 GPU 版 torch 轮子）'
                   "
                 >
                   {{
@@ -718,14 +731,17 @@ function segClass(active: boolean) {
                   <Badge :variant="env.ready ? 'success' : 'secondary'">
                     {{ env.ready ? "已安装" : "未安装" }}
                   </Badge>
-                  <!-- 实测安装的 PyTorch 构建：GPU 机器上出现 CPU 版即代表装错了，需要补齐 -->
+                  <!-- 实测安装的 PyTorch 构建：仅"NVIDIA 显卡机器上出现 CPU 版"才算装错需要补齐；
+                       AMD/Intel 独显与无卡机器的 CPU 版就是正确选择，不误导用户去换 GPU 版 -->
                   <Badge
                     v-if="env.torch"
-                    :variant="env.torch.cuda ? 'success' : 'warning'"
+                    :variant="env.torch.cuda || !hasNvidiaGpu ? 'success' : 'warning'"
                     :title="
                       env.torch.cuda
                         ? `PyTorch ${env.torch.version}（GPU · CUDA ${env.torch.cuda} 构建）`
-                        : `PyTorch ${env.torch.version}（CPU 构建：有独显的机器上推理慢数倍，点「补齐 / 重新安装」换 GPU 版）`
+                        : hasNvidiaGpu
+                          ? `PyTorch ${env.torch.version}（CPU 构建：本机有 NVIDIA 显卡，推理慢数倍，点「补齐 / 重新安装」换 GPU 版）`
+                          : `PyTorch ${env.torch.version}（CPU 构建：本机未检测到 NVIDIA 显卡，这就是正确选择）`
                     "
                   >
                     {{ env.torch.cuda ? `GPU · CUDA ${env.torch.cuda}` : "CPU 版 torch" }}

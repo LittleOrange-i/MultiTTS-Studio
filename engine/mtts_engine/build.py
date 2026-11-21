@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import time
 from pathlib import Path
@@ -20,7 +19,8 @@ from .metrics import calibrate_from_bank, f0_median, pitch_report, semitones
 from .audio_io import decode, resample, save_wav
 from .sources import CORPUS_TEXTS, build_source
 from .speaker import SpeakerEncoder
-from .util import done, log, progress, stage
+from .util import cer as _cer
+from .util import done, log, norm_zh as _norm_zh, progress, reset_stage_progress, stage
 from .vits import TextFrontend, VitsModel, copy_model_resources
 
 
@@ -153,30 +153,9 @@ def _reference_asr_pairs(spec: dict, work_dir: Path, source_kind: str,
 # 半句的语料会带着完整句子的音素标签进训练，比"没有文本"伤害更大。
 # ASR 就绪时逐条转写回验，字错率（CER）超阈值整条丢弃。
 
-_RE_NON_CJK = re.compile(r"[^\u4e00-\u9fff]")
-# 数字读法在 ASR 输出里常变成阿拉伯数字（"二零二六年"→"2026年"），读法不唯一；
-# 语料表的数字也全是汉字读法。比较前两边统一剔除中文数字字符。
-_RE_CN_NUM = re.compile(r"[零〇一二三四五六七八九十百千万亿两]")
-
-
-def _norm_zh(s: str) -> str:
-    """只保留通用汉字并剔除中文数字（内容比对的归一化口径）。"""
-    return _RE_CN_NUM.sub("", _RE_NON_CJK.sub("", s or ""))
-
-
-def _cer(hyp: str, ref: str) -> float:
-    """字符错误率 = 编辑距离 / 参考长度（ref 为参考文本）。"""
-    if not ref:
-        return 0.0
-    if not hyp:
-        return 1.0
-    prev = list(range(len(ref) + 1))
-    for i, ca in enumerate(hyp, 1):
-        cur = [i]
-        for j, cb in enumerate(ref, 1):
-            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
-        prev = cur
-    return prev[-1] / len(ref)
+# `_norm_zh` / `_cer` 已上移到 util.py（2026-11-21）：finetune.py 的训练中
+# 可懂度探针需要**完全一致**的比对口径，公共化避免两处定义漂移。
+# 本模块以别名引用，历史调用点（_corpus_asr_gate / 探针）无需改动。
 
 
 def _corpus_asr_gate(spec: dict, pairs: list[tuple[str, str]],
@@ -479,6 +458,9 @@ def run_build(spec: dict) -> dict:
     mode = spec.get("mode", "adapt")
     if mode not in ("match", "adapt", "finetune"):
         raise ValueError(f"未知构建模式：{mode}（支持 match / adapt / finetune）")
+    # 分阶段加权总进度：按构建模式装载阶段计划（util.stage/progress 据此
+    # 把"阶段内百分比"折算成全程单调的总百分比，见 util.py）
+    reset_stage_progress(mode)
     voice_code = spec.get("voice_code") or "voice"
     work_dir = Path(spec.get("work_dir") or ".").resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -782,6 +764,12 @@ def run_build(spec: dict) -> dict:
             expected_n_speakers=model.n_speakers,
             expected_sample_rate=model.sample_rate,
             expected_add_blank=model.add_blank,
+            # 训练中可懂度探针（见 finetune.py）：连续无改善的"发音糊化"模型
+            # 在场内就提前终止，不再等到交付态回验（历史上两次坏模型各浪费
+            # 数十分钟训练）。文本与交付态回验同源（DELIVERY_TEXTS）。
+            intel_probe_ids=[frontend(t) for t in DELIVERY_TEXTS[:2]],
+            intel_refs=[_norm_zh(t) for t in DELIVERY_TEXTS[:2]],
+            asr_data_dir=spec.get("data_dir"),
         )
         # ── 交付态闭环：导出 → 复验音区 → 不达标自动续训（≤2 次）──
         # 训练内探针（torch 域）与交付态（ONNX）存在系统性偏差：前者曾报
@@ -859,6 +847,11 @@ def run_build(spec: dict) -> dict:
                 expected_n_speakers=None,
                 expected_sample_rate=model.sample_rate,
                 expected_add_blank=model.add_blank,
+                # 续训同样携带可懂度探针：延训段是"学废模型"高发区，
+                # 无改善即提前终止（与首轮同一组探针文本，口径一致）
+                intel_probe_ids=[frontend(t) for t in DELIVERY_TEXTS[:2]],
+                intel_refs=[_norm_zh(t) for t in DELIVERY_TEXTS[:2]],
+                asr_data_dir=spec.get("data_dir"),
             )
             ft = {**ft2, "losses": ft.get("losses", []) + ft2.get("losses", [])}
             exp, gen_f0, model_f0s = _export_and_verify(

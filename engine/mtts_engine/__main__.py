@@ -61,10 +61,22 @@ def cmd_probe(args) -> None:
             info["deps"][m] = f"MISSING ({type(e).__name__})"
     try:
         import torch
-        info["gpu"] = {"available": bool(torch.cuda.is_available()),
-                       "name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None}
+        # 设备探测按可用后端如实上报（2026-11-21 设备适配）：此前只认 CUDA，
+        # Apple Silicon（MPS）/ Intel XPU 机器在探测报告里永远显示
+        # available: false，诊断信息失真。
+        if torch.cuda.is_available():
+            info["gpu"] = {"available": True, "backend": "cuda",
+                           "name": torch.cuda.get_device_name(0)}
+        elif getattr(torch, "xpu", None) is not None and torch.xpu.is_available():
+            info["gpu"] = {"available": True, "backend": "xpu",
+                           "name": torch.xpu.get_device_name(0)}
+        elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            info["gpu"] = {"available": True, "backend": "mps",
+                           "name": "Apple Silicon (MPS)"}
+        else:
+            info["gpu"] = {"available": False, "backend": "cpu", "name": None}
     except Exception:
-        info["gpu"] = {"available": False, "name": None}
+        info["gpu"] = {"available": False, "backend": "cpu", "name": None}
     try:
         info["ffmpeg"] = find_ffmpeg()
     except Exception as e:

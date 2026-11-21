@@ -692,6 +692,12 @@ const building = ref(false);
 const buildPercent = ref(0);
 const buildStage = ref("");
 const buildMessage = ref("");
+// 分阶段真实进度（2026-11-21）：总条 = 全程加权百分比（引擎折算，单调）；
+// 细条 = 当前阶段内部百分比；序号用于「阶段 N/M」展示。
+// 旧版引擎不带这些字段 → 保持 0/0，界面自动退回单条进度条（新旧兼容）。
+const buildStageIndex = ref(0);
+const buildStageTotal = ref(0);
+const buildStagePercent = ref(0);
 const buildError = ref("");
 /** 转译读秒（1~2 小时的长任务必须有"活着"信号）与结束后的实际耗时 */
 const buildElapsed = ref(0);
@@ -792,6 +798,10 @@ async function startBuild(): Promise<boolean> {
   buildPercent.value = 0;
   buildStage.value = "准备中";
   buildMessage.value = "";
+  // 分阶段进度状态一并清零，避免上一次构建的「阶段 N/M」残留进本次
+  buildStageIndex.value = 0;
+  buildStageTotal.value = 0;
+  buildStagePercent.value = 0;
   buildResult.value = null;
   buildFinalText.value = "";
   buildElapsed.value = 0;
@@ -831,9 +841,16 @@ async function startBuild(): Promise<boolean> {
         buildLog.pushEvent(e);
         if (e.type === "stage") {
           buildStage.value = e.message;
+          buildStageIndex.value = e.stage_index ?? 0;
+          buildStageTotal.value = e.stage_total ?? 0;
+          buildStagePercent.value = 0;
+          buildMessage.value = "";
         } else if (e.type === "progress") {
           buildPercent.value = e.percent;
           buildMessage.value = e.message;
+          if (e.stage_percent != null) buildStagePercent.value = e.stage_percent;
+          if (e.stage_index != null) buildStageIndex.value = e.stage_index;
+          if (e.stage_total != null) buildStageTotal.value = e.stage_total;
         } else if (e.type === "error") {
           buildError.value = e.message;
         }
@@ -1253,20 +1270,26 @@ void loadEngineCode();
                 <div class="flex items-center justify-between gap-2">
                   <div class="text-sm font-semibold text-foreground">试听预览（IndexTTS 本地合成）</div>
                   <div class="flex items-center gap-1.5">
-                    <!-- 实际使用的 PyTorch 构建：GPU/CPU 一眼可见（本次运行实测优先） -->
+                    <!-- 实际使用的 PyTorch 构建：GPU/CPU 一眼可见（本次运行实测优先）。
+                         仅"NVIDIA 显卡机器上出现 CPU 版"才标警告色 —— AMD/Intel 独显
+                         没有官方 GPU 版 torch 轮子，CPU 版就是正确选择 -->
                     <Badge
                       v-if="activeTorch"
-                      :variant="activeTorch.cuda ? 'success' : 'warning'"
+                      :variant="activeTorch.cuda || !hasNvidiaGpu ? 'success' : 'warning'"
                       :title="
                         activeTorch.cuda
                           ? `PyTorch ${activeTorch.version}（CUDA ${activeTorch.cuda} 构建，推理走独立显卡）`
-                          : `PyTorch ${activeTorch.version}（CPU 构建：有独显的机器上推理慢数倍）`
+                          : hasNvidiaGpu
+                            ? `PyTorch ${activeTorch.version}（CPU 构建：本机有 NVIDIA 显卡，推理慢数倍）`
+                            : `PyTorch ${activeTorch.version}（CPU 构建：本机未检测到 NVIDIA 显卡，这就是正确选择）`
                       "
                     >
                       {{
                         activeTorch.cuda
                           ? `GPU · CUDA ${activeTorch.cuda}`
-                          : "CPU 模式（慢）"
+                          : hasNvidiaGpu
+                            ? "CPU 模式（慢）"
+                            : "CPU 模式"
                       }}
                     </Badge>
                     <Badge :variant="previewReady ? 'success' : 'secondary'">
@@ -1741,10 +1764,23 @@ void loadEngineCode();
               </div>
 
               <div v-if="building" class="space-y-1.5">
+                <!-- 主条 = 全程加权总百分比（引擎按阶段权重折算，单调递增，
+                     语料 100% 后微调不会再"从 0 重来"） -->
                 <Progress :model-value="buildPercent" status="running" />
+                <!-- 细条 = 当前阶段内部进度（让"这一步走到哪了"也可见） -->
+                <Progress
+                  v-if="buildStageTotal > 0"
+                  :model-value="buildStagePercent"
+                  status="running"
+                  class="h-1 opacity-70"
+                />
                 <div class="flex items-center justify-between gap-2 text-2xs text-faint-foreground">
                   <span class="truncate">
-                    {{ buildStage }} · {{ buildMessage || "准备中…" }}
+                    {{
+                      buildStageTotal > 0
+                        ? `阶段 ${buildStageIndex}/${buildStageTotal} · ${buildStage} · ${buildMessage || "进行中…"}`
+                        : `${buildStage} · ${buildMessage || "准备中…"}`
+                    }}
                   </span>
                   <span class="tnum shrink-0">
                     已用时 {{ buildElapsedText }} · {{ buildPercent.toFixed(0) }}%

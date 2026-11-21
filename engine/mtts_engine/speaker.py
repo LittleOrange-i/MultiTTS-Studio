@@ -57,7 +57,17 @@ class SpeakerEncoder:
                 t0 = time.time()
                 self.feature = AutoFeatureExtractor.from_pretrained(WAVLM_MODEL)
                 self.model = WavLMForXVector.from_pretrained(WAVLM_MODEL)
-                self.device = "cuda" if torch.cuda.is_available() else "cpu"
+                # 设备自动选择（2026-11-21 设备适配）：cuda → mps → cpu 逐级降级。
+                # 此前写死二选一，Apple Silicon 上 WavLM 声纹只能跑 CPU（慢数倍）；
+                # MPS 仅用于推理（本模块只做 forward），风险可控，异常由外层
+                # 降级路径兜底（WavLM 加载失败 → mel 特征）。
+                if torch.cuda.is_available():
+                    self.device = "cuda"
+                elif getattr(torch.backends, "mps", None) is not None \
+                        and torch.backends.mps.is_available():
+                    self.device = "mps"
+                else:
+                    self.device = "cpu"
                 self.model.to(self.device)
                 self.model.eval()
                 self.torch = torch
@@ -73,7 +83,7 @@ class SpeakerEncoder:
         self.dim = 80
 
     # ---------- 内部：两种特征 ----------
-    def _wavlm_embed(self, wav16: np.ndarray) -> np.ndarray:
+    def _wavlm_embed(self, wav16: np.ndarray, _retried: bool = False) -> np.ndarray:
         import torch
         torch = self.torch
         w = np.asarray(wav16, np.float32)
@@ -88,17 +98,29 @@ class SpeakerEncoder:
                 if len(pieces) >= 12:
                     break
         embs = []
-        with torch.no_grad():
-            for piece in pieces:
-                if piece.size < WORK_SR // 2:
-                    continue
-                inp = self.feature(piece, sampling_rate=WORK_SR, return_tensors="pt", padding=True)
-                feeds = {k: (v.to(self.device) if hasattr(v, "to") else v) for k, v in inp.items()}
-                out = self.model(**feeds)
-                e = getattr(out, "embeddings", None)
-                if e is None:
-                    e = out[1]
-                embs.append(e[0].detach().cpu().numpy().astype(np.float32))
+        try:
+            with torch.no_grad():
+                for piece in pieces:
+                    if piece.size < WORK_SR // 2:
+                        continue
+                    inp = self.feature(piece, sampling_rate=WORK_SR, return_tensors="pt", padding=True)
+                    feeds = {k: (v.to(self.device) if hasattr(v, "to") else v) for k, v in inp.items()}
+                    out = self.model(**feeds)
+                    e = getattr(out, "embeddings", None)
+                    if e is None:
+                        e = out[1]
+                    embs.append(e[0].detach().cpu().numpy().astype(np.float32))
+        except Exception as e:  # noqa: BLE001
+            # 加载成功 ≠ 每个算子都能跑：MPS/XPU 上个别算子可能不受支持，
+            # 不能让整场构建崩掉 —— 一次性降级到 CPU 重试（CUDA/CPU 失败是
+            # 真问题，原样抛出）
+            if _retried or self.device in ("cuda", "cpu"):
+                raise
+            warn_stderr(f"[speaker] {self.device} 推理失败，降级到 CPU 重试："
+                        f"{type(e).__name__}: {e}")
+            self.model.to("cpu")
+            self.device = "cpu"
+            return self._wavlm_embed(wav16, _retried=True)
         if not embs:
             raise RuntimeError("有效语音太短，无法提取声纹")
         v = np.mean(np.stack(embs, 0), axis=0)
