@@ -296,6 +296,47 @@ class CorpusSource:
         return pairs
 
 
+def cleaned_reference_wav(ref_audio: str | Path, out_path: str | Path) -> str:
+    """生成参考音频的**全时间线**净化副本，供真声切片 / 声纹锚点使用。
+
+    P1-B（2026-11-21）：此前真声切片直接切**原始**参考音频，而三大模型克隆
+    路径早有净化 —— 整条流水线里唯一进训练（且 ×3 加权）的真声反而是唯一
+    没净化的音频，噪声会被当作音色学进模型。现在切片前统一净化。
+
+    ⚠️ 必须显式 `ref_select=False`：`stage="reference"` 默认会滑动窗口裁出
+    3~8 秒最干净的单段（给克隆用）—— 真声切片需要**完整时间线**做 VAD，
+    裁段会把可切素材从几十秒缩到一段。降噪模块缺失 / 被 MTTS_DENOISE 关闭 /
+    单次失败时返回原始路径（降级不阻断，与克隆路径策略一致）。
+    """
+    ref = Path(ref_audio)
+    try:
+        from . import denoise as dn
+    except Exception:  # noqa: BLE001
+        return str(ref)
+    if not dn.enabled():
+        return str(ref)
+    dst = Path(out_path)
+    try:
+        info = dn.denoise_wav(ref, dst, stage="reference", ref_select=False)
+        log("info", f"参考音频已净化（真声切片/声纹锚点共用）：噪声底 "
+                    f"{info['before']['noise_floor_dbfs']} → "
+                    f"{info['after']['noise_floor_dbfs']} dBFS → {dst.name}")
+        return str(dst)
+    except Exception as e:  # noqa: BLE001
+        log("warn", f"参考音频净化失败（退回原始音频，噪声可能进训练集）：{e}")
+        return str(ref)
+
+
+def _log_slice_quality(report: dict, n_slices: int) -> None:
+    """切片质检提示：素材不可用时升为 warn —— 此前是 info 级，用户几乎
+    不会注意，而垃圾素材会一路跑完整个构建并产出"与目标无关"的音色。"""
+    msg = f"参考音频切出 {n_slices} 段有效人声；质检：{report['hint']}"
+    if report.get("usable"):
+        log("info", msg)
+    else:
+        log("warn", msg + "（素材可用性不达标，音色结果可能不可信）")
+
+
 class ReferenceSource(CorpusSource):
     """直接用参考音频的 VAD 片段作为目标音色样本（无需任何 TTS 引擎）。"""
 
@@ -307,13 +348,17 @@ class ReferenceSource(CorpusSource):
 
     def generate(self, texts, ref_audio, out_dir, progress_fn):
         from .audio_io import slice_reference
-        clips, report = slice_reference(ref_audio, sr=16000)
-        out = Path(out_dir) / "reference"
+        root = Path(out_dir)
+        # 先净化再切片：切片会进训练集 / 目标声纹 / F0 锚点，必须与克隆
+        # 路径同一净化口径（P1-B）
+        ref_for_slices = cleaned_reference_wav(ref_audio, root / ".ref_clean.wav")
+        clips, report = slice_reference(ref_for_slices, sr=16000)
+        out = root / "reference"
         paths = []
         for i, c in enumerate(clips):
             paths.append(save_wav(out / f"ref-{i:03d}.wav", c, 16000))
             progress_fn(i + 1, len(clips), f"切分参考人声 {i+1}/{len(clips)}")
-        log("info", f"参考音频切出 {len(paths)} 段有效人声；质检：{report['hint']}")
+        _log_slice_quality(report, len(paths))
         return paths
 
 

@@ -118,12 +118,17 @@ def energy_vad(
 def quick_quality_check(wav: np.ndarray, sr: int) -> tuple[bool, str]:
     """轻量语料质检（用于合成语料的质量门槛，不合格整条丢弃）。
 
-    与 `quality_report` 同一套客观口径，但只做三查、不跑 VAD（够快，
+    与 `quality_report` 同一套客观口径，但只做四查、不跑 VAD（够快，
     可对每条语料执行）：
     1. 电平：近静音（RMS < 1e-4 ≈ -80 dBFS）—— 带着整句文本进训练就是毒样本；
     2. 削波：>2% 采样点贴顶（与 quality_report.usable 的 clipping<0.02 同阈值）；
     3. 静音占比：以本条 90 分位帧电平为基准、低 38 dB 的帧占比 >85%
-       （energy_vad 的相对口径 —— 不用绝对阈值，避免误杀整体电平偏低的语料）。
+       （energy_vad 的相对口径 —— 不用绝对阈值，避免误杀整体电平偏低的语料）；
+    4. SNR：最响 25% 帧对最静 10% 帧的电平差 < 8 dB（denoise.noise_metrics
+       同一口径）—— 2026-11-21 补的第二道闸：静音占比是**相对**判定，纯噪声
+       片段"自比"永远通过（噪声就是它的 90 分位），只有 SNR 能拦住它。
+       8 dB 极保守：干净 TTS 产物实测 40+ dB、降噪后的真声切片 15~35 dB，
+       只有近乎"噪声里说话"的毒样本才会落进来。
 
     注意这不是"修"而是"拦"：能被 denoise 修好的问题不在此拦截
     （后处理在落盘前已完成），这里拦的是修不好的（串词/近静音/大面积削波）。
@@ -146,6 +151,15 @@ def quick_quality_check(wav: np.ndarray, sr: int) -> tuple[bool, str]:
         silence = float(np.mean(db < ref - 38.0))
         if silence > 0.85:
             return False, f"静音占比 {silence:.0%}"
+    # SNR 闸（第四查）：denoise 缺失/异常时跳过，绝不因可选检查阻断质检
+    try:
+        from .denoise import noise_metrics
+        m = noise_metrics(w)
+        snr = float(m.get("snr_db") or 0.0)
+        if snr < 8.0:
+            return False, f"SNR 过低（{snr:.1f} dB < 8 dB，噪声里说话/纯噪声）"
+    except Exception:  # noqa: BLE001
+        pass
     return True, ""
 
 
@@ -177,23 +191,40 @@ def quality_report(wav: np.ndarray, sr: int) -> dict:
 
 
 def slice_reference(path: str | Path, sr: int = 16000, max_segments: int = 12):
-    """解码并按 VAD 切成若干片段，返回 (片段波形列表, 质检报告)。"""
+    """解码并按 VAD 切成若干片段，返回 (片段波形列表, 质检报告)。
+
+    一个有效片段都没切出时**直接失败**（2026-11-21 修复）：旧实现把 ≤30s 的
+    整段音频原样当参考样本 —— 纯音乐/纯噪声会一路污染目标声纹、target_f0、
+    电平基准与 ×3 加权的真声切片，构建"成功"但产物与目标无关。混合来源
+    调用方（build._reference_asr_pairs）会捕获此异常降级为纯仿音路线；
+    纯 reference 来源则如实构建失败，让用户换素材。
+
+    ⚠️ energy_vad 是**相对**阈值，纯噪声/纯音乐也能"切出片段"（噪声的帧间
+    起伏天然超过 p90−38dB）。因此每个切片还要过 `quick_quality_check`
+    （含 SNR 闸）：噪声对自身的帧起伏比 < 8 dB，必然被拒；全部切片不合格
+    时同样 raise。
+    """
     wav = decode(path, sr)
     report = quality_report(wav, sr)
     segs = energy_vad(wav, sr)
     clips = []
+    dropped = 0
     for a, b in segs[:max_segments]:
         seg = wav[int(a * sr): int(b * sr)]
-        if seg.size >= sr * 0.8:
-            clips.append(seg)
+        if seg.size < sr * 0.8:
+            continue
+        ok, reason = quick_quality_check(seg, sr)
+        if not ok:
+            dropped += 1
+            continue
+        clips.append(seg)
     if not clips:
-        # 一个有效片段都没切出时，整段音频可能是纯音乐/噪声；直接把它当
-        # 参考样本会拖慢 F0/ASR/训练，而且大概率学不到人声。限制最长 30s，
-        # 超过则明确失败，让用户换一段干净人声。
-        if len(wav) / sr > 30.0:
-            raise RuntimeError(
-                "未检测到有效人声片段，且音频超过 30 秒；请换一段 10 秒以上、"
-                "无背景音乐的清晰人声"
-            )
-        clips = [wav]
+        detail = f"（{dropped} 个候选片段均未通过质检：噪声/近静音/削波）" if dropped else ""
+        raise RuntimeError(
+            "未检测到有效人声片段" + detail +
+            "（音频可能为纯音乐/噪声/静音）；请换一段 10 秒以上、无背景音乐的清晰人声"
+        )
+    if dropped:
+        report = dict(report)
+        report["hint"] = report["hint"] + f"；{dropped} 个片段因质检不合格被丢弃"
     return clips, report

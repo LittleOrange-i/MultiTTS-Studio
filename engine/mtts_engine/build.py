@@ -24,6 +24,17 @@ from .util import done, log, progress, stage
 from .vits import TextFrontend, VitsModel, copy_model_resources
 
 
+def _train_weight(d: Path) -> Path | None:
+    """底模目录里的微调训练权重（G_*.pth，取最大者）。
+
+    AISHELL3 底模为 `G_AISHELL.pth`；16kHz 备选底模（zh-ll 等）命名不同，
+    按 `G_*.pth` 通配适配 —— 这样换 16k 底座只需把「ONNX + tokens.txt +
+    lexicon.txt + config.json + G_*.pth」放进同一目录，代码层无需再改。
+    """
+    cands = sorted(d.glob("G_*.pth"), key=lambda p: -p.stat().st_size)
+    return cands[0] if cands else None
+
+
 def _find_base_model(spec: dict, *, require_train_weight: bool = False) -> tuple[Path, Path]:
     candidates = []
     if spec.get("base_model_dir"):
@@ -33,7 +44,9 @@ def _find_base_model(spec: dict, *, require_train_weight: bool = False) -> tuple
         candidates += [
             Path(data) / "engines" / "offline",
             Path(data) / "models" / "offline",
-            # 16kHz 备选底模（音质更好、音区更宽，但说话人数少）
+            # 16kHz 备选底模（音质更好、音区更宽，但说话人数少）。
+            # 微调还要求该目录带配套训练权重（G_*.pth，见 _train_weight）；
+            # 8k 候选目录里有权重时会优先选 8k（候选顺序即优先级）。
             Path(data) / "engines" / "zh-ll",
         ]
     valid: list[tuple[Path, Path]] = []
@@ -52,16 +65,16 @@ def _find_base_model(spec: dict, *, require_train_weight: bool = False) -> tuple
             "请先在「引擎中心」下载离线引擎权重，或设置 base_model_dir。"
         )
     if require_train_weight:
-        # finetune 路线除 ONNX 外还硬需训练权重 G_AISHELL.pth。若候选里有的目录带、
+        # finetune 路线除 ONNX 外还硬需训练权重 G_*.pth。若候选里有的目录带、
         # 有的不带（例如历史遗留的 engines/offline 只有 ONNX），必须优先选带权重的那个
         # —— 旧实现恒取「第一个有 ONNX 的目录」，会挑中缺 .pth 的目录而在后面报错。
-        with_pth = [(d, p) for d, p in valid if (d / "G_AISHELL.pth").is_file()]
+        with_pth = [(d, p) for d, p in valid if _train_weight(d)]
         if with_pth:
             return with_pth[0]
         dirs = "、".join(str(d) for d, _ in valid)
         raise RuntimeError(
-            "微调需要训练权重 G_AISHELL.pth（约 477MB），但在候选底模目录里都没找到："
-            f"{dirs}。请在「引擎中心 → 离线语音包」重新下载"
+            "微调需要训练权重 G_*.pth（AISHELL3 为 G_AISHELL.pth，约 477MB），"
+            f"但在候选底模目录里都没找到：{dirs}。请在「引擎中心 → 离线语音包」重新下载"
             "（HuggingFace 仓库 csukuangfj/vits-zh-aishell3 自带该文件，随整仓下载），"
             "或用「补齐微调训练权重」只单独下拉该文件。"
         )
@@ -84,6 +97,7 @@ def _reference_asr_pairs(spec: dict, work_dir: Path, source_kind: str,
         return pairs
     from . import asr as asr_mod
     from .audio_io import slice_reference
+    from .sources import _log_slice_quality, cleaned_reference_wav
 
     ref_audio = spec.get("ref_audio") or ""
     if source_kind == "reference":
@@ -93,12 +107,16 @@ def _reference_asr_pairs(spec: dict, work_dir: Path, source_kind: str,
     elif ref_audio and Path(ref_audio).is_file():
         # 真声入训是**增强项**：参考音频是音乐/噪声/过短时 slice_reference
         # 会抛错，但三大模型语料本身仍可微调，绝不能因此让整个构建失败。
+        # 切片前先做**全时间线**净化（P1-B）：切片会 ×3 加权进训练集并作为
+        # 目标声纹 / F0 锚点，带噪真声等于把噪声学进音色。
         try:
-            clips, report = slice_reference(ref_audio, sr=16000)
+            ref_for_slices = cleaned_reference_wav(
+                ref_audio, work_dir / "corpus" / ".ref_clean.wav")
+            clips, report = slice_reference(ref_for_slices, sr=16000)
         except Exception as e:  # noqa: BLE001
             log("warn", f"参考音频切片失败（{e}）；已跳过真声入训，改用纯三大模型语料")
             return pairs
-        log("info", f"参考音频切出 {len(clips)} 段有效人声；质检：{report['hint']}")
+        _log_slice_quality(report, len(clips))
         out_dir = work_dir / "corpus" / "reference"
         slice_paths = [save_wav(out_dir / f"ref-{i:03d}.wav", c, 16000)
                        for i, c in enumerate(clips)]
@@ -244,13 +262,20 @@ def calibrate_synth_params(target_f0: float, gen_f0: float,
     **0.8/1.0/1.15 并需 ~8% 电平补偿** —— 手机会用一组与"最像目标"无关的
     参数合成，听感薄/快/亮，即「本地试听像、手机上不像」的直接原因之一。
 
-    标定规则（全部由实测指标驱动，无硬编码音色档位）：
-    - `noise_scale`：合成 F0 相对目标越高频越细，先验方差应越收敛 → 目标
-      F0 高于底模中位 100Hz 以上时收紧（0.8），否则用底模缺省 0.667；
-    - `noise_scale_w`：与 noise_scale 同向但幅度减半（时长先验对音色影响
-      小于频谱先验）；
-    - `length_scale`：合成 F0 低于目标时语速偏慢（音区与时长正相关），按
-      半音差线性补偿，钳制 1.0~1.2（实测 1.15 最优，超 1.2 韵律会拖沓）；
+    标定规则（数值来自实测听感，机理注释如实标注置信度）：
+    - `noise_scale`：VITS 中该值**乘在先验 std 上**，取值越大采样方差越大。
+      目标 F0 高于底模中位 100Hz 以上时取 0.8（底模缺省 0.667），实测听感
+      更贴合（11-11 报告 §5.3）。⚠️ 机理注释修正（2026-11-21）：旧注释写
+      "先验方差应越收敛 → 取 0.8"，方向说反了 —— 0.8 是**放大**方差而非
+      收紧；收益更可能来自更大的采样方差覆盖高音区极值，而非"收敛"。
+      数值维持实测最优，方向-效果关系待 analysis/ab_synth_params.py 的
+      F0 方差扫描确认后再决定是否调整；
+    - `noise_scale_w`：与 noise_scale 同向（0.9 > 0.8，同样是放大时长采样
+      方差）。旧注释"幅度减半/更收敛"与数值方向同样矛盾，一并修正；
+    - `length_scale`：合成 F0 低于目标时按半音差线性补偿，钳制 1.0~1.2
+      （实测 1.15 听感最优，超 1.2 韵律会拖沓）。⚠️ VITS 中 length_scale
+      只缩放时长预测器输出（语速），**不改变基频 F0** —— 该补偿是听感
+      层面的韵律/节奏调整，不是音高补偿（P2-1，待 A/B 确认后决定去留）；
     - 语料 <60s 时补偿减半：短语料训练出的音区本身方差大，过度补偿会把
       随机噪声放大成系统性偏移。
 
@@ -278,68 +303,147 @@ def calibrate_synth_params(target_f0: float, gen_f0: float,
     }
 
 
+def _hf_energy_ratio(wav: np.ndarray, sr: int, lo_hz: float = 3000.0) -> float:
+    """高频能量占比：≥lo_hz 频带能量 / 总能量（用于"发闷"检测）。
+
+    全段 FFT 足够探针用（不需要 Welch 平滑）；空/静音返回 0。对比口径：
+    参考语料必须先重采样到**模型采样率**再算，否则 16k 语料天然多出
+    4k 以上的能量，比较无意义。
+    """
+    x = np.asarray(wav, np.float32).reshape(-1)
+    if x.size < 512:
+        return 0.0
+    spec = np.abs(np.fft.rfft(x)) ** 2
+    freqs = np.fft.rfftfreq(x.size, 1.0 / sr)
+    total = float(spec.sum())
+    if total <= 0:
+        return 0.0
+    return float(spec[freqs >= lo_hz].sum() / total)
+
+
 def _delivery_probe(model: VitsModel, frontend: TextFrontend, speaker_id: int,
                     speeds: tuple[float, ...] = (0.9, 1.0, 1.1),
-                    *, ref_rms: float = 0.0) -> dict:
+                    *, ref_rms: float = 0.0, synth_params: dict | None = None,
+                    ref_hf_ratio: float = 0.0) -> dict:
     """交付态多内容 × 多语速回归：返回实测时长/RMS/F0 与失败原因。
+
+    `synth_params`（2026-11-21 P0-1）：必须用**交付标定参数**探测 —— 此前写死
+    0.667/0.8/1.0，"判定口径 ≠ 手机口径"，探针通过的参数组合与手机实际用的
+    无关。length_scale 以标定值为基准 × speed（保持多语速回归语义）。
 
     `ref_rms` 给定时（调用方传目标语料的实测电平），额外校验「输出电平是否与目标
     同档」。这一条是 2026-11-11 补的：此前的门槛只有 `rms > 1e-5`（≈只要不是
     全静音就算过），而真实的坏模型输出 RMS 0.0087（仅为目标 0.041 的 1/5）却
     全部通过 —— 听感就是「声音极小、发闷、听不清」。电平由 log-mel L1 直接约束，
-    正常收敛必然落在目标附近，故 4 倍带宽足够严、也不易误杀。
+    正常收敛必然落在目标附近，2026-11-21 从 ±4 倍收紧到 **±3 倍**（正常产物
+    实测聚在 0.7~1.3 倍，3 倍仍有充足裕度；11-11 的坏模型比值 0.21 本来就会被拦）。
+
+    `ref_hf_ratio` 给定时（目标语料在模型采样率下的高频占比），把"发闷"量化：
+    合成高频占比低于目标一半时记为 warning（暂不阻断，待 A/B 数据标定阈值，
+    见 docs/离线语音包质量修复实施记录-2026-11-21.md §P2-2）。
     """
+    sp = synth_params or {}
+    ns = float(sp.get("noise_scale", 0.667))
+    nsw = float(sp.get("noise_scale_w", 0.8))
+    base_ls = float(sp.get("length_scale", 1.0))
     checks: list[dict] = []
     problems: list[str] = []
-    lo = ref_rms / 4.0 if ref_rms > 0 else 0.0
-    hi = ref_rms * 4.0 if ref_rms > 0 else 0.0
+    warnings: list[str] = []
+    lo = ref_rms / 3.0 if ref_rms > 0 else 0.0
+    hi = ref_rms * 3.0 if ref_rms > 0 else 0.0
     for ti, text in enumerate(DELIVERY_TEXTS):
         ids = frontend(text)
         for speed in speeds:
-            wav = model.synth(ids, speaker_id, noise_scale=0.667,
-                              noise_scale_w=0.8, length_scale=float(speed))
+            ls = base_ls * float(speed)
+            wav = model.synth(ids, speaker_id, noise_scale=ns,
+                              noise_scale_w=nsw, length_scale=ls)
             rms = float(np.sqrt(np.mean(np.square(wav)))) if wav.size else 0.0
             dur = float(wav.size) / max(1, model.sample_rate)
             f0 = f0_median(wav, model.sample_rate)
+            hf = _hf_energy_ratio(wav, model.sample_rate)
             ok = dur >= 0.25 and rms > 1e-5 and (ref_rms <= 0 or lo <= rms <= hi)
-            checks.append({
+            check = {
                 "text_index": ti,
-                "length_scale": float(speed),
+                "length_scale": round(ls, 4),
                 "duration_s": round(dur, 2),
                 "rms": round(rms, 6),
                 "f0": round(float(f0), 1),
+                "hf_ratio": round(hf, 5),
                 "ok": bool(ok),
-            })
+            }
+            checks.append(check)
             if not ok:
                 reason = (f"时长 {dur:.2f}s / rms {rms:.2e}"
                           + (f"（目标电平 {ref_rms:.3f}，合理区间 {lo:.3f}~{hi:.3f}）"
                              if ref_rms > 0 else ""))
                 problems.append(f"第 {ti + 1} 句 @{speed:.1f}x 输出异常（{reason}）")
+            elif ref_hf_ratio > 0 and hf < ref_hf_ratio * 0.5:
+                msg = (f"第 {ti + 1} 句 @{speed:.1f}x 高频占比 {hf:.4f} 不足目标 "
+                       f"{ref_hf_ratio:.4f} 的一半（听感发闷）")
+                warnings.append(msg)
+                log("warn", f"交付态发闷告警：{msg}")
     return {"ok": not problems, "checks": checks, "problems": problems,
-            "ref_rms": round(float(ref_rms), 5)}
+            "warnings": warnings,
+            "ref_rms": round(float(ref_rms), 5),
+            "ref_hf_ratio": round(float(ref_hf_ratio), 5)}
 
 
 def _intelligibility_probe(model: VitsModel, frontend: TextFrontend,
                            speaker_id: int, data_dir: str | None,
-                           max_sentences: int = 2) -> dict:
+                           max_sentences: int = 2, *,
+                           synth_params: dict | None = None,
+                           baseline_model: VitsModel | None = None) -> dict:
     """交付态可懂度回验（2026-11-13 新增，N13）：把交付模型合成的句子用 ASR
     转写回来与源文本比对 —— 拦「音区对上了但发音糊掉/说不出字」的坏模型。
 
-    - CER ≥ 0.8 计入 problems（合成音频几乎无法辨识内容，阻断构建）；
-      0.5~0.8 仅告警（8 kHz 电话音质下 ASR 的本底误差区间，不阻断避免误杀）；
-    - ASR 未就绪 → 跳过（增强项，绝不因缺少 ASR 而阻断构建）；
-    - 采样参数与交付态一致（noise_scale=0.667 / noise_scale_w=0.8 / 1.0x）。
+    - 阈值**按底模本底校准**（2026-11-21 P2-2）：先用底模（`baseline_model`，
+      同带宽同文本）合成同批句子测 ASR 基线 CER，阻断线 = min(0.8, max(0.5,
+      基线 + 0.25))、告警线 = min(阻断线, max(0.3, 基线 + 0.15))。旧实现写死
+      0.5/0.8：0.5~0.8 的宽告警带正好可能放进"发音糊但没到完全不可辨"的坏
+      模型；本底校准后，正常底模基线（实测约 0.05~0.15）会把阻断线收紧到
+      ~0.4 而不误杀。底模本底测不出时回退旧的 0.5/0.8；
+    - `synth_params`：用交付标定参数合成（与手机口径一致，P0-1）；
+    - ASR 未就绪 → 跳过（增强项，绝不因缺少 ASR 而阻断构建）。
     """
     from . import asr as asr_mod
     rec = asr_mod.try_load(data_dir)
     if rec is None:
         return {"ok": True, "skipped": "ASR 未就绪，跳过可懂度回验", "checks": []}
+    sp = synth_params or {}
+    ns = float(sp.get("noise_scale", 0.667))
+    nsw = float(sp.get("noise_scale_w", 0.8))
+    ls = float(sp.get("length_scale", 1.0))
+    texts = DELIVERY_TEXTS[:max(1, max_sentences)]
     checks: list[dict] = []
     problems: list[str] = []
-    for text in DELIVERY_TEXTS[:max(1, max_sentences)]:
+
+    # ── 底模本底校准：同文本、同采样参数，用底模（sid=0）测 ASR 基线 CER ──
+    baseline_cer: float | None = None
+    if baseline_model is not None:
+        base_cers: list[float] = []
+        for text in texts:
+            ref = _norm_zh(text)
+            if not ref:
+                continue
+            try:
+                bw = baseline_model.synth(frontend(text), 0, noise_scale=ns,
+                                          noise_scale_w=nsw, length_scale=ls)
+                bw16 = resample(np.asarray(bw, np.float32),
+                                baseline_model.sample_rate, 16000)
+                bhyp = asr_mod.clean_text(rec.transcribe(bw16))
+            except Exception as e:  # noqa: BLE001
+                log("warn", f"底模本底 CER 测量失败（回退固定阈值 0.5/0.8）：{e}")
+                break
+            base_cers.append(_cer(_norm_zh(bhyp), ref))
+        if base_cers:
+            baseline_cer = float(np.median(base_cers))
+    block = 0.8 if baseline_cer is None else min(0.8, max(0.5, baseline_cer + 0.25))
+    warn_at = 0.5 if baseline_cer is None else min(block, max(0.3, baseline_cer + 0.15))
+
+    for text in texts:
         ids = frontend(text)
-        wav = model.synth(ids, speaker_id, noise_scale=0.667,
-                          noise_scale_w=0.8, length_scale=1.0)
+        wav = model.synth(ids, speaker_id, noise_scale=ns,
+                          noise_scale_w=nsw, length_scale=ls)
         # ASR 工作在 16 kHz：交付模型是 8 kHz，先升采样再送（频带对应关系不变）
         try:
             wav16 = resample(np.asarray(wav, np.float32), model.sample_rate, 16000)
@@ -352,12 +456,18 @@ def _intelligibility_probe(model: VitsModel, frontend: TextFrontend,
             continue
         cer = _cer(_norm_zh(hyp), ref)
         checks.append({"text": ref[:12], "cer": round(cer, 3), "asr": hyp[:24]})
-        if cer >= 0.8:
+        if cer >= block:
             problems.append(f"「{text[:12]}…」CER {cer:.2f}（合成音频几乎无法辨识内容）")
-        elif cer >= 0.5:
+        elif cer >= warn_at:
             log("warn", f"可懂度告警：「{text[:12]}…」CER {cer:.2f}"
-                        "（落在 8k 音质下 ASR 本底误差区间，未阻断）")
-    return {"ok": not problems, "checks": checks, "problems": problems}
+                        f"（底模本底 {baseline_cer if baseline_cer is not None else '≈'}"
+                        f"，告警线 {warn_at:.2f}，未阻断）")
+    out = {"ok": not problems, "checks": checks, "problems": problems}
+    if baseline_cer is not None:
+        out["baseline_cer"] = round(baseline_cer, 3)
+        out["block_cer"] = round(block, 2)
+        out["warn_cer"] = round(warn_at, 2)
+    return out
 
 
 def run_build(spec: dict) -> dict:
@@ -459,12 +569,29 @@ def run_build(spec: dict) -> dict:
     frontend = TextFrontend(base_dir,
                             punctuation=model.meta.get("punctuation"),
                             add_blank=model.add_blank)
-    target, n_clips = target_embedding(encoder, clips, 16000, model.sample_rate)
-    log("info", f"目标声纹来自 {n_clips} 段音频，共 {sum(c.size/16000 for c in clips):.1f}s")
+    # ── 真声锚点（P1-C，2026-11-21）：真声切片是流水线里唯一无偏的目标样本 ──
+    # 仿音语料相对真声有系统性偏差（README §2.6 自测：F0 −2.4 半音、300–800Hz
+    # 厚度差 −4.9 dB）。此前目标声纹 / target_f0 / 电平基准全部取自「仿音为主
+    # 的混合语料」，验收存在循环论证：把仿音平均学得再像也能拿高分，但与目标
+    # 本人仍有偏差。混合来源且真声素材足够（≥3s）时，改用**纯真声**做声纹 /
+    # F0 / 电平锚点；仿音语料只进训练集，不参与验收度量。
+    real_clips = [decoded[p] for p in decoded if Path(p).parent.name == "reference"]
+    real_seconds = sum(c.size / 16000 for c in real_clips)
+    use_real_anchor = (bool(real_clips) and real_seconds >= 3.0
+                       and len(real_clips) < len(clips))
+    anchor_clips = real_clips if use_real_anchor else clips
+    if use_real_anchor:
+        log("info", f"目标声纹/F0/电平锚点：真声切片（{len(real_clips)} 段 / "
+                    f"{real_seconds:.1f}s）—— 仿音语料仅用于训练，不参与验收")
+    elif real_clips and len(real_clips) < len(clips):
+        log("info", f"真声切片仅 {real_seconds:.1f}s（<3s），"
+                    "声纹/F0/电平锚点退回混合语料口径")
+    target, n_clips = target_embedding(encoder, anchor_clips, 16000, model.sample_rate)
+    log("info", f"目标声纹来自 {n_clips} 段锚点音频，共 {sum(c.size/16000 for c in anchor_clips):.1f}s")
 
-    # 参考音频的基频（多片段取中位数）：音高对不上时，声纹再"像"听起来也是别人
+    # 锚点音频的基频（多片段取中位数）：音高对不上时，声纹再"像"听起来也是别人
     f0s = []
-    for c in clips:
+    for c in anchor_clips:
         f = f0_median(c, 16000)
         if f > 0:
             f0s.append(f)
@@ -570,41 +697,51 @@ def run_build(spec: dict) -> dict:
                     f"{ds_info['kept']} 段 / 丢弃 {ds_info['dropped']} 段）；"
                     f"音色语料中位基频 {ds_info['f0_median']:.1f}Hz")
 
-        g_pth = base_dir / "G_AISHELL.pth"
-        if not g_pth.is_file():
-            raise RuntimeError(f"找不到预训练权重 {g_pth}，无法微调")
-        # ── 训练预算自适应（B 修复，2026-11-16）──
+        g_pth = _train_weight(base_dir)
+        if g_pth is None:
+            raise RuntimeError(
+                f"底模目录 {base_dir} 里没有训练权重（G_*.pth，AISHELL3 为 "
+                "G_AISHELL.pth），无法微调"
+            )
+        # ── 训练预算自适应（B 修复，2026-11-16；2026-11-21 放开档位限制）──
         # 此前 epochs 默认写死 12，而项目自己的实测记录（sources.py 语料注释、
         # 11-11 报告）表明：高音女声（target_f0 高于底模范围）需要 ≥100 句语料
         # + 30~50 epochs 才能音区达标；12 轮只够"初步成形"。
-        # 现按两个实测指标自适应：
+        # 按两个实测指标自适应：
         # 1. 音区难度 = target_f0 超出底模 F0 分布的程度（半音）；
         # 2. 语料量 = 实际入训秒数。
-        # 显式传 epochs 的调用方仍以其为准（不静默改写 UI 承诺），只告警。
+        # 2026-11-21（P1-A）：旧条件 `not _explicit_epochs or epochs < 12` 会让
+        # 显式传 12 的调用方（CLI 默认值、UI 标准档）**永远吃不到**音区难度
+        # 加成，只有极速档（3 轮）会被上调 —— 档位语义反转（fast 实际训练量
+        # 反超 standard）。现在**始终计算** `_auto`，只在 `_auto > epochs` 时
+        # 上调（不下调）：显式轮数被尊重为下限，不足时上调并告警说明。
+        # `epochs=0/None` 视为「未指定」（交给自适应），CLI 默认已改为 0。
         corpus_seconds = sum(c.size / 16000 for c in clips)
-        _explicit_epochs = spec.get("epochs") is not None
+        _explicit_epochs = spec.get("epochs") is not None and int(spec.get("epochs") or 0) > 0
         epochs = int(spec.get("epochs") or 0) or 12  # 未指定时的原始基线
-        if not _explicit_epochs or epochs < 12:
-            # 音区难度：底模 F0 分布中位数来自 bank 抽样（24 档采样足够稳）
-            bank_f0s = []
-            for sid in range(0, model.n_speakers, max(1, model.n_speakers // 24)):
-                f = f0_median(model.synth(frontend(CALIB_SENTENCES[0]), sid,
-                                          noise_scale=0.0, noise_scale_w=0.0),
-                              model.sample_rate)
-                if f > 0:
-                    bank_f0s.append(f)
-            _med = float(np.median(bank_f0s)) if bank_f0s else 0.0
-            _diff = abs(semitones(target_f0, _med)) if (target_f0 > 0 and _med > 0) else 0.0
-            # 语料量：项目实测 100 句 ≈ 400s 需要 30~50 轮；每 120s 一档
-            _by_corpus = 12 + min(28, int(corpus_seconds // 120) * 6)
-            # 音区难度：每超 1 个半音 +4 轮（5.2 半音 → +20）
-            _by_pitch = 12 + int(_diff * 4)
-            _auto = min(max(_by_corpus, _by_pitch), 50)
-            if _auto > epochs:
-                log("info", f"训练预算自适应：{epochs} → {_auto} 轮"
-                            f"（语料 {corpus_seconds:.0f}s → {_by_corpus} 档；"
-                            f"音区难度 {_diff:.1f} 半音 → {_by_pitch} 档；上限 50）")
-                epochs = _auto
+        # 音区难度：底模 F0 分布中位数来自 bank 抽样（24 档采样足够稳）
+        bank_f0s = []
+        for sid in range(0, model.n_speakers, max(1, model.n_speakers // 24)):
+            f = f0_median(model.synth(frontend(CALIB_SENTENCES[0]), sid,
+                                      noise_scale=0.0, noise_scale_w=0.0),
+                          model.sample_rate)
+            if f > 0:
+                bank_f0s.append(f)
+        _med = float(np.median(bank_f0s)) if bank_f0s else 0.0
+        _diff = abs(semitones(target_f0, _med)) if (target_f0 > 0 and _med > 0) else 0.0
+        # 语料量：项目实测 100 句 ≈ 400s 需要 30~50 轮；每 120s 一档
+        _by_corpus = 12 + min(28, int(corpus_seconds // 120) * 6)
+        # 音区难度：每超 1 个半音 +4 轮（5.2 半音 → +20）
+        _by_pitch = 12 + int(_diff * 4)
+        _auto = min(max(_by_corpus, _by_pitch), 50)
+        if _auto > epochs:
+            log("warn" if _explicit_epochs else "info",
+                f"训练预算自适应：{epochs} → {_auto} 轮"
+                f"（语料 {corpus_seconds:.0f}s → {_by_corpus} 档；"
+                f"音区难度 {_diff:.1f} 半音 → {_by_pitch} 档；上限 50）"
+                + ("；调用方显式轮数低于实测所需，已上调（可在构建参数中直接指定更高轮数）"
+                   if _explicit_epochs else ""))
+            epochs = _auto
         if corpus_seconds < 180.0:
             log("warn", f"语料仅 {corpus_seconds:.0f}s（<3 分钟），当前 {epochs} 轮；"
                         "音色可能只初步成形，音区不达标时训练会自动延长")
@@ -854,25 +991,51 @@ def run_build(spec: dict) -> dict:
                 f"交付态 mtts_speaker_id={meta_sid} 与训练 sid={speaker_id} 不一致；"
                 "组包后手机端会播放错误的说话人"
             )
-    # 目标语料的实测电平作为交付态电平基准（clips 在作用域内，是目标音色的真声/仿音）
-    ref_rms = float(np.sqrt(np.mean(np.square(np.concatenate(clips))))) if clips else 0.0
-    delivery = _delivery_probe(final, frontend, int(speaker_id), ref_rms=ref_rms)
+    # 交付态电平/高频基准：取**锚点**语料的实测值（真声锚点优先，P1-C）。
+    # 高频基准必须先重采样到模型采样率再算 —— 16k 语料天然多出 4kHz 以上
+    # 能量，直接比会误报"发闷"。
+    ref_rms = (float(np.sqrt(np.mean(np.square(np.concatenate(anchor_clips)))))
+               if anchor_clips else 0.0)
+    _ref_hfs = []
+    for c in anchor_clips:
+        try:
+            _ref_hfs.append(_hf_energy_ratio(
+                resample(c, 16000, final.sample_rate), final.sample_rate))
+        except Exception:  # noqa: BLE001
+            continue
+    ref_hf = float(np.median(_ref_hfs)) if _ref_hfs else 0.0
+    # 交付态采样参数唯一来源：标定结果（P0-1）。探针 / 可懂度回验 / 试听与
+    # 手机端 config.yaml 全部读同一组值 —— 判定口径 = 试听口径 = 手机口径。
+    delivery_params = dict(_sp) if _sp else {"noise_scale": 0.667,
+                                             "noise_scale_w": 0.8,
+                                             "length_scale": 1.0}
+    delivery = _delivery_probe(final, frontend, int(speaker_id), ref_rms=ref_rms,
+                               synth_params=delivery_params, ref_hf_ratio=ref_hf)
     if not delivery["ok"]:
         raise RuntimeError(
             "交付态多内容/多语速验证未通过（模型可能已损坏）："
             + "；".join(delivery["problems"][:4])
         )
     log("info", f"交付态回归：{sum(1 for c in delivery['checks'] if c['ok'])}/"
-                f"{len(delivery['checks'])} 项通过（{len(DELIVERY_TEXTS)} 句 × 3 种语速）")
+                f"{len(delivery['checks'])} 项通过"
+                f"（{len(DELIVERY_TEXTS)} 句 × 3 种语速，交付参数 "
+                f"ns={delivery_params['noise_scale']} / nsw={delivery_params['noise_scale_w']} / "
+                f"ls={delivery_params['length_scale']}）")
     # ── 可懂度回验（N13）：拦"音区对上了但发音糊掉"的坏模型 ──
-    intel = _intelligibility_probe(final, frontend, int(speaker_id), spec.get("data_dir"))
+    intel = _intelligibility_probe(final, frontend, int(speaker_id), spec.get("data_dir"),
+                                   synth_params=delivery_params, baseline_model=model)
     if not intel.get("ok", True):
         raise RuntimeError("交付态可懂度回验未通过："
                            + "；".join(intel.get("problems", [])[:2]))
     if intel.get("checks"):
-        log("info", f"可懂度回验：{len(intel['checks'])} 句合成音频经 ASR 还原比对通过")
+        log("info", f"可懂度回验：{len(intel['checks'])} 句合成音频经 ASR 还原比对通过"
+                    + (f"（底模本底 CER {intel['baseline_cer']}，阻断线 {intel['block_cer']}）"
+                       if "baseline_cer" in intel else ""))
     preview_ids = frontend(preview_text)
-    preview = final.synth(preview_ids, speaker_id, noise_scale=0.667, noise_scale_w=0.8)
+    preview = final.synth(preview_ids, speaker_id,
+                          noise_scale=float(delivery_params["noise_scale"]),
+                          noise_scale_w=float(delivery_params["noise_scale_w"]),
+                          length_scale=float(delivery_params["length_scale"]))
     preview_path = save_wav(work_dir / f"preview-{voice_code}.wav", preview, final.sample_rate)
 
     # ── finetune 裁定终审：音区 + 相似度双门槛 ─────────────────

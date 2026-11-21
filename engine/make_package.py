@@ -68,12 +68,21 @@ def yaml_float(v: float) -> str:
 
 
 def build_config(engine: str, code: str, name: str, sid: int, sample_rate: int,
-                 gender: int, desc: str | None, avatar: str | None) -> str:
+                 gender: int, desc: str | None, avatar: str | None,
+                 synth_params: dict | None = None) -> str:
+    """生成 config.yaml。
+
+    `synth_params`（P0-1，2026-11-21）：**必须传** run_build 标定结果
+    （`meta["synth_params"]`）。此前写死 0.667/0.8/1.0 —— CLI 打的包在手机上
+    永远用未标定的底模缺省参数，而构建期判定/本地试听用的是标定值，即
+    「本地像、手机不像」的直接根因之一。缺省（理论上不该发生）才回退通用值。
+    """
+    sp = synth_params or {}
     param = json.dumps({
         "modelDir": code,
-        "noiseScale": 0.667,
-        "noiseScaleW": 0.8,
-        "lengthScale": 1.0,
+        "noiseScale": float(sp.get("noise_scale", 0.667)),
+        "noiseScaleW": float(sp.get("noise_scale_w", 0.8)),
+        "lengthScale": float(sp.get("length_scale", 1.0)),
         "threadNumber": 4,
         "provider": "cpu",
         "speakerId": str(sid),
@@ -129,10 +138,15 @@ README = """「{name}」离线语音包
 
 def zip_package(model_dir: Path, out_zip: Path, engine: str, code: str, voice_name: str,
                 sid: int, sample_rate: int, gender: int, desc: str | None,
-                avatar: Path | None) -> dict:
-    """按真机解压逻辑打包：先写所有目录条目，再写文件。"""
+                avatar: Path | None, synth_params: dict | None = None) -> dict:
+    """按真机解压逻辑打包：先写所有目录条目，再写文件。
+
+    `synth_params`：构建标定的交付态采样参数（P0-1），写进 config.yaml 的
+    param —— 与 Rust 组包器读 ONNX metadata `mtts_*` 键同源。
+    """
     cfg = build_config(engine, code, voice_name, sid, sample_rate, gender, desc,
-                       f"{code}{avatar.suffix}" if avatar else None)
+                       f"{code}{avatar.suffix}" if avatar else None,
+                       synth_params=synth_params)
     eng = build_engines(engine)
 
     files: list[tuple[str, Path]] = []
@@ -182,8 +196,38 @@ def zip_package(model_dir: Path, out_zip: Path, engine: str, code: str, voice_na
     return {"files": len(files), "dirs": len(dirs)}
 
 
-def verify(out_zip: Path, engine: str, code: str) -> dict:
-    """自检：真机导入的四条硬性条件。"""
+def _parse_param_from_config(cfg_text: str) -> dict | None:
+    """从 config.yaml 提取 param JSON（单引号 YAML 标量包 JSON，无内部单引号）。"""
+    for line in cfg_text.splitlines():
+        s = line.strip()
+        if s.startswith("param:"):
+            raw = s[len("param:"):].strip()
+            if raw.startswith("'") and raw.endswith("'"):
+                raw = raw[1:-1].replace("''", "'")
+            try:
+                return json.loads(raw)
+            except Exception:  # noqa: BLE001
+                return None
+    return None
+
+
+def _param_close(got, want, tol: float = 1e-6) -> bool:
+    """包内 param 与标定值的浮点一致性（None/非法值一律算不一致）。"""
+    try:
+        return got is not None and abs(float(got) - float(want)) <= tol
+    except (TypeError, ValueError):
+        return False
+
+
+def verify(out_zip: Path, engine: str, code: str,
+           expect_params: dict | None = None) -> dict:
+    """自检：真机导入的四条硬性条件 + 标定参数一致性（P0-1 防回归）。
+
+    `expect_params` 给定时（run_build 标定结果），逐键核对包内
+    config.yaml 的 noiseScale/noiseScaleW/lengthScale 与标定值一致 ——
+    此前 CLI 打包路径曾整段绕过标定，靠本自检确保「标定 → 包内 param」
+    贯穿不再断链。
+    """
     with zipfile.ZipFile(out_zip) as z:
         infos = z.infolist()
         dirs = {i.filename.rstrip("/") for i in infos if i.is_dir()}
@@ -214,6 +258,15 @@ def verify(out_zip: Path, engine: str, code: str) -> dict:
             "no_noise": not any(".download_complete" in n or "__MACOSX" in n for n in files),
             "model_under_engine": any(n.startswith(f"{engine}/{code}/") and n.endswith(".onnx") for n in files),
         }
+        if expect_params:
+            cfg_text = z.read("config.yaml").decode("utf-8") if "config.yaml" in files else ""
+            got = _parse_param_from_config(cfg_text) or {}
+            checks["param_matches_calibration"] = all(
+                _param_close(got.get(k), float(v))
+                for k, v in (("noiseScale", expect_params.get("noise_scale")),
+                             ("noiseScaleW", expect_params.get("noise_scale_w")),
+                             ("lengthScale", expect_params.get("length_scale")))
+            )
         return {"ok": all(checks.values()), "checks": checks,
                 "missing_dirs": sorted(missing), "entries": len(infos),
                 "dirs": sorted(dirs), "files": files, "order": names[:4]}
@@ -235,7 +288,12 @@ def main() -> int:
     ap.add_argument("--source", default="index",
                     choices=["index", "gsv", "breeze", "reference"],
                     help="音色来源；finetune 需要带文本的 TTS 语料，故默认 index")
-    ap.add_argument("--epochs", type=int, default=12, help="微调轮数")
+    ap.add_argument("--epochs", type=int, default=0,
+                    help="微调轮数；0（默认）= 按语料量与音区难度自适应（推荐，"
+                         "高音目标实测需 30~50 轮）。显式指定时作为下限，实测不足仍会上调并告警")
+    ap.add_argument("--corpus-size", type=int, default=100,
+                    help="转译语料句数（默认 100，实测高音目标音区达标需 ≥100 句；"
+                         "30 句只够『初步成形』）")
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--iterations", type=int, default=200)
     ap.add_argument("--out", default=None, help="输出 zip 路径")
@@ -263,6 +321,7 @@ def main() -> int:
         "mode": args.mode,
         "voice_code": code,
         "epochs": args.epochs,
+        "corpus_size": max(1, int(args.corpus_size)),
         "batch_size": args.batch_size,
         "data_dir": str(data),
         "work_dir": str(work),
@@ -275,16 +334,21 @@ def main() -> int:
     })
 
     stage("pack", "正在按真机解压规则打包…")
+    synth_params = meta.get("synth_params") or {}
     avatar = Path(args.avatar) if args.avatar and Path(args.avatar).is_file() else None
     info = zip_package(Path(meta["model_dir"]), out_zip, args.engine, code, args.name,
                        int(meta["speaker_id"]), int(meta["sample_rate"]), args.gender,
-                       args.desc, avatar)
+                       args.desc, avatar, synth_params=synth_params or None)
 
     stage("verify", "正在自检产出包…")
-    v = verify(out_zip, args.engine, code)
+    v = verify(out_zip, args.engine, code, expect_params=synth_params or None)
     if not v["ok"]:
         fail(f"自检未通过：{v}")
         return 2
+    if synth_params:
+        log("info", f"包内 param 与标定值一致：noiseScale={synth_params['noise_scale']} / "
+                    f"noiseScaleW={synth_params['noise_scale_w']} / "
+                    f"lengthScale={synth_params['length_scale']}")
 
     log("info", f"包体积：{out_zip.stat().st_size / 2**20:.1f} MiB")
     log("info", f"目录条目 {len(v['dirs'])} 个：{v['dirs']}")

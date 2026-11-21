@@ -27,6 +27,30 @@ def _parse_spec(args) -> dict:
     return json.loads(raw)
 
 
+def _delivery_synth_params(model) -> dict:
+    """交付态采样参数：优先 ONNX metadata 的 `mtts_*` 标定键。
+
+    P0-1（2026-11-21）：这是**第 5 个采样参数出口**（UI 交互试听走本命令）。
+    此前写死 VitsModel.synth 缺省 0.667/0.8/1.0，而手机端用标定值 —— 用户
+    制作全程耳朵听到的参数与交付参数无关，即「本地试听像、手机不像」。
+    现与 Rust 组包器（packager.rs::resolve_speaker_params）同源：读同一组
+    metadata 键，缺省回退同一组通用值。
+    """
+
+    def _f(key: str, default: float) -> float:
+        try:
+            v = model.meta.get(key)
+            return float(v) if v is not None and str(v).strip() != "" else default
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "noise_scale": _f("mtts_noise_scale", 0.667),
+        "noise_scale_w": _f("mtts_noise_scale_w", 0.8),
+        "length_scale": _f("mtts_length_scale", 1.0),
+    }
+
+
 def cmd_probe(args) -> None:
     info: dict = {"python": sys.version.split()[0], "executable": sys.executable, "deps": {}}
     for m in ("numpy", "scipy", "soundfile", "librosa", "onnx", "onnxruntime", "transformers", "torch"):
@@ -43,19 +67,21 @@ def cmd_probe(args) -> None:
         info["gpu"] = {"available": False, "name": None}
     try:
         info["ffmpeg"] = find_ffmpeg()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         info["ffmpeg"] = f"MISSING: {e}"
     try:
-        from .build import _find_base_model
+        from .build import _find_base_model, _train_weight
         d, p = _find_base_model({"data_dir": args.data_dir, "base_model_dir": args.base_model_dir})
         import onnxruntime as ort
         s = ort.InferenceSession(str(p), providers=["CPUExecutionProvider"])
-        # 顺带报告微调所需训练权重是否就位（finetune 路线的前置；缺则只能走 adapt/match）
-        g_pth = d / "G_AISHELL.pth"
+        # 顺带报告微调所需训练权重是否就位（finetune 路线的前置；缺则只能走
+        # adapt/match）。G_*.pth 通配：兼容 16kHz 备选底模（zh-ll 等）的命名。
+        g_pth = _train_weight(d)
         info["base_model"] = {
             "dir": str(d), "onnx": p.name,
-            "train_weight": g_pth.is_file(),
-            "train_weight_mb": round(g_pth.stat().st_size / 2**20, 1) if g_pth.is_file() else 0.0,
+            "train_weight": g_pth is not None,
+            "train_weight_file": g_pth.name if g_pth else None,
+            "train_weight_mb": round(g_pth.stat().st_size / 2**20, 1) if g_pth else 0.0,
             "meta": dict(s.get_modelmeta().custom_metadata_map),
         }
     except Exception as e:  # noqa: BLE001
@@ -89,9 +115,21 @@ def cmd_synth(args) -> None:
         add_blank=model.add_blank,
     )
     ids = frontend(spec.get("text") or "今天天气很好，我们一起去公园散步吧。")
-    wav = model.synth(ids, int(spec.get("sid", 0)))
+    # 交付标定参数优先（P0-1）；spec 显式给定的键仍可覆盖（开发调试用）
+    p = _delivery_synth_params(model)
+    if spec.get("noise_scale") is not None:
+        p["noise_scale"] = float(spec["noise_scale"])
+    if spec.get("noise_scale_w") is not None:
+        p["noise_scale_w"] = float(spec["noise_scale_w"])
+    if spec.get("length_scale") is not None:
+        p["length_scale"] = float(spec["length_scale"])
+    wav = model.synth(ids, int(spec.get("sid", 0)),
+                      noise_scale=p["noise_scale"],
+                      noise_scale_w=p["noise_scale_w"],
+                      length_scale=p["length_scale"])
     out = save_wav(spec["out"], wav, model.sample_rate)
-    done(out=out, sample_rate=model.sample_rate, samples=int(wav.size), n_speakers=model.n_speakers)
+    done(out=out, sample_rate=model.sample_rate, samples=int(wav.size),
+         n_speakers=model.n_speakers, synth_params=p)
 
 
 def main(argv=None) -> int:
