@@ -165,15 +165,66 @@ def quality_metrics(sample: np.ndarray, sr: int) -> dict:
     }
 
 
+# ── 声纹相似度（2026-11-22）：候选择优的第三个度量 ──────────────────
+# 编码器/参考嵌入都惰性加载并缓存：pick_best 一次要评 2~3 个候选，
+# 编码器（CMN 倒谱，无模型下载）与参考嵌入各加载/计算一次即可。
+# 导入采用「相对优先、绝对兜底」：build 主进程走包导入；语料/试听脚本
+# 按文件路径加载本模块时没有包上下文，回退到 mtts_engine 绝对导入
+#（调用方已把 engine/ 目录放进 sys.path）。
+_SIM_WEIGHT = 20.0
+_SPK_ENC = None
+_REF_EMB: dict[str, np.ndarray] = {}
+
+
+def _speaker_encoder():
+    global _SPK_ENC
+    if _SPK_ENC is None:
+        try:
+            from .speaker import SpeakerEncoder
+        except ImportError:
+            from mtts_engine.speaker import SpeakerEncoder
+        _SPK_ENC = SpeakerEncoder(prefer="cepstral")
+    return _SPK_ENC
+
+
+def _ref_speaker_embedding(ref_path: str | Path) -> np.ndarray:
+    """参考音频的声纹嵌入（按路径缓存；同一参考在一次 pick_best 内不变）。"""
+    key = str(ref_path)
+    if key not in _REF_EMB:
+        x, sr = sf.read(key, always_2d=True)
+        emb = _speaker_encoder().embed(x.mean(axis=1).astype(np.float64), sr,
+                                       model_sr=8000)
+        _REF_EMB[key] = emb
+    return _REF_EMB[key]
+
+
 def score(sample: np.ndarray, sr: int, ref_path: str | Path) -> dict:
-    """越小越像参考音色：包络 RMS 差(dB) + 0.8×|F0 半音差| + 干净度惩罚。"""
+    """越小越像参考音色：包络 RMS 差(dB) + 0.8×|F0 半音差| + 声纹相似度惩罚
+    + 干净度惩罚。
+
+    2026-11-22 新增**声纹相似度**项：包络/F0 都是内容相关的粗粒度度量，
+    候选间"像不像本人"的细微差异抓不到（wr 实测 3 个候选包络分接近但用户
+    听感明显不同）。CMN 倒谱声纹（与验收同口径）直接度量说话人相似度，
+    权重使候选间 0.01 的余弦差 ≈ 0.2 分——与包络项同量级、可参与排序。
+    声纹编码器不可用（引擎目录不在 sys.path）时该项为 0，退回旧口径。
+    """
     grid, ref_db, ref_f0 = _ref_features(ref_path, sr)
     _, sdb = spectral_envelope(sample, sr)
     env_rms = float(np.sqrt(np.mean((sdb - ref_db) ** 2)))
     f0 = f0_median(sample, sr)
     semi = 12 * math.log2(f0 / ref_f0) if f0 > 0 and ref_f0 > 0 else 0.0
     q = quality_metrics(sample, sr)
-    base = env_rms + 0.8 * abs(semi)
+    cos = None
+    try:
+        enc = _speaker_encoder()
+        ref_emb = _ref_speaker_embedding(ref_path)
+        emb = enc.embed(sample, sr, model_sr=8000)
+        cos = float(np.dot(emb, ref_emb)
+                    / (np.linalg.norm(emb) * np.linalg.norm(ref_emb) + 1e-9))
+    except Exception:  # noqa: BLE001 —— 声纹不可用是评分增强项，不阻塞择优
+        cos = None
+    sim_penalty = (1.0 - cos) * _SIM_WEIGHT if cos is not None else 0.0
+    base = env_rms + 0.8 * abs(semi) + sim_penalty
     return {
         "envelope_rms_db": round(env_rms, 3),
         "f0_hz": round(f0, 1), "ref_f0_hz": round(ref_f0, 1),
@@ -181,6 +232,7 @@ def score(sample: np.ndarray, sr: int, ref_path: str | Path) -> dict:
         "noise_floor_dbfs": q["noise_floor_dbfs"],
         "hf_3k_ratio": q["hf_3k_ratio"],
         "quality_penalty": q["penalty"],
+        "speaker_cos": round(cos, 4) if cos is not None else None,
         "score": round(base + q["penalty"], 3),
     }
 

@@ -2513,6 +2513,10 @@ def main() -> None:
             pass
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    # engine/ 目录也入 sys.path：timbre.py 按文件路径加载时没有包上下文，
+    # 其声纹评分项需要绝对导入 mtts_engine.speaker（2026-11-22 新增）。
+    if args.engine_dir and args.engine_dir not in sys.path:
+        sys.path.insert(0, args.engine_dir)
     # ── 自动降噪（默认开启）──────────────────────────────────────
     # IndexTTS-2.5 的 `_load_and_cut_audio` 只做 librosa.load + 15s 截断，
     # 参考音频里的背景声会被 wav2vec2-BERT / CAMPPlus / ref_mel 一并当作音色条件。

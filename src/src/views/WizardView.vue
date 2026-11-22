@@ -336,6 +336,16 @@ const audioUrl = ref("");
 /** 原声参考的 Blob URL（试听完成后自动加载，供"原声 vs 合成"并排对比） */
 const refAudioUrl = ref("");
 const refAudioLoading = ref(false);
+/** 两个 audio 元素的引用：播放互锁用（2026-11-22 用户建议——
+ *  原声与合成同时出声会让 A/B 对比失效） */
+const synthAudioEl = ref<HTMLAudioElement | null>(null);
+const refAudioEl = ref<HTMLAudioElement | null>(null);
+function onSynthPlay() {
+  refAudioEl.value?.pause();
+}
+function onRefPlay() {
+  synthAudioEl.value?.pause();
+}
 
 /** 视频类扩展名：不适合直接做参考音（需要先提音轨） */
 const VIDEO_EXT = ["mp4", "mkv", "mov", "avi", "webm"];
@@ -1504,11 +1514,24 @@ void loadEngineCode();
                         {{ refAudioLoading ? "加载中…" : "加载原声" }}
                       </Button>
                     </div>
-                    <audio v-if="refAudioUrl" :src="refAudioUrl" controls class="w-full" />
+                    <audio
+                      v-if="refAudioUrl"
+                      ref="refAudioEl"
+                      :src="refAudioUrl"
+                      controls
+                      class="w-full"
+                      @play="onRefPlay"
+                    />
                   </div>
                   <div class="space-y-1">
                     <div class="text-2xs text-muted-foreground">合成试听</div>
-                    <audio :src="audioUrl" controls class="w-full" />
+                    <audio
+                      ref="synthAudioEl"
+                      :src="audioUrl"
+                      controls
+                      class="w-full"
+                      @play="onSynthPlay"
+                    />
                   </div>
                   <div class="flex items-center gap-2">
                     <Button
