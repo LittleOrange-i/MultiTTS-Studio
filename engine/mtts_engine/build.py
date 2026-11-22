@@ -1096,16 +1096,19 @@ def run_build(spec: dict) -> dict:
                 + (f"（旧 z 口径 {similarity_z:.2f} 仅作诊断：其参照分布为"
                    "同句合成配对，对跨内容比较系统性偏低）" if similarity_z is not None else ""))
         else:
-            similarity_cos = similarity_z if similarity_z is not None else 0.0
+            # 语料基准不可得的罕见退化路径（verify 未产出声纹/校准缺失）：
+            # similarity_z 可能为 None，格式化前必须兜底（否则 f-string 崩溃）
+            similarity_cos = float(similarity_z) if similarity_z is not None else 0.0
+            _ztxt = f"{similarity_z:.2f}" if similarity_z is not None else "不可得"
             if pitch_opt.get("reachable") and similarity_z is not None and similarity_z >= 2.5:
                 verdict = "微调完成，音区与音色均已达目标"
             elif pitch_opt.get("reachable"):
-                verdict = (f"微调完成，音区达标但音色相似度不足（z={similarity_z:.2f}，"
+                verdict = (f"微调完成，音区达标但音色相似度不足（z={_ztxt}，"
                            f"达标线 2.5）—— 增加语料（提高转译档位）或换更接近的参考音频")
             else:
-                verdict = f"{verdict}；音色相似度 z={similarity_z:.2f}"
+                verdict = f"{verdict}；音色相似度 z={_ztxt}"
             log("info" if "均已达目标" in verdict else "warn",
-                f"交付态相似度：z={similarity_z:.2f}"
+                f"交付态相似度：z={_ztxt}"
                 f"（cos={float(ver.get('cosine') or 0):.4f}，达标线 2.5）")
 
     meta = {

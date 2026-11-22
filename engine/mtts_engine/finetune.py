@@ -977,35 +977,45 @@ def finetune(
 
     intel_history: list[float] = []
 
-    def _intel_gate(ep_now: int) -> None:
-        """可懂度止损判定：连续无改善即提前终止（直接抛错结束训练）。
+    def _intel_gate(ep_now: int, gap_now: float | None) -> None:
+        """可懂度止损判定（2026-11-22 修正裁定权）：只在两处有生杀权——
 
-        - 前半场（ep ≥ max(6, epochs//2)）才开始记录：新说话人嵌入需要预热，
-          开局 CER 高是正常的，不能误杀；
-        - 连续两次 ≥ STUCK 且改善 < MIN_DELTA → 判定"发音糊化且训练无望"；
-        - 计划轮数（ep == epochs）单次 ≥ HOPELESS → 延训段也不可能修复
-          构音问题，直接终止（省掉最多 2×epochs 的延训）。
+        1. **计划轮数结束且音区不达标**（即将进入延训）：垃圾模型延训也修
+           不好构音，单次 CER ≥ HOPELESS 直接终止，不白跑延训段；
+        2. **延训段内**连续两次 CER ≥ STUCK 且无改善 —— 延训方向无望，止损。
+
+        计划预算内的训练**不做可懂度裁决**：热启动惯性下前半场 torch 域
+        CER 天然高企（wr 冒烟实测 ep6→ep9 CER 0.75→1.25，旧条件在此误杀
+        正常训练），与音区判据同理，预算神圣不可砍；音区达标的正常收敛
+        交由交付态回验终审。
         """
-        if ep_now < max(6, epochs // 2):
-            return
+        if gap_now is None or gap_now <= probe_gap_semitones:
+            return  # 音区已达标 / 无音区目标：本轮将正常收敛或已达标，不裁决
         cer = _intel_cer()
         if cer is None:
             return
         intel_history.append(cer)
-        log("info", f"可懂度探针：CER {cer:.2f}（止损线：连续两次 ≥{_INTEL_STUCK_CER:.2f} "
-                    f"且无改善；torch 域口径偏乐观，精判以交付态回验为准）")
-        if ep_now == epochs and cer >= _INTEL_HOPELESS_CER:
-            raise RuntimeError(
-                f"可懂度探针：计划 {epochs} 轮结束时 CER 仍达 {cer:.2f}（≥"
-                f"{_INTEL_HOPELESS_CER:.2f}）—— 发音糊化，延长训练也难以修复，"
-                "提前终止以节省时间。建议：检查语料质量（是否混入噪声/静音句）、"
-                "降低学习率或减少轮数后重试")
+        log("info", f"可懂度探针：CER {cer:.2f}（torch 域口径偏乐观，"
+                    f"止损裁定权仅在延训段与延训前哨；精判以交付态回验为准）")
+        if ep_now == epochs:
+            # 计划轮数结束且音区不达标（走到这里必然 gap > 阈值）→ 即将延训：
+            # 构音糊化（CER 高企）不是轮数能修的，延训前一次裁定
+            if cer >= _INTEL_HOPELESS_CER:
+                raise RuntimeError(
+                    f"可懂度探针：计划 {epochs} 轮结束时 CER 仍达 {cer:.2f}（≥"
+                    f"{_INTEL_HOPELESS_CER:.2f}）且音区不达标 —— 发音糊化，延长训练"
+                    "也难以修复，提前终止以节省时间。建议：检查语料质量（是否混入"
+                    "噪声/静音句）、降低学习率或减少轮数后重试")
+            return  # 未到 hopeless：允许延训，历史留作延训段的连续性判据
+        if ep_now <= epochs:
+            return  # 计划预算内不裁决
+        # ── 延训段：连续无改善即止损 ──
         if (len(intel_history) >= 2
                 and intel_history[-1] >= _INTEL_STUCK_CER
                 and intel_history[-2] >= _INTEL_STUCK_CER
                 and (intel_history[-2] - intel_history[-1]) < _INTEL_MIN_DELTA):
             raise RuntimeError(
-                f"可懂度探针：连续两次 CER 无改善且 ≥{_INTEL_STUCK_CER:.2f}"
+                f"可懂度探针：延训段连续两次 CER 无改善且 ≥{_INTEL_STUCK_CER:.2f}"
                 f"（{intel_history[-2]:.2f} → {intel_history[-1]:.2f}，"
                 f"epoch {ep_now}）—— 训练方向无望，提前终止以节省时间。"
                 "建议：检查语料质量、降低学习率或减少轮数后重试")
@@ -1190,11 +1200,6 @@ def finetune(
             metrics=metrics)
         # 探针 + 验证集评估（epoch 边界）：达标提前收敛；到目标轮数仍不达标
         # 则自动延长一次（用轮数补数据）。
-        # 可懂度探针先行（2026-11-21 失败成本修复）：放在音区探针之前，
-        # "发音糊化"的提前终止优先于"音区达标即止"—— 音区对上了但 CER 高企
-        # 的模型交付态照样会拦下，早抛错能把失败成本压到前半场。
-        if _intel_rec is not None and (ep % probe_every == 0 or ep == epochs):
-            _intel_gate(ep)
         if (ep % probe_every == 0 or ep == epochs) and (target_f0 > 0 or val_ds is not None):
             final_gap = _probe_gap() if target_f0 > 0 else None
             final_vmel = _val_mel()
@@ -1213,28 +1218,36 @@ def finetune(
                                  for k, v in net_d.state_dict().items()}
                                 if net_d is not None else None),
                 }
-            # 音区达标即止（2026-11-22 修复）：提前收敛只在**计划轮数跑满后**允许。
-            # 音区有热启动惯性——wr 实测：热启动 sid=147 与目标音区仅差 0.77 半音，
-            # 第 6 轮探针即"达标"提前收敛，而 KL 还在 22.5（收敛水平 ≈8.5）、
-            # 交付态相似度 z=-0.21（随机水平）——产出音色 ≈ 热启动说话人，与
-            # 目标毫无关系（用户实测"完全不是一个音色"）。自适应预算（epochs）
-            # 是为**音色**定的训练量：音区判据只用于延长训练（不达标时），
-            # 不允许把预算砍掉。语料余弦实测 0.981 ≈ 同人自相似 0.988，
-            # 语料没问题，问题全在训练量被提前终止。
-            if (ep >= epochs and final_gap is not None
-                    and final_gap <= probe_gap_semitones):
-                log("info", f"音区达标（差 {final_gap:.2f} 半音 ≤ {probe_gap_semitones}），"
-                            f"计划轮数已满，epoch {ep} 收敛")
-                break
-            if ep == epochs and not extended:
-                extended = True
-                log("warn", f"{epochs} 轮后音区缺口仍有 {final_gap:.2f} 半音："
-                            f"自动延长训练到 {max_epochs} 轮（数据少时用轮数补）")
-            elif (extended and ep > epochs and final_gap is not None
-                  and best["gap"] is not None and final_gap > best["gap"] + 1.0):
-                log("warn", f"延长训练后探针劣化（{final_gap:.2f} vs 最优 "
-                            f"{best['gap']:.2f}）：早停，恢复最优权重")
-                break
+        # 可懂度止损（2026-11-22 修正执行时机）：放在音区评估**之后**，且只在
+        # 「计划轮数结束且音区不达标（即将延训）」或「延训段」才有裁定权——
+        # 计划预算内的训练不做可懂度裁决：热启动惯性下前半场 torch 域 CER
+        # 天然高企（wr 冒烟实测 ep6→ep9 CER 0.75→1.25，旧条件在此误杀正常
+        # 训练），与音区判据同理，预算神圣不可砍；音区达标的正常收敛交由
+        # 交付态回验终审。
+        if _intel_rec is not None and (ep % probe_every == 0 or ep == epochs):
+            _intel_gate(ep, final_gap)
+        # 音区达标即止（2026-11-22 修复）：提前收敛只在**计划轮数跑满后**允许。
+        # 音区有热启动惯性——wr 实测：热启动 sid=147 与目标音区仅差 0.77 半音，
+        # 第 6 轮探针即"达标"提前收敛，而 KL 还在 22.5（收敛水平 ≈8.5）、
+        # 交付态相似度 z=-0.21（随机水平）——产出音色 ≈ 热启动说话人，与
+        # 目标毫无关系（用户实测"完全不是一个音色"）。自适应预算（epochs）
+        # 是为**音色**定的训练量：音区判据只用于延长训练（不达标时），
+        # 不允许把预算砍掉。语料余弦实测 0.981 ≈ 同人自相似 0.988，
+        # 语料没问题，问题全在训练量被提前终止。
+        if (ep >= epochs and final_gap is not None
+                and final_gap <= probe_gap_semitones):
+            log("info", f"音区达标（差 {final_gap:.2f} 半音 ≤ {probe_gap_semitones}），"
+                        f"计划轮数已满，epoch {ep} 收敛")
+            break
+        if ep == epochs and not extended and target_f0 > 0:
+            extended = True
+            log("warn", f"{epochs} 轮后音区缺口仍有 {final_gap:.2f} 半音："
+                        f"自动延长训练到 {max_epochs} 轮（数据少时用轮数补）")
+        elif (target_f0 > 0 and extended and ep > epochs and final_gap is not None
+              and best["gap"] is not None and final_gap > best["gap"] + 1.0):
+            log("warn", f"延长训练后探针劣化（{final_gap:.2f} vs 最优 "
+                        f"{best['gap']:.2f}）：早停，恢复最优权重")
+            break
 
     # 恢复联合最优权重再落盘（best-checkpoint 早停保护）：G 之外连同判别器
     # 一起恢复，保证落盘 ckpt 里 G 与 D 来自同一轮次（续训的 GAN 状态一致）。
