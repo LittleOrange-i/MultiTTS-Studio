@@ -715,8 +715,11 @@ def run_build(spec: dict) -> dict:
                 bank_f0s.append(f)
         _med = float(np.median(bank_f0s)) if bank_f0s else 0.0
         _diff = abs(semitones(target_f0, _med)) if (target_f0 > 0 and _med > 0) else 0.0
-        # 语料量：项目实测 100 句 ≈ 400s 需要 30~50 轮；每 120s 一档
-        _by_corpus = 12 + min(28, int(corpus_seconds // 120) * 6)
+        # 语料量：项目实测 100 句 ≈ 400s 需要 30~50 轮；每 120s 一档。
+        # 系数 2026-11-22 从 6 上调到 12（261s → 36 轮）：wr 实测 24 轮
+        # （旧公式）的谱形误差仍有 4.6 dB（500-800Hz +6dB，听感"换了个人"），
+        # 36 轮才落到文档经验的 30~50 轮带内；训练时长约 10s/轮，可承受。
+        _by_corpus = 12 + min(48, int(corpus_seconds // 120) * 12)
         # 音区难度：每超 1 个半音 +4 轮（5.2 半音 → +20）
         _by_pitch = 12 + int(_diff * 4)
         _auto = min(max(_by_corpus, _by_pitch), 50)
@@ -1047,19 +1050,63 @@ def run_build(spec: dict) -> dict:
     # 前端 verdictOk 以「均已达目标」为成功词，非成功裁定里不能出现该子串。
     verdict = opt.get("verdict", "")
     similarity_z: float | None = None
-    if mode == "finetune" and ver.get("loadable") and ver.get("z") is not None:
-        similarity_z = float(ver["z"])
+    corpus_ref_cos: float | None = None
+    best_base_cos = float(sims[best_sid])
+    if mode == "finetune" and ver.get("loadable"):
+        # 语料锚定基准（2026-11-22 修正）：语料就是目标音色的已知渲染
+        # （IndexTTS 克隆产物），其「语料→目标」余弦是模型可达的天花板；
+        # 「底模最相似说话人」是地板。z 口径（同句合成音两两配对的分布）
+        # 保留为诊断值：该参照下 μ≈0.988/σ≈0.011，z≥2.5 需要余弦 ≈1.016
+        # > 1.0 —— 数学上不可达，wr/pp 因此全部误报"相似度不足"。
+        try:
+            _coss = []
+            for _w, _t in pairs[:12]:
+                if not _t.strip() or not Path(_w).is_file():
+                    continue
+                _x = decode(_w)
+                _emb = encoder.embed(_x, 16000, model_sr=8000)
+                _coss.append(float(np.dot(_emb, target)
+                                   / (np.linalg.norm(_emb) * np.linalg.norm(target) + 1e-9)))
+            if _coss:
+                corpus_ref_cos = float(np.median(_coss))
+        except Exception as e:  # noqa: BLE001
+            log("warn", f"语料锚定基准计算失败（裁定退回 z 口径诊断）：{e}")
+
+        similarity_cos = float(ver.get("cosine") or 0.0)
+        similarity_z = float(ver.get("z")) if ver.get("z") is not None else None
         pitch_opt = opt.get("pitch") or {}
-        if pitch_opt.get("reachable") and similarity_z >= 2.5:
-            verdict = "微调完成，音区与音色均已达目标"
-        elif pitch_opt.get("reachable"):
-            verdict = (f"微调完成，音区达标但音色相似度不足（z={similarity_z:.2f}，"
-                       f"达标线 2.5）—— 增加语料（提高转译档位）或换更接近的参考音频")
+        if corpus_ref_cos is not None:
+            # 达标线：至少打赢底模最相似说话人，且进入语料渲染的测量噪声带内
+            #（语料逐句余弦方差 ±0.005，留 0.005 余量）
+            floor_cos = max(best_base_cos, corpus_ref_cos - 0.005)
+            similarity_ok = similarity_cos >= floor_cos
+            if pitch_opt.get("reachable") and similarity_ok:
+                verdict = "微调完成，音区与音色均已达目标"
+            elif pitch_opt.get("reachable"):
+                verdict = (f"微调完成，音区达标但音色相似度不足（模型余弦 {similarity_cos:.4f} "
+                           f"< 基准 {floor_cos:.4f}，其中语料渲染 {corpus_ref_cos:.4f} / "
+                           f"底模最相似 {best_base_cos:.4f}）—— 增加语料（提高转译档位）"
+                           "或换更接近的参考音频")
+            else:
+                verdict = (f"{verdict}；音色相似度（模型 {similarity_cos:.4f} / "
+                           f"语料基准 {corpus_ref_cos:.4f}）")
+            log("info" if "均已达目标" in verdict else "warn",
+                f"交付态相似度：模型 cos={similarity_cos:.4f}；语料基准 "
+                f"{corpus_ref_cos:.4f}；底模最相似 {best_base_cos:.4f}"
+                + (f"（旧 z 口径 {similarity_z:.2f} 仅作诊断：其参照分布为"
+                   "同句合成配对，对跨内容比较系统性偏低）" if similarity_z is not None else ""))
         else:
-            verdict = f"{verdict}；音色相似度 z={similarity_z:.2f}"
-        log("info" if "均已达目标" in verdict else "warn",
-            f"交付态相似度：z={similarity_z:.2f}"
-            f"（cos={float(ver.get('cosine') or 0):.4f}，达标线 2.5）")
+            similarity_cos = similarity_z if similarity_z is not None else 0.0
+            if pitch_opt.get("reachable") and similarity_z is not None and similarity_z >= 2.5:
+                verdict = "微调完成，音区与音色均已达目标"
+            elif pitch_opt.get("reachable"):
+                verdict = (f"微调完成，音区达标但音色相似度不足（z={similarity_z:.2f}，"
+                           f"达标线 2.5）—— 增加语料（提高转译档位）或换更接近的参考音频")
+            else:
+                verdict = f"{verdict}；音色相似度 z={similarity_z:.2f}"
+            log("info" if "均已达目标" in verdict else "warn",
+                f"交付态相似度：z={similarity_z:.2f}"
+                f"（cos={float(ver.get('cosine') or 0):.4f}，达标线 2.5）")
 
     meta = {
         "voice_code": voice_code,
@@ -1087,6 +1134,9 @@ def run_build(spec: dict) -> dict:
         "calibration": calibration.describe(),
         "target_f0": round(float(target_f0), 1),
         "similarity_z": similarity_z,
+        "similarity_cos": (float(ver.get("cosine") or 0.0) if ver.get("loadable") else None),
+        "corpus_ref_cos": corpus_ref_cos,
+        "best_base_cos": best_base_cos,
         "synth_params": (opt or {}).get("synth_params"),
         "verdict": verdict,
         "pitch": opt.get("pitch"),

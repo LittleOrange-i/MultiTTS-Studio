@@ -1213,9 +1213,18 @@ def finetune(
                                  for k, v in net_d.state_dict().items()}
                                 if net_d is not None else None),
                 }
-            if final_gap is not None and final_gap <= probe_gap_semitones:
+            # 音区达标即止（2026-11-22 修复）：提前收敛只在**计划轮数跑满后**允许。
+            # 音区有热启动惯性——wr 实测：热启动 sid=147 与目标音区仅差 0.77 半音，
+            # 第 6 轮探针即"达标"提前收敛，而 KL 还在 22.5（收敛水平 ≈8.5）、
+            # 交付态相似度 z=-0.21（随机水平）——产出音色 ≈ 热启动说话人，与
+            # 目标毫无关系（用户实测"完全不是一个音色"）。自适应预算（epochs）
+            # 是为**音色**定的训练量：音区判据只用于延长训练（不达标时），
+            # 不允许把预算砍掉。语料余弦实测 0.981 ≈ 同人自相似 0.988，
+            # 语料没问题，问题全在训练量被提前终止。
+            if (ep >= epochs and final_gap is not None
+                    and final_gap <= probe_gap_semitones):
                 log("info", f"音区达标（差 {final_gap:.2f} 半音 ≤ {probe_gap_semitones}），"
-                            f"epoch {ep} 提前收敛")
+                            f"计划轮数已满，epoch {ep} 收敛")
                 break
             if ep == epochs and not extended:
                 extended = True

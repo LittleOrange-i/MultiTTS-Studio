@@ -1021,8 +1021,15 @@ export interface BuildResult {
   verdict?: string | null;
   /** 音区诊断 */
   pitch?: PitchReport | null;
-  /** 交付态音色相似度 z 分数（finetune 路线；≥2.5 视为音色达标） */
+  /** 交付态音色相似度旧 z 分数（同句合成配对分布校准；2026-11-22 起仅作诊断，
+   *  正式裁定改用语料锚定余弦：corpus_ref_cos / best_base_cos / similarity_cos） */
   similarity_z?: number | null;
+  /** 语料渲染对目标声纹的余弦中位数（音色可达天花板） */
+  corpus_ref_cos?: number | null;
+  /** 底模最相似说话人的余弦（音色地板） */
+  best_base_cos?: number | null;
+  /** 交付态模型对目标声纹的余弦中位数（与上两项同口径） */
+  similarity_cos?: number | null;
   /** 本次构建的日志文件路径（`logs/build/*.jsonl`）；不可用时为 null */
   log_path?: string | null;
 }
