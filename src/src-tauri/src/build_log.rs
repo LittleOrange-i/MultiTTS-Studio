@@ -391,6 +391,32 @@ pub fn log_dir(data_dir: &Path) -> String {
     data_dir.join(LOG_SUBDIR).to_string_lossy().into_owned()
 }
 
+/// 清空构建日志：删除日志目录下全部 `*.jsonl`，返回（已删数，跳过明细）。
+///
+/// 正在进行的构建持有打开的文件句柄，Windows 上 `remove_file` 会失败——
+/// 此类文件计入 `skipped`（通常 0 或 1 个），不做部分截断：构建还在写，
+/// 截断会让句柄继续追加到已清空的文件里，产生"清了又有"的错觉。
+pub fn clear_files(data_dir: &Path) -> Result<(u32, Vec<String>), String> {
+    let dir = data_dir.join(LOG_SUBDIR);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok((0, Vec::new())); // 目录不存在 = 没有日志可清
+    };
+    let mut deleted = 0u32;
+    let mut skipped: Vec<String> = Vec::new();
+    for e in entries.flatten() {
+        let path = e.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        match std::fs::remove_file(&path) {
+            Ok(()) => deleted += 1,
+            Err(err) => skipped.push(format!("{name}：{err}")),
+        }
+    }
+    Ok((deleted, skipped))
+}
+
 // ============================================================
 // Tauri 命令
 // ============================================================
@@ -433,9 +459,60 @@ pub fn build_log_dir(data_dir_override: Option<String>) -> Result<String, String
     Ok(log_dir(&data))
 }
 
+/// 清空构建日志（删除 `logs/build` 下全部 `*.jsonl`）。
+///
+/// 返回已删除文件数与被占用跳过的文件明细（正在进行的构建持有句柄时
+/// Windows 删除会失败——跳过而不是截断，见 `clear_files` 注释）。
+/// **异步 + 阻塞线程池**：删除本身很快，但与列表/读取保持同一调度约定。
+#[tauri::command]
+pub async fn clear_build_logs(
+    data_dir_override: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let result = tokio::task::spawn_blocking(move || {
+        let data = crate::voice_builder::data_dir(data_dir_override.as_deref());
+        clear_files(&data)
+    })
+    .await
+    .map_err(|e| format!("清空构建日志任务失败：{e}"))?;
+    let (deleted, skipped) = result.map_err(|e| format!("清空构建日志失败：{e}"))?;
+    Ok(serde_json::json!({ "deleted": deleted, "skipped": skipped }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `clear_files`：删除全部 *.jsonl，保留其它扩展名；目录不存在时返回 0。
+    #[test]
+    fn clear_files_deletes_jsonl_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "mtts-clearlog-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // clear_files 以 data_dir 为入口、自动拼接 LOG_SUBDIR，与真实布局一致
+        let logs_dir = dir.join(LOG_SUBDIR);
+        std::fs::create_dir_all(&logs_dir).expect("建目录失败");
+        for name in ["a.jsonl", "b.jsonl", "notes.txt"] {
+            std::fs::write(logs_dir.join(name), "x").expect("写文件失败");
+        }
+        let (deleted, skipped) = clear_files(&dir).expect("clear 失败");
+        assert_eq!(deleted, 2, "应删除 2 个 jsonl");
+        assert!(skipped.is_empty(), "无占用文件时不应有跳过");
+        // 非 jsonl 保留
+        assert!(logs_dir.join("notes.txt").is_file(), "非日志文件不应被删");
+        // 再清一次：目录还在但没有 jsonl → deleted=0
+        let (deleted2, _) = clear_files(&dir).expect("二次 clear 失败");
+        assert_eq!(deleted2, 0);
+        // 目录不存在 → 也是 0（不报错）
+        let (deleted3, _) = clear_files(&dir.join("nonexistent")).expect("目录缺失应优雅处理");
+        assert_eq!(deleted3, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// 写入 → 列表 → 读取 的完整往返，以及**目录外路径必须被拒绝**。
     ///

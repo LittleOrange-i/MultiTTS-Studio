@@ -27,6 +27,7 @@ import Input from "@/components/ui/Input.vue";
 import { useAppStore } from "@/stores/app";
 import { useBuildLogStore } from "@/stores/buildLog";
 import {
+  clearBuildLogs,
   getBuildLogDir,
   listBuildLogs,
   readBuildLog,
@@ -34,7 +35,8 @@ import {
   type BuildLogPage,
   type BuildLogRecord,
 } from "@/api";
-import { AlertTriangle, Bug, FileText, Info, RefreshCw, Search } from "lucide-vue-next";
+import { AlertTriangle, Bug, FileText, Info, RefreshCw, Search, Trash2 } from "lucide-vue-next";
+import { toast } from "vue-sonner";
 
 const store = useAppStore();
 const logs = useBuildLogStore();
@@ -252,6 +254,31 @@ async function copyDir() {
 /** 选中的历史文件摘要 */
 const selectedFile = computed(() => files.value.find((f) => f.path === selectedPath.value));
 
+/** 清空日志：删除磁盘上的构建日志文件 + 清空当前会话的内存记录。
+ *  正在进行的构建持有文件句柄，其日志文件会被后端跳过（不做部分截断）。 */
+async function clearAll() {
+  const liveCount = logs.entries.length;
+  const ok = window.confirm(
+    "将删除磁盘上的全部构建日志文件（logs/build/*.jsonl）"
+    + (liveCount ? `，并清空当前会话的 ${liveCount} 条记录` : "")
+    + "。\n正在进行的构建日志会被自动跳过。确定继续？",
+  );
+  if (!ok) return;
+  try {
+    const r = await clearBuildLogs(store.appDataDir || undefined);
+    logs.clear();
+    selectedPath.value = "";
+    page.value = null;
+    await loadFiles();
+    const skippedNote = r.skipped.length
+      ? `；${r.skipped.length} 个文件被进行中的构建占用，已跳过`
+      : "";
+    toast.success(`已删除 ${r.deleted} 个日志文件${skippedNote}`);
+  } catch (e) {
+    toast.error(`清空日志失败：${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
 onMounted(async () => {
   logDir.value = await getBuildLogDir(store.appDataDir || undefined);
   await loadFiles();
@@ -273,6 +300,9 @@ onMounted(async () => {
           <Badge v-if="liveRunning" variant="primary" class="gap-1">
             <span class="size-1.5 animate-pulse rounded-full bg-primary" /> 构建中
           </Badge>
+          <Button variant="outline" @click="clearAll">
+            <Trash2 class="size-3.5" /> 清空日志
+          </Button>
           <Button variant="outline" :disabled="loadingFiles" @click="refresh">
             <RefreshCw class="size-3.5" :class="loadingFiles && 'animate-spin'" /> 刷新
           </Button>

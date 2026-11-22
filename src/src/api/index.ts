@@ -1101,6 +1101,19 @@ export async function getBuildLogDir(dataDir?: string): Promise<string> {
   return call<string>("build_log_dir", { dataDirOverride: dataDir ?? null }, "");
 }
 
+/** 清空构建日志（删除 `logs/build` 下全部 *.jsonl）。
+ *  正在进行的构建持有文件句柄，其日志文件会被跳过（Windows 删除占用文件失败）；
+ *  实时会话内存条目由 `buildLog` store 的 `clear()` 单独清理。 */
+export async function clearBuildLogs(
+  dataDir?: string,
+): Promise<{ deleted: number; skipped: string[] }> {
+  return call<{ deleted: number; skipped: string[] }>(
+    "clear_build_logs",
+    { dataDirOverride: dataDir ?? null },
+    { deleted: 0, skipped: [] },
+  );
+}
+
 export interface VoiceEngineProbe {
   python: string;
   engine_dir: string;

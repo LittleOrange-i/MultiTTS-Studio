@@ -794,6 +794,7 @@ pub fn run() {
             build_log::list_build_logs,
             build_log::read_build_log,
             build_log::build_log_dir,
+            build_log::clear_build_logs,
         ])
         .run(tauri::generate_context!())
         .expect("启动 MultiTTS Studio 失败");

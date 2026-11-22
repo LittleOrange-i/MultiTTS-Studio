@@ -149,6 +149,24 @@ export const useBuildLogStore = defineStore("buildLog", () => {
     finished.value = true;
   }
 
+  /** 清空当前会话的内存日志（磁盘历史文件由 `clearBuildLogs` 单独删除）。
+   *  用户主动"清空日志"时调用：条目、阶段/进度、错误与结果一并复位。 */
+  function clear() {
+    entries.value = [];
+    taskId.value = "";
+    voiceCode.value = "";
+    running.value = false;
+    finished.value = true;
+    startedAt.value = 0;
+    startedMs = 0;
+    stageText.value = "";
+    percent.value = 0;
+    error.value = "";
+    errorTraceback.value = "";
+    result.value = null;
+    seq = 0;
+  }
+
   /** 是否有可展示的会话内容 */
   const hasSession = computed(() => entries.value.length > 0);
 
@@ -181,6 +199,7 @@ export const useBuildLogStore = defineStore("buildLog", () => {
     entries,
     hasSession,
     counts,
+    clear,
     start,
     pushEvent,
     fail,
