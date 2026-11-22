@@ -352,19 +352,28 @@ _DELIVERY_RETRY = 2
 def _delivery_probe(model: VitsModel, frontend: TextFrontend, speaker_id: int,
                     speeds: tuple[float, ...] = (0.9, 1.0, 1.1),
                     *, ref_rms: float = 0.0, synth_params: dict | None = None,
-                    ref_hf_ratio: float = 0.0) -> dict:
+                    ref_hf_ratio: float = 0.0, base_rms: float = 0.0) -> dict:
     """交付态多内容 × 多语速回归：返回实测时长/RMS/F0 与失败原因。
 
     `synth_params`（2026-11-21 P0-1）：必须用**交付标定参数**探测 —— 此前写死
     0.667/0.8/1.0，"判定口径 ≠ 手机口径"，探针通过的参数组合与手机实际用的
     无关。length_scale 以标定值为基准 × speed（保持多语速回归语义）。
 
-    `ref_rms` 给定时（调用方传目标语料的实测电平），额外校验「输出电平是否与目标
-    同档」。这一条是 2026-11-11 补的：此前的门槛只有 `rms > 1e-5`（≈只要不是
-    全静音就算过），而真实的坏模型输出 RMS 0.0087（仅为目标 0.041 的 1/5）却
-    全部通过 —— 听感就是「声音极小、发闷、听不清」。电平由 log-mel L1 直接约束，
-    正常收敛必然落在目标附近，2026-11-21 从 ±4 倍收紧到 **±3 倍**（正常产物
-    实测聚在 0.7~1.3 倍，3 倍仍有充足裕度；11-11 的坏模型比值 0.21 本来就会被拦）。
+    电平标尺（2026-11-22 底座适配，两层口径）：
+
+    - `base_rms` 给定时（调用方传**底模**同文本本底电平），用它当「模型损坏」
+      标尺 —— adapt 路线不训练，交付模型保持底座本底电平，不会向语料电平
+      靠拢；11-11 那类坏模型（电平仅为正常的 1/5）在本底标尺下同样会被拦。
+      这与可懂度回验的「底模本底校准」是同一思路。
+    - 否则回退 `ref_rms`（finetune 路线：训练数据被响度归一到语料电平，正常
+      收敛必然在带内 —— 2026-11-11 补这条的原因：坏模型 RMS 0.0087 仅为目标
+      0.041 的 1/5 却全过，听感「声音极小、发闷」。±3 倍带，正常产物实测
+      聚在 0.7~1.3 倍）。
+
+    `ref_rms` 同时作为**诊断**（不阻断）：交付电平与参考录音差出 3 倍带时记
+    warning —— 多为「参考音频录得很安静 / 底座本底较响」，属电平差不是损坏，
+    端侧播放音量可调。
+
     2026-11-22 补充：随机合成单次抽签可能偶发出界，失败检查项自动重抽
     最多 `_DELIVERY_RETRY` 次（任一次入带即通过），把抽签方差与系统性偏移分开。
 
@@ -379,8 +388,11 @@ def _delivery_probe(model: VitsModel, frontend: TextFrontend, speaker_id: int,
     checks: list[dict] = []
     problems: list[str] = []
     warnings: list[str] = []
-    lo = ref_rms / 3.0 if ref_rms > 0 else 0.0
-    hi = ref_rms * 3.0 if ref_rms > 0 else 0.0
+    # 标尺选择：底模本底优先（适配 adapt/免训练底座），缺省回退参考电平口径
+    yard = base_rms if base_rms > 0 else ref_rms
+    yard_label = ("底模本底" if base_rms > 0 else "目标电平")
+    lo = yard / 3.0 if yard > 0 else 0.0
+    hi = yard * 3.0 if yard > 0 else 0.0
     for ti, text in enumerate(DELIVERY_TEXTS):
         ids = frontend(text)
         for speed in speeds:
@@ -399,7 +411,7 @@ def _delivery_probe(model: VitsModel, frontend: TextFrontend, speaker_id: int,
                 dur = float(wav.size) / max(1, model.sample_rate)
                 f0 = f0_median(wav, model.sample_rate)
                 hf = _hf_energy_ratio(wav, model.sample_rate)
-                ok = dur >= 0.25 and rms > 1e-5 and (ref_rms <= 0 or lo <= rms <= hi)
+                ok = dur >= 0.25 and rms > 1e-5 and (yard <= 0 or lo <= rms <= hi)
                 if ok or attempt == attempts - 1:
                     break
                 log("info", f"交付态抽检出界（句{ti + 1} @{speed:.1f}x rms {rms:.3f}），"
@@ -418,17 +430,29 @@ def _delivery_probe(model: VitsModel, frontend: TextFrontend, speaker_id: int,
             checks.append(check)
             if not ok:
                 reason = (f"时长 {dur:.2f}s / rms {rms:.2e}"
-                          + (f"（目标电平 {ref_rms:.3f}，合理区间 {lo:.3f}~{hi:.3f}）"
-                             if ref_rms > 0 else ""))
+                          + (f"（标尺：{yard_label} {yard:.3f}，合理区间 {lo:.3f}~{hi:.3f}）"
+                             if yard > 0 else ""))
                 problems.append(f"第 {ti + 1} 句 @{speed:.1f}x 输出异常（{reason}）")
             elif ref_hf_ratio > 0 and hf < ref_hf_ratio * 0.5:
                 msg = (f"第 {ti + 1} 句 @{speed:.1f}x 高频占比 {hf:.4f} 不足目标 "
                        f"{ref_hf_ratio:.4f} 的一半（听感发闷）")
                 warnings.append(msg)
                 log("warn", f"交付态发闷告警：{msg}")
+    # 参考电平诊断（不阻断）：交付电平与参考录音差出参考口径 3 倍带时给一条
+    # warning —— adapt 路线的底座本底电平 ≠ 用户参考录音电平是常态，端侧可调
+    # 播放音量；真要坏模型已被上面的本底标尺拦住。
+    if checks and ref_rms > 0 and yard > 0 and yard_label != "目标电平":
+        med_rms = float(np.median([c["rms"] for c in checks]))
+        if not (ref_rms / 3.0 <= med_rms <= ref_rms * 3.0):
+            db = 20 * np.log10(max(med_rms, 1e-9) / max(ref_rms, 1e-9))
+            msg = (f"交付电平比参考录音高 {db:+.1f} dB"
+                   "（底座本底电平 vs 参考录音电平，非损坏；端侧播放音量可调）")
+            warnings.append(msg)
+            log("warn", f"交付态电平诊断：{msg}")
     return {"ok": not problems, "checks": checks, "problems": problems,
             "warnings": warnings,
             "ref_rms": round(float(ref_rms), 5),
+            "base_rms": round(float(base_rms), 5),
             "ref_hf_ratio": round(float(ref_hf_ratio), 5)}
 
 
@@ -1093,8 +1117,31 @@ def run_build(spec: dict) -> dict:
     delivery_params = dict(_sp) if _sp else {"noise_scale": 0.667,
                                              "noise_scale_w": 0.8,
                                              "length_scale": 1.0}
+    # 电平标尺本底（2026-11-22 底座适配）：**免训练路线（adapt/match）**的交付
+    # 模型保持底座本底电平，不会向语料/参考电平靠拢 —— 用底模同文本本底 RMS
+    # 当「模型损坏」标尺（与可懂度回验的底模本底校准同思路）。finetune 路线
+    # 的训练数据被响度归一到语料电平，仍用参考口径（base_rms 不传）。
+    base_rms = 0.0
+    if mode != "finetune":
+        _base_rms_vals: list[float] = []
+        for _t in DELIVERY_TEXTS:
+            try:
+                _w = model.synth(frontend(_t), 0,
+                                 noise_scale=float(delivery_params["noise_scale"]),
+                                 noise_scale_w=float(delivery_params["noise_scale_w"]),
+                                 length_scale=float(delivery_params["length_scale"]))
+                if _w.size:
+                    _base_rms_vals.append(float(np.sqrt(np.mean(np.square(_w)))))
+            except Exception as e:  # noqa: BLE001 —— 本底测量失败退回参考口径，不阻断
+                log("warn", f"底模本底电平测量失败（{e}），电平标尺回退参考口径")
+                break
+        base_rms = float(np.median(_base_rms_vals)) if _base_rms_vals else 0.0
+        if base_rms > 0:
+            log("info", f"底模本底电平（{len(_base_rms_vals)} 句中位）：{base_rms:.3f}"
+                        f"（参考/语料电平 {ref_rms:.3f}）")
     delivery = _delivery_probe(final, frontend, int(speaker_id), ref_rms=ref_rms,
-                               synth_params=delivery_params, ref_hf_ratio=ref_hf)
+                               synth_params=delivery_params, ref_hf_ratio=ref_hf,
+                               base_rms=base_rms)
     if not delivery["ok"]:
         raise RuntimeError(
             "交付态多内容/多语速验证未通过（模型可能已损坏）："
