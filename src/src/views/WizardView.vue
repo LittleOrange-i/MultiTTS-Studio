@@ -36,7 +36,6 @@ import {
   cancelSynthTts,
   cancelVoiceBuild,
   fetchDataFileBytes,
-  fetchOfflineTrainingWeight,
   fetchSherpaEngineCode,
   formatBytes,
   isTauri,
@@ -726,9 +725,6 @@ const trainWeightReady = computed<boolean | null>(() => {
   if (!bm || bm.ok === false) return null;
   return typeof bm.train_weight === "boolean" ? bm.train_weight : null;
 });
-const trainWeightDownloading = ref(false);
-const trainWeightPercent = ref(0);
-const trainWeightTaskId = `offline-weight-${Date.now()}`;
 const building = ref(false);
 const buildPercent = ref(0);
 const buildStage = ref("");
@@ -772,10 +768,13 @@ const ownSource = computed(
 const engineReady = computed(() => {
   const p = engineProbe.value?.probe;
   const bm = p?.base_model as Record<string, unknown> | undefined;
-  if (!p || !bm || bm.ok === false || String(bm.error || "")) return false;
-  // 微调路线必须同时有 G_AISHELL.pth；旧版探测没有该字段时保持兼容。
-  return trainWeightReady.value !== false;
+  // 底模可加载即就绪（2026-11-22 底座更新）：theresa 系底座不含训练权重，
+  // 微调路线会在构建时自动如实降级为声纹适配（adapt），不再作为硬门槛。
+  return !!(p && bm && bm.ok !== false && !String(bm.error || ""));
 });
+
+/** 底座不含训练权重（theresa 系）：微调不可用，构建自动降级为声纹适配 */
+const finetuneDegraded = computed(() => trainWeightReady.value === false);
 
 async function loadVoiceEngine() {
   const [probe, sources] = await Promise.all([
@@ -787,25 +786,6 @@ async function loadVoiceEngine() {
   ]);
   engineProbe.value = probe;
   sourceOptions.value = sources;
-}
-
-/** 只补齐 G_AISHELL.pth（约 477MB），避免为单个文件重下整仓 */
-async function fetchTrainingWeight() {
-  if (!isTauri() || trainWeightDownloading.value) return;
-  trainWeightDownloading.value = true;
-  trainWeightPercent.value = 0;
-  try {
-    await fetchOfflineTrainingWeight(trainWeightTaskId, (e) => {
-      if (e.kind === "progress") trainWeightPercent.value = e.percent;
-      if (e.kind === "error") toast.error(e.message);
-    });
-    toast.success("微调训练权重已补齐");
-    await loadVoiceEngine();
-  } catch (err) {
-    toast.error(`补齐训练权重失败：${err instanceof Error ? err.message : String(err)}`);
-  } finally {
-    trainWeightDownloading.value = false;
-  }
 }
 
 /**
@@ -1720,7 +1700,7 @@ void loadEngineCode();
               <div class="flex items-center justify-between gap-2">
                 <div class="text-sm font-semibold text-foreground">① 克隆音色并转译为模型</div>
                 <Badge :variant="engineReady ? 'success' : 'warning'">
-                  {{ engineReady ? "转译底模就绪" : "底模待检查" }}
+                  {{ engineReady ? (finetuneDegraded ? "声纹适配就绪" : "转译底模就绪") : "底模待检查" }}
                 </Badge>
               </div>
 
@@ -1740,22 +1720,13 @@ void loadEngineCode();
                     </span>
                   </span>
                   <span
-                    v-if="trainWeightReady === false"
+                    v-if="finetuneDegraded"
                     class="flex items-center gap-1 text-2xs"
                   >
-                    <component :is="XCircle" class="size-3 shrink-0 text-warning" />
-                    <button
-                      type="button"
-                      class="text-warning underline underline-offset-2 disabled:opacity-60"
-                      :disabled="trainWeightDownloading"
-                      @click="fetchTrainingWeight"
-                    >
-                      {{
-                        trainWeightDownloading
-                          ? `补齐微调权重 ${trainWeightPercent.toFixed(0)}%`
-                          : "补齐微调训练权重 G_AISHELL.pth（477MB）"
-                      }}
-                    </button>
+                    <Info class="size-3 shrink-0 text-muted-foreground" />
+                    <span class="text-muted-foreground">
+                      当前底座不含训练权重：构建自动走声纹适配路线（微调需自训 22050 底座）
+                    </span>
                   </span>
                   <span class="flex items-center gap-1 text-2xs">
                     <component
