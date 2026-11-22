@@ -2606,14 +2606,27 @@ def main() -> None:
         # emo_vec），参考里的笑声/背景声因此被全强度当成情绪复现。
         # 必须显式传 emo_audio_prompt，下面这个降级值才会生效。
         print(f"[mt] emo_alpha={emo_alpha:.2f} (reference-quality gated)")
-        # 质量门禁：不合格参考不再静默产出「模糊 + 杂音 + 异常笑声」的样例，
-        # 而是在试听日志里明确指名原因与换素材建议（错误音频源可诊断）。
-        if rq.get("raw", {}).get("grade") == "dirty":
-            _r = rq["raw"]
-            print("[mt] WARNING: 参考音频质量不合格 "
+        # 质量门禁（2026-11-22 修正）：判定以**净化后实际喂给模型的参考**为准。
+        # 此前按 raw.grade=='dirty' 一律报「不合格」——但谱门本就能完整移除
+        # 稳态背景声（温柔.wav 实测：噪声底 -56.9 → -88.9 dBFS、SNR 24.3 →
+        # 56.5 dB），这种「干净但电平低/带房间声」的正常素材被错误吓退。
+        # 只有净化后仍然 dirty（非稳态噪声/爆发，谱门压不掉、会进音色/情感
+        # 编码器）才值得警告换素材；其余情况降级为一条净化成效说明。
+        _raw_q = rq.get("raw", {}) if rq else {}
+        _cln_q = rq.get("clean", {}) if rq else {}
+        if _cln_q.get("grade") == "dirty":
+            _r = _cln_q
+            print("[mt] WARNING: 参考音频净化后仍不合格 "
                   f"(噪声底 {_r['noise_floor_dbfs']:.1f} dBFS / SNR {_r['snr_db']:.1f} dB / "
-                  f"异常爆发帧 {100 * _r['burst_ratio']:.0f}%)：已自动抑制异常声并隔离情感通道，"
-                  "但零样本克隆无法凭空还原清晰度，建议改用 3~10 秒纯净人声素材。")
+                  f"异常爆发帧 {100 * _r['burst_ratio']:.0f}%)：这类非稳态噪声"
+                  "无法靠谱门移除，会进音色/情感编码器污染产物，"
+                  "建议改用 3~10 秒纯净人声素材。")
+        elif _raw_q.get("grade") == "dirty":
+            print("[mt] NOTE: 参考含稳态背景声，已自动净化：噪声底 "
+                  f"{_raw_q.get('noise_floor_dbfs', 0):.1f} → "
+                  f"{_cln_q.get('noise_floor_dbfs', 0):.1f} dBFS、SNR "
+                  f"{_raw_q.get('snr_db', 0):.1f} → {_cln_q.get('snr_db', 0):.1f} dB，"
+                  "产物清晰度不受影响；想进一步贴近音色可换更安静的素材。")
 
         # ── 音色候选择优 ──────────────────────────────────────────
         # GPT 段默认 do_sample=True，同一参考/文本每次合成的 F0 可差 2 半音以上。

@@ -614,6 +614,10 @@ def reference_quality(x: np.ndarray, sr: int, ft: dict | None = None) -> dict:
     # 注意：安静素材（大量数字静音）会让 `_ref_frame_flags` 的 gate 偏低，
     # 把静音边缘误标成「爆发」，b_ratio 虚高。因此爆发比例只在噪声底确实
     # 偏高时才有定罪力；噪声底极低 / SNR 极高的一律判 clean。
+    # （2026-11-22：谱门净化后此伪影更严重——温柔.wav b_ratio 6.7% → 17.8%
+    # 而噪声底 -88.9 dBFS，把明明干净的净化结果卡在 noisy 档。帧级标志本身
+    # 不改（怕误伤 2026-11-13 笑声样例的检出），改由 prepare_reference_array
+    # 用**事件级**爆发检测器做档位修正，见该函数注释。）
     #
     # emo_alpha 不能压到 0：2026-11-13 三组 A/B（0 / 0.5 / 1，同一脏参考）
     # 显示 alpha=0 会让 GPT 韵律跑飞，句尾生成 1.4 s 静音被裁、产物噪声底
@@ -783,6 +787,24 @@ def prepare_reference_array(x: np.ndarray, sr: int, **kw) -> tuple[np.ndarray, d
     # 高频被压的问题改由 timbre.equalize 的「高频保底」解决，不在参照上妥协。
     y, info = denoise_array(seg, sr, stage="reference", **kw)
     seg_q = reference_quality(y, sr)
+    # ── 净化后档位修正（2026-11-22）：帧级爆发标志在极低噪声底上虚高 ──
+    # 谱门把房间声压掉后，活动门限贴着数字静音走，擦音/轻声字尾被成批误标
+    # 「爆发」（温柔.wav 实测：b_ratio 6.7% → 17.8%，而噪声底 -88.9 dBFS /
+    # SNR 56.5 dB，产物极干净）——把明明干净的净化结果卡在 noisy 档，
+    # emo_alpha 被压到 0.7，还触发「质量不合格」误报。
+    # 修正判据用**事件级**爆发检测器（suppress_bursts 的输出：按
+    # 时长 >=0.13s + 合并口径检出真实爆发事件，严谨得多）：
+    #   * 事件数 == 0（没有真爆发）且噪声底 ≤ -75 dBFS（远低于可闻噪声）
+    #     且 SNR 达标 → 帧级 b_ratio 无定罪力，按 nf/snr 定档为 clean；
+    #   * 真笑声/掌声会被事件检测器捕获（count > 0），不受修正影响，
+    #     该脏仍脏。
+    if (seg_q["grade"] != "clean" and int(binfo.get("count", 0)) == 0
+            and seg_q["noise_floor_dbfs"] <= -75.0
+            and seg_q["snr_db"] >= 48.0):
+        seg_q = {**seg_q,
+                 "grade": "clean", "emo_alpha": 0.9,
+                 "burst_note": "帧级爆发标志在极低噪声底上虚高，"
+                               "已按事件级检测器（检出 0 事件）修正为 clean"}
     info["reference"] = {
         "raw": raw_q, "bursts": binfo, "segment": sel, "clean": seg_q,
         "sr": int(sr), "duration_s": round(len(y) / sr, 3),
