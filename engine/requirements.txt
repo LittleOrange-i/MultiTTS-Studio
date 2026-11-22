@@ -11,6 +11,10 @@ onnx>=1.14
 onnxruntime>=1.16
 transformers>=4.40
 torch>=2.0
+# jieba：theresa 系底模（metadata jieba=1，目录带 dict/）的手机端 sherpa
+# 走 cppjieba 分词路径，文本前端需要同名分词对齐（缺失时前端自动退回逐字，
+# 多音字上下文可能与手机端不一致，见 vits.py TextFrontend）
+jieba>=0.42
 
 # 外部工具：ffmpeg（必需，用于解码任意音频）
 # Windows 可通过环境变量 MTTS_FFMPEG 指向 ffmpeg.exe；

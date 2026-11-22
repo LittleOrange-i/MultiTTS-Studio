@@ -270,6 +270,15 @@ engine/
 
 ## 5. 真克隆（`finetune`）路线现状
 
+> **2026-11-22 底座升级**：交付底座已从 `vits-aishell3.onnx`（8 kHz，4 kHz 带宽
+> "捂耳朵"上限）换为 **theresa.onnx**（22050 Hz / 804 说话人 / 122 MB，
+> `csukuangfj/vits-zh-hf-theresa`）。theresa 是另一 VITS 变体（dec 核 7 / flow 核 1 /
+> 无 enc_q），**finetune 在其上不可用** —— 构建时自动如实降级为 adapt 声纹适配路线
+> （审计差异见 `mtts_engine/reconstruct.py`）；微调路线恢复需自训 22050 底座
+> （ONNX + config.json + G_*.pth 同仓发布），方案见
+> `docs/底座升级theresa与ZipVoice路线设计-2026-11-22.md`。ZipVoice 端侧零样本克隆
+> 路线经 PoC 探测被端侧 1.8.3 卡死（.so 无 zipvoice），挂起。
+
 要**突破底模音色空间**、做到接近原声，必须：
 
 ```

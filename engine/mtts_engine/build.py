@@ -41,12 +41,15 @@ def _find_base_model(spec: dict, *, require_train_weight: bool = False) -> tuple
         candidates.append(Path(spec["base_model_dir"]))
     data = spec.get("data_dir")
     if data:
+        # 标准位在前（models/ 是唯一权重根，2026-11-22 目录统一）；
+        # engines/ 历史落点保留在尾部兼容，命中时会提示迁移。
         candidates += [
-            Path(data) / "engines" / "offline",
             Path(data) / "models" / "offline",
             # 16kHz 备选底模（音质更好、音区更宽，但说话人数少）。
             # 微调还要求该目录带配套训练权重（G_*.pth，见 _train_weight）；
             # 8k 候选目录里有权重时会优先选 8k（候选顺序即优先级）。
+            Path(data) / "models" / "zh-ll",
+            Path(data) / "engines" / "offline",
             Path(data) / "engines" / "zh-ll",
         ]
     valid: list[tuple[Path, Path]] = []
@@ -61,7 +64,8 @@ def _find_base_model(spec: dict, *, require_train_weight: bool = False) -> tuple
             valid.append((d, pick))
     if not valid:
         raise RuntimeError(
-            "找不到 AISHELL3 底模（需要 vits-aishell3.onnx / tokens.txt / lexicon.txt）。"
+            "找不到 VITS 底模（需要底模 ONNX / tokens.txt / lexicon.txt，"
+            "如 theresa.onnx 或 vits-aishell3.onnx）。"
             "请先在「引擎中心」下载离线引擎权重，或设置 base_model_dir。"
         )
     if require_train_weight:
@@ -71,13 +75,32 @@ def _find_base_model(spec: dict, *, require_train_weight: bool = False) -> tuple
         with_pth = [(d, p) for d, p in valid if _train_weight(d)]
         if with_pth:
             return with_pth[0]
+        # 新底座（如 theresa）的 HF 仓库只发推理 ONNX、不带训练权重：
+        # 从 ONNX 图重建 G 权重 + config.json（reconstruct.py），产物落在
+        # 底模目录（G_*.pth 命名），后续发现逻辑无需感知来源差异。
+        for d, p in valid:
+            try:
+                from .reconstruct import reconstruct_from_onnx
+                out = reconstruct_from_onnx(p, d)
+                log("info", f"已从推理 ONNX 重建训练权重：{out['g_pth']}")
+                with_pth = [(d, _train_weight(d))]
+                break
+            except Exception as e:  # noqa: BLE001 —— 重建失败回退到报错，不影响 adapt 路线
+                log("warn", f"从 {p.name} 重建训练权重失败：{e}")
+        if with_pth:
+            return with_pth[0]
         dirs = "、".join(str(d) for d, _ in valid)
         raise RuntimeError(
-            "微调需要训练权重 G_*.pth（AISHELL3 为 G_AISHELL.pth，约 477MB），"
-            f"但在候选底模目录里都没找到：{dirs}。请在「引擎中心 → 离线语音包」重新下载"
-            "（HuggingFace 仓库 csukuangfj/vits-zh-aishell3 自带该文件，随整仓下载），"
-            "或用「补齐微调训练权重」只单独下拉该文件。"
+            "微调需要训练权重 G_*.pth，但在候选底模目录里都没有、且无法从 ONNX 自动重建："
+            f"{dirs}。常见原因：底座是另一 VITS 变体（如 theresa：解码器/流结构与"
+            "训练代码不兼容、推理图不含 enc_q），只能走声纹适配路线；微调路线需"
+            "训练齐备的底座（ONNX + config.json + G_*.pth，如同仓带权重的 aishell3"
+            "或自训 22050 底座）。上方日志有逐层结构审计结果。"
         )
+    # 目录统一（2026-11-22）：命中 engines/ 历史落点时提示迁移到 models/
+    if "engines" in valid[0][0].parts:
+        log("warn", f"底模仍在历史落点 {valid[0][0]}：建议移动到 "
+                    f"{valid[0][0].parent.parent / 'models'} 下统一维护（构建不受影响）")
     return valid[0]
 
 
@@ -518,7 +541,21 @@ def run_build(spec: dict) -> dict:
             pass
 
     stage("probe", "检查底模与音色来源…")
-    base_dir, base_onnx = _find_base_model(spec, require_train_weight=(mode == "finetune"))
+    if mode == "finetune":
+        try:
+            base_dir, base_onnx = _find_base_model(spec, require_train_weight=True)
+        except RuntimeError as e:
+            # 新底座（theresa 系）的推理 ONNX 不含训练权重、结构也与 vendor
+            # 训练代码不兼容（见 reconstruct 审计日志）：如实降级为声纹适配
+            # 路线，而不是让用户卡在报错上。微调路线待自训 22050 底座恢复。
+            log("warn", f"微调路线在该底座上不可用，自动降级为声纹适配（adapt）：{e}")
+            log("warn", "微调需要训练齐备的底座（ONNX + config.json + G_*.pth 同目录）；"
+                        "当前底座仅支持声纹适配。要恢复微调，请替换为自训 22050 底座。")
+            mode = "adapt"
+            spec = {**spec, "mode": "adapt"}
+            base_dir, base_onnx = _find_base_model(spec, require_train_weight=False)
+    else:
+        base_dir, base_onnx = _find_base_model(spec, require_train_weight=False)
     log("info", f"底模目录：{base_dir}；使用 {base_onnx.name}")
 
     source = build_source(spec)
@@ -1106,7 +1143,9 @@ def run_build(spec: dict) -> dict:
                 if not _t.strip() or not Path(_w).is_file():
                     continue
                 _x = decode(_w)
-                _emb = encoder.embed(_x, 16000, model_sr=8000)
+                # 带宽基准跟随底模采样率（旧值写死 8000：换 22050 底座后，11kHz
+                # 以内的真实音色细节会被误判成"底模外能量"，裁定口径失真）
+                _emb = encoder.embed(_x, 16000, model_sr=final.sample_rate)
                 _coss.append(float(np.dot(_emb, target)
                                    / (np.linalg.norm(_emb) * np.linalg.norm(target) + 1e-9)))
             if _coss:

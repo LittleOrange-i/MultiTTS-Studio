@@ -717,7 +717,9 @@ class IndexTtsSource(CorpusSource):
         self.src_dir = cfg.get("src_dir") or str(data / "runtimes/src/pytorch-tts-py310")
         model = cfg.get("model_dir")
         if not model:
-            for c in (data / "engines/index", data / "models/index-2.5", data / "engines/index-2.5"):
+            # 标准位在前（models/ 是唯一权重根，2026-11-22 目录统一）；
+            # engines/ 历史落点保留在尾部兼容。
+            for c in (data / "models/index-2.5", data / "engines/index", data / "engines/index-2.5"):
                 if (c / "gpt.pth").is_file():
                     model = str(c)
                     break

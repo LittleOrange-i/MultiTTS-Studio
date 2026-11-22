@@ -70,6 +70,20 @@ class TextFrontend:
 
     训练集、探针、交付态复验与手机端必须逐 token 一致，否则 `sp` 会被当成
     训练中从未出现的音素，造成停顿、吞字甚至音色劣化。
+
+    ## 两套 token 约定（2026-11-22 新底座 theresa）
+
+    sherpa 的中文加载器对 `sil` / `eos` / `#0` 全部是**条件写入**：tokens.txt
+    里没有就跳过（不插句首 sil、不写标点 pad、不断句）。由此自然分出两种约定：
+
+    - `legacy`（aishell3 系）：tokens 含 `sil`/`eos`/`#0` —— 句首 sil、句末
+      eos、标点写 pad、按句切分；
+    - `plain`（theresa/fanchen 系）：tokens 是「拼音字母 + IPA + 声调箭头 +
+      标点」的 52 元素表，无 sil/eos/#0 —— 序列就是逐字 lexicon 音素的平铺
+      拼接，标点写 tokens 里**自己的 id**（sherpa 的 `token2id_.count(w)` 分支），
+      全程不切句。
+
+    模式按 tokens.txt 内容自动识别，训练/探针/交付与手机端同一套规则。
     """
 
     def __init__(
@@ -78,22 +92,49 @@ class TextFrontend:
         *,
         punctuation: str | None = None,
         add_blank: bool = False,
+        jieba: bool | None = None,
     ):
         d = Path(model_dir)
         self.tokens = read_tokens(d / "tokens.txt")
         self.lexicon = read_lexicon(d / "lexicon.txt")
+        # jieba 分词开关：底模目录带 dict/（cppjieba 词典）即 sherpa 的分词路径
+        #（theresa 系 metadata 也标 jieba=1）。显式传参可覆盖该文件级探测。
+        if jieba is None:
+            jieba = (d / "dict").is_dir()
+        self.use_jieba = bool(jieba)
+        self._jieba = None
+        if self.use_jieba:
+            try:
+                import jieba as _jieba_mod
+
+                self._jieba = _jieba_mod
+            except ImportError:
+                log("warn", "底模目录带 dict/（手机端走 jieba 分词路径）但未安装 jieba 包："
+                            "前端退回逐字模式，多音字上下文与手机端可能不一致。"
+                            "建议安装：pip install jieba")
+                self.use_jieba = False
+        # 约定自动识别：有 `sil` 走 legacy（aishell3 系），否则 plain（theresa 系）
+        self.mode = "legacy" if "sil" in self.tokens else "plain"
         self.sil = self.tokens.get("sil", 0)
         self.eos = self.tokens.get("eos", 1)
         self.sp = self.tokens.get("sp", 2)
         self.pad = self.tokens.get("#0")
         # sherpa 的 pad 回退顺序：`#0` → `sil`
         self.punct_token = self.pad if self.pad is not None else self.sil
-        # `punctuation` 来自 ONNX metadata；它只决定“要不要插 pad”。
+        # `punctuation` 来自 ONNX metadata；legacy 模式它只决定“要不要插 pad”。
         # 即使缺省，句末标点仍按 sherpa 的硬编码规则断句（与运行时一致）。
         self.punct_pad = (
             {c for c in punctuation if c in PUNCTUATIONS}
             if punctuation
             else set(PUNCTUATIONS)
+        )
+        # plain 模式：sherpa 对标点「tokens 里有就直接写自己的 id」。
+        # 可写集 = metadata punctuation 字符串与 tokens.txt 的交集
+        #（metadata 缺省时退回通用标点集，两者都是 sherpa 的实际行为域）。
+        self.plain_punct = (
+            {c for c in punctuation if c in self.tokens}
+            if punctuation
+            else {c for c in PUNCTUATIONS if c in self.tokens}
         )
         self.add_blank = bool(add_blank)
 
@@ -110,9 +151,52 @@ class TextFrontend:
             if ch not in PUNCTUATIONS and not ch.isspace() and ch not in self.lexicon
         }
 
+    def _plain_ids(self, text: str) -> list[int]:
+        """plain 约定（theresa 系）：lexicon 音素平铺 + 标点写自身 id。
+
+        与 sherpa 对该家族的实际加载行为对齐：
+        - 无 `sil`/`eos`/`#0`：句首句尾不插边界、不切句、标点不走 pad 回退，
+          tokens 里有的标点写自己的 id（`,` `.` `!` `?` 等），没有的（如全角
+          `，`）整体跳过；
+        - 带 dict/ 的底模（metadata jieba=1）走**分词路径**：先整词查 lexicon，
+          词级 OOV 退回逐字 —— 端侧 cppjieba 的 OOV 行为无法从 .so 完全静态
+          还原，此处以「逐字回退」为缺省，端侧验收探针（设计文档 P0 项）负责
+          证实或修正；
+        - 空格跳过（theresa 的 space token 只服务非中文路径）。
+        """
+        ids: list[int] = []
+
+        def _emit_word(w: str) -> None:
+            phones = self.lexicon.get(w)
+            if phones:
+                ids.extend(self.tokens[p] for p in phones if p in self.tokens)
+                return
+            # 词级 OOV：逐字回退（标点写自身 id，其余与 sherpa 一致静默跳过）
+            for ch in w:
+                if ch.isspace():
+                    continue
+                phones = self.lexicon.get(ch)
+                if phones:
+                    ids.extend(self.tokens[p] for p in phones if p in self.tokens)
+                elif ch in self.plain_punct:
+                    ids.append(self.tokens[ch])
+
+        if self.use_jieba and self._jieba is not None:
+            for w in self._jieba.cut(text):
+                _emit_word(w.lower())
+        else:
+            _emit_word(text)
+        if self.add_blank:
+            blanked = [0] * (len(ids) * 2 + 1)
+            blanked[1::2] = ids
+            return blanked
+        return ids
+
     def __call__(self, text: str) -> list[int]:
         # 与 sherpa 的 ToLowerCase 对齐（中文不受影响，ASCII 词条可命中 lexicon）
         text = text.lower()
+        if self.mode == "plain":
+            return self._plain_ids(text)
         # 按 sherpa 的“句子”粒度组织：句末标点会结束当前句，并以 sil 开新句。
         # add_blank 是**逐句**插入 0 后再拼接，与 OfflineTtsImpl 的调用方式一致。
         sentences: list[list[int]] = []
@@ -166,6 +250,9 @@ class VitsModel:
                                              providers=["CPUExecutionProvider"])
         self.meta = dict(probe_session.get_modelmeta().custom_metadata_map)
         del probe_session
+        if "sample_rate" not in self.meta:
+            log("warn", f"{self.path.name} 的 ONNX metadata 缺 sample_rate，回退 8000Hz —— "
+                        "换新底座（如 theresa 22050Hz）后该缺省会导致变速/变调，请先核验元数据")
         self.sample_rate = int(self.meta.get("sample_rate", 8000))
         self.n_speakers = int(self.meta.get("n_speakers", 0))
         self.add_blank = int(self.meta.get("add_blank", 0)) != 0
@@ -202,6 +289,11 @@ class VitsModel:
         self.dyn_blob = model.SerializeToString()
         self.session = ort.InferenceSession(self.dyn_blob, sess_options=so,
                                             providers=["CPUExecutionProvider"])
+        # 输入签名自适应（2026-11-22 新底座）：vendor/jackyqs 导出是
+        # x/x_length + 三个独立 scale；sherpa 原生导出（theresa/fanchen 等）
+        # 是 tokens/tokens_lengths + 打包 scales。按会话实际输入名喂参，
+        # 两类底座共用同一推理路径。
+        self.in_names = {inp.name for inp in self.session.get_inputs()}
         log("info", f"VITS 已加载：{self.model_type} / {self.n_speakers} 说话人 / {self.sample_rate}Hz / gin={self.gin}")
 
     def synth(
@@ -215,15 +307,22 @@ class VitsModel:
         length_scale: float = 1.0,
     ) -> np.ndarray:
         x = np.asarray([ids], dtype=np.int64)
-        feeds = {
-            "x": x,
-            "x_length": np.array([x.shape[1]], dtype=np.int64),
-            "noise_scale": np.array([noise_scale], dtype=np.float32),
-            "length_scale": np.array([length_scale], dtype=np.float32),
-            "noise_scale_w": np.array([noise_scale_w], dtype=np.float32),
-            "sid": np.array([int(sid)], dtype=np.int64),
-            self.emb_name: (self.table if table is None else np.ascontiguousarray(table, dtype=np.float32)),
-        }
+        tok = "x" if "x" in self.in_names else "tokens"
+        tok_len = "x_length" if "x_length" in self.in_names else "tokens_lengths"
+        feeds = {tok: x, tok_len: np.array([x.shape[1]], dtype=np.int64)}
+        if "scales" in self.in_names:
+            # sherpa 打包签名：[noise_scale, noise_scale_w, length_scale]
+            feeds["scales"] = np.array([noise_scale, noise_scale_w, length_scale],
+                                       dtype=np.float32)
+        else:
+            feeds["noise_scale"] = np.array([noise_scale], dtype=np.float32)
+            feeds["length_scale"] = np.array([length_scale], dtype=np.float32)
+            feeds["noise_scale_w"] = np.array([noise_scale_w], dtype=np.float32)
+        if "sid" in self.in_names:
+            feeds["sid"] = np.array([int(sid)], dtype=np.int64)
+        if self.emb_name in self.in_names:
+            feeds[self.emb_name] = (self.table if table is None
+                                    else np.ascontiguousarray(table, dtype=np.float32))
         y = self.session.run(None, feeds)[0]
         return np.asarray(y, dtype=np.float32).reshape(-1)
 

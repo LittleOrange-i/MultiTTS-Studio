@@ -61,7 +61,12 @@ def save_wav(path: str | Path, wav: np.ndarray, sr: int) -> str:
     peak = float(np.max(np.abs(w))) if w.size else 0.0
     if peak > 0.999:
         w = w / peak * 0.98
-    sf.write(str(p), w, sr, subtype="FLOAT")
+    # PCM_16 落盘（2026-11-22）：此前 subtype="FLOAT" 写出的是 32-bit IEEE float
+    # WAV（WAVE_FORMAT_IEEE_FLOAT + PEAK 块），资源管理器预览/部分播放器/IM 传输
+    # 链路对它的支持参差，个别按 PCM 硬解的播放器会变调，试听体验差且体积翻倍。
+    # 16-bit 的 -96dB 量化底噪远低于正常语音电平；训练端 librosa.load 读回仍是
+    # 归一化 float32，mel 数值无可闻差异。
+    sf.write(str(p), w, sr, subtype="PCM_16")
     return str(p)
 
 

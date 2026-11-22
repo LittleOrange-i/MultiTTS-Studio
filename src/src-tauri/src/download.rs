@@ -65,7 +65,12 @@ const WEIGHT_REPOS: &[WeightRepo] = &[
         label: "离线语音包",
         // sherpa-onnx 生态模型主要发布在 HuggingFace，魔搭社区未收录
         modelscope: None,
-        huggingface: Some("csukuangfj/vits-zh-aishell3"),
+        // 2026-11-22 底座升级：vits-aishell3（8kHz，4kHz 带宽"捂耳朵"上限）
+        // → theresa（22050Hz / 804 说话人 / 122MB）。输入签名与 emb_g 手术
+        // 接口同构，adapt 声纹适配路线直接可用；该仓库不带训练权重
+        // （G_*.pth），finetune 路线待自训 22050 底座恢复（见 reconstruct.py
+        // 审计结论）。注意：仓库未标 license，商用分发前需确认。
+        huggingface: Some("csukuangfj/vits-zh-hf-theresa"),
     },
     WeightRepo {
         engine_id: "gsv",
@@ -1147,11 +1152,17 @@ pub async fn download_weights(
 ///
 /// ## 为什么要单独提供
 ///
-/// `offline` 引擎整仓下载（`csukuangfj/vits-zh-aishell3`，约 1.8GB）**自带**该文件
-/// （实测 477,726,001 B / LFS sha256 `dc4a83…`），因此正常情况下 finetune 不缺它。
-/// 但以下场景会让 `models/offline` 缺 `G_AISHELL.pth` 而 finetune 报错：
-/// 老版本下载器拉过的半量数据、手工摆放的 ONNX 目录、或用户删过该大文件。
+/// 旧底座整仓下载（`csukuangfj/vits-zh-aishell3`，约 1.8GB）**自带**该文件
+/// （实测 477,726,001 B / LFS sha256 `dc4a83…`），正常情况下 finetune 不缺它。
+/// 但手工摆放的 ONNX 目录、或用户删过该大文件时会缺。
 /// 此命令只拉这一个文件（可断点续传、已存在且大小一致则跳过），避免重下整仓。
+///
+/// ## 2026-11-22 底座更新后的行为
+///
+/// 新底座仓库（`csukuangfj/vits-zh-hf-theresa`）只发推理 ONNX、**不带训练权重**
+/// —— 此时本命令给出说明性报错：当前底座走 adapt 声纹适配路线即可出包，
+/// 「微调转译」路线需要训练齐备的底座（ONNX + config.json + G_*.pth 同目录），
+/// 待自训 22050 底座就绪后恢复。
 pub async fn download_offline_training_weight(
     control: Arc<DownloadControl>,
     on_event: Channel<DownloadEvent>,
@@ -1170,7 +1181,9 @@ pub async fn download_offline_training_weight(
         .collect();
     if files.is_empty() {
         let msg = format!(
-            "{repo} 未提供 {TRAIN_WEIGHT}（镜像：{}）",
+            "{repo} 未提供 {TRAIN_WEIGHT}（镜像：{}）。当前底座仅支持「声纹适配」路线制作语音包；\
+             「微调转译」路线需要训练齐备的底座（同目录含 ONNX + config.json + G_*.pth），\
+             待自训 22050 底座就绪后恢复",
             mirror_label(mirror)
         );
         let _ = on_event.send(DownloadEvent::Error {

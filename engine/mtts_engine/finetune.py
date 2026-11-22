@@ -383,9 +383,22 @@ def prepare_dataset(
     `commons.rand_slice_segments` 的 `ids_str_max = 帧数 − 32 + 1 ≤ 0`，
     `torch.rand × 负数` 转 long 得到负起始帧，切片回绕产生无意义梯度；
     1.2s 在 8k / 16k 底模下都留足裕量。
+
+    工作采样率 = max(16000, model_sr)（2026-11-22）：VAD/切段仍在 16k 口径，
+    底模更高采样率时跟随，避免"先削高频再写高采样率数据"的假宽频；语料在
+    `model_sr/2`（奈奎斯特墙）以上的能量占比取中位数，超过 5% 打 warn 日志
+    （训练数据/成品语音的带宽物理上限，听感"闷"的可解释来源）。
     """
     from .audio_io import decode, energy_vad, resample
     from .audio_io import save_wav
+
+    # 工作采样率（2026-11-22）：VAD/切段逻辑一直按 16k 设计；但底模采样率更高
+    # 时必须跟随 —— 若 22k 语料先解码到 16k，8~11kHz 已被削掉，再写 22k 训练
+    # 数据就是"假宽频"。max() 对 8k 底模零影响（维持原 16k 链路，实测 LSD<0.15dB）。
+    work_sr = max(16000, int(model_sr))
+    # 奈奎斯特墙：底模采样率的一半。语料在这条线以上的能量**物理上**进不了
+    # 训练数据（VITS 的 mel/声码器按底模采样率定死），成品语音同样带不出去。
+    nyquist_hz = int(model_sr) / 2.0
 
     out_dir = Path(out_dir)
     wav_dir = out_dir / "wavs"
@@ -400,30 +413,39 @@ def prepare_dataset(
     mapping: dict[str, list[str]] = {}
     kept, dropped = 0, 0
     f0s = []
+    # 带宽墙统计：逐条记录解码后（重采样前）在奈奎斯特墙以上的能量占比，
+    # 全部完成后取中位数给预警（见循环后的 warn 日志）。
+    hf_ratios: list[float] = []
     # 两遍式：先收集全部段波形并统计电平，再按中位数归一化落盘
-    pending: list[tuple[str, np.ndarray, str, str]] = []  # (name, seg16k, src_key, suffix)
+    pending: list[tuple[str, np.ndarray, str, str]] = []  # (name, seg@work_sr, src_key, suffix)
     for idx, c in enumerate(clips):
         try:
-            w = decode(c, 16000)
+            w = decode(c, work_sr)
         except Exception as e:  # noqa: BLE001
             log("warn", f"跳过无法解码的语料 {c}：{e}")
             dropped += 1
             continue
+        # 重采样前测带宽损失（build._hf_energy_ratio 同一口径：全段 rfft 频带占比）
+        try:
+            from .build import _hf_energy_ratio
+            hf_ratios.append(_hf_energy_ratio(w, work_sr, lo_hz=nyquist_hz))
+        except Exception:  # noqa: BLE001
+            pass
         if vad:
             # 按 VAD 切段，避免长音频里有静音/杂音
-            segs = energy_vad(w, 16000, min_seg_s=max(min_s, 0.8), max_seg_s=max_s)
+            segs = energy_vad(w, work_sr, min_seg_s=max(min_s, 0.8), max_seg_s=max_s)
             if not segs:
-                segs = [(0.0, min(len(w) / 16000, max_s))]
+                segs = [(0.0, min(len(w) / work_sr, max_s))]
         else:
             # 调用方已保证“整条音频 ↔ 完整文本”，不能再切段。
-            dur = len(w) / 16000
+            dur = len(w) / work_sr
             if dur < min_s or dur > max_s:
                 dropped += 1
                 continue
             segs = [(0.0, dur)]
         for si, (a, b) in enumerate(segs):
-            seg = w[int(a * 16000): int(b * 16000)]
-            dur = seg.size / 16000
+            seg = w[int(a * work_sr): int(b * work_sr)]
+            dur = seg.size / work_sr
             if dur < min_s or dur > max_s:
                 dropped += 1
                 continue
@@ -442,10 +464,22 @@ def prepare_dataset(
                 log("info", f"响度归一化：条间电平差 {20 * math.log10(hi / max(lo, 1e-9)):.1f} dB，"
                             f"统一到中位 RMS {target_rms:.4f}")
 
+    # 带宽墙预警（2026-11-22）：在响度归一化之后、落盘之前给出，让"为什么
+    # dataset/成品听感比语料闷"在构建日志里可解释，而不是留给用户试听猜。
+    if hf_ratios:
+        hf = float(np.median(hf_ratios))
+        if hf > 0.05:
+            log("warn", f"带宽上限提示：底模采样率 {model_sr}Hz，训练数据与成品语音最高只能到 "
+                        f"{nyquist_hz:.0f}Hz（奈奎斯特上限）。实测语料 {hf:.0%} 的能量在该频率以上"
+                        "（齿音/气声/亮度），这部分进不了训练 —— dataset/wavs 与最终语音的听感会比"
+                        "语料原件明显“闷”（基频不变、高频缺失），不是 bug 而是底模物理上限。"
+                        "要保留全频带听感需换 16kHz 及以上的微调底座"
+                        "（目录需含 ONNX/tokens.txt/lexicon.txt/config.json/G_*.pth）。")
+
     for name, seg, src_key, _suffix in pending:
         if target_rms > 0:
             seg = seg * (target_rms / max(float(np.sqrt(np.mean(np.square(seg)))), 1e-9))
-        w8 = resample(seg, 16000, model_sr)
+        w8 = resample(seg, work_sr, model_sr)
         save_wav(wav_dir / name, w8, model_sr)
         mapping.setdefault(src_key, []).append(str(wav_dir / name))
         f = f0_median(w8, model_sr)
@@ -520,6 +554,7 @@ def finetune(
     target_f0: float = 0.0,
     resume_g_pth: str | None = None,
     probe_ids: list[int] | list[list[int]] | None = None,
+    vocab_size: int | None = None,
     device: str = "auto",
     freeze_text_encoder: bool = True,
     freeze_dp: bool = True,
@@ -567,6 +602,12 @@ def finetune(
     import models
     import utils
     from text.symbols import symbols
+
+    # 词表来源（2026-11-22 新底座适配）：vendor text.symbols 只对 aishell3 系
+    # 底模成立；从 ONNX 重建的底模（theresa 系等）词表由 tokens.txt 决定，
+    # 由调用方经 vocab_size 显式传入（mtts_reconstruct.json 侧车），缺省保持
+    # vendor 行为完全不变。
+    vocab = len(symbols) if vocab_size is None else int(vocab_size)
 
     dev = device
     if device == "auto":
@@ -626,7 +667,7 @@ def finetune(
     # 先校验三份文件的契约，再建模型：config 的层宽/词表一旦对不上，
     # 后续 strict=False 会把不匹配的层留成随机初始化，导出后音色必然失真。
     contract = _checkpoint_contract(
-        hps, sd, vocab_size=len(symbols),
+        hps, sd, vocab_size=vocab,
         expected_n_speakers=expected_n_speakers,
         expected_sample_rate=expected_sample_rate,
         expected_add_blank=expected_add_blank,
@@ -639,7 +680,7 @@ def finetune(
         )
     n_new = max(n_old, new_sid + 1)
     net_g = models.SynthesizerTrn(
-        len(symbols),
+        vocab,
         hps.data.filter_length // 2 + 1,
         hps.train.segment_size // hps.data.hop_length,
         n_speakers=n_new,
@@ -1302,6 +1343,7 @@ def export_full_onnx(
     noise_scale: float | None = None,
     noise_scale_w: float | None = None,
     length_scale: float | None = None,
+    vocab_size: int | None = None,
 ) -> dict:
     """把**完整微调权重**（dec/dp/flow 全在内）导出成 sherpa-onnx 可加载的 ONNX。
 
@@ -1330,6 +1372,10 @@ def export_full_onnx(
     import utils
     from text.symbols import symbols
 
+    # 词表来源：与 finetune() 同规则 —— 重建底座由调用方显式传入
+    # （mtts_reconstruct.json 侧车），aishell3 系底模缺省走 vendor text.symbols。
+    vocab = len(symbols) if vocab_size is None else int(vocab_size)
+
     base = Path(base_dir)
     cfg = base / "config.json"
     if not cfg.is_file():
@@ -1339,7 +1385,7 @@ def export_full_onnx(
     # 这里加载的就是调用方指定的 g_pth（闭环续训时已是最新微调权重）
     ck = torch.load(str(g_pth), map_location="cpu", weights_only=False)
     sd = ck.get("model", ck)
-    contract = _checkpoint_contract(hps, sd, vocab_size=len(symbols))
+    contract = _checkpoint_contract(hps, sd, vocab_size=vocab)
     rows = int(contract["n_speakers_in_ckpt"])
     n = int(n_speakers)
     if rows != n:
@@ -1356,7 +1402,7 @@ def export_full_onnx(
         raise ValueError(f"speaker_id={sid_val} 越界（合法范围 0..{n - 1}）")
 
     net = models.SynthesizerTrn(
-        len(symbols),
+        vocab,
         hps.data.filter_length // 2 + 1,
         hps.train.segment_size // hps.data.hop_length,
         n_speakers=n,
