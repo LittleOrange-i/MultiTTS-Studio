@@ -216,6 +216,26 @@ def _corpus_asr_gate(spec: dict, pairs: list[tuple[str, str]],
     if stats["checked"] or stats["dropped"]:
         log("info", f"语料内容回验：{stats['checked'] + stats['dropped']} 条仿音中 "
                     f"{stats['kept']} 条通过、{stats['dropped']} 条与源文本不符被丢弃")
+    # 隔离被丢弃的语料（2026-11-22）：移入 corpus/rejected/ 而不是留在
+    # corpus/ 里 —— 此前坏句只从训练集剔除、文件仍混在合格产物中间，
+    # 用户逐句试听 corpus 目录时把坏句当成"产物有问题"（lll 实测：
+    # 24 字句截断成 1.3s 的坏文件混在 59 个合格句旁）。隔离后目录里
+    # 只剩合格产物，坏句保留在 rejected/ 供诊断。
+    if bad:
+        try:
+            rej_dir = Path(next(iter(bad))).parent / "rejected"
+            rej_dir.mkdir(parents=True, exist_ok=True)
+            moved = 0
+            for w in sorted(bad):
+                try:
+                    os.replace(w, rej_dir / Path(w).name)
+                    moved += 1
+                except OSError as e:
+                    log("warn", f"隔离坏语料失败（保留原位）：{Path(w).name}：{e}")
+            if moved:
+                log("info", f"已将 {moved} 条坏语料隔离到 {rej_dir.name}/ 目录")
+        except Exception as e:  # noqa: BLE001
+            log("warn", f"坏语料隔离失败（不影响训练集剔除）：{e}")
     return [(w, t) for w, t in pairs if w not in bad]
 
 

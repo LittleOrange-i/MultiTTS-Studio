@@ -164,10 +164,21 @@ def _dur_limit(text):
     """产物时长哨兵：期望秒数（4 字/秒 + 1s 首尾余量）× 2.5，下限 10s。
 
     超限即判为生成失控（复读 / 长静音），拦在语料阶段，避免垃圾音频
-    烧掉一小时之后才被下游语料 ASR 门（默认 CER>0.15）兜住。
+    烧掉一小时之后才被下游 ASR 门（默认 CER>0.15）兜住。
     """
     n = max(1, len((text or "").strip()))
     return max(10.0, (n / 4.0 + 1.0) * 2.5)
+
+
+def _dur_floor(text):
+    """截断下限：期望秒数 × 0.4，≥0.8s（2026-11-22 新增）。
+
+    旧时长哨兵只拦"过长"（失控），不拦"过短"——lll 实测 24 字句仅合成出
+    1.3s（应为 ≥6s），内容残缺的截断句漏进语料目录。内容残缺比缺一句
+    伤害更大（音素-音频错位），必须与上限对称拦截。
+    """
+    n = max(1, len((text or "").strip()))
+    return max(0.8, (n / 4.0 + 1.0) * 0.4)
 
 
 def _wav_seconds(path):
@@ -222,6 +233,65 @@ def main():
     print("[mt] timbre=%s module=%s" % ("on" if timbre_on else "off",
                                          "ok" if tm else "missing"))
 
+    # 逐句音色门（2026-11-22 新增）：以净化参考为锚的 CMN 倒谱余弦，拦
+    # "内容对但音色漂"的句子（ASR 门拦不住）。门限 MTTS_CORPUS_TIMBRE_GATE
+    #（默认 0.975，0 = 关闭）。编码器轻量（无模型下载，约 1~2s），放在
+    # 断点续跑扫描**之前**——复用校验也要用它给旧产物把质量关。
+    # engine_dir 缺失或依赖不可用时降级跳过（与降噪/音色对齐同一策略）。
+    timbre_enc = None
+    timbre_ref = None
+    timbre_gate = 0.0
+    try:
+        _tg = float(os.environ.get("MTTS_CORPUS_TIMBRE_GATE", "0.975"))
+    except ValueError:
+        _tg = 0.975
+    if _tg > 0 and a.engine_dir:
+        try:
+            import numpy as np  # noqa: F401 —— _timbre_cos 闭包内也要用
+            import soundfile as sf
+            if a.engine_dir not in sys.path:
+                sys.path.insert(0, a.engine_dir)
+            from mtts_engine.speaker import SpeakerEncoder as _SE
+            timbre_enc = _SE(prefer="cepstral")
+            _rx, _rsr = sf.read(ref, dtype="float64", always_2d=True)
+            timbre_ref = timbre_enc.embed(_rx.mean(axis=1), _rsr, model_sr=8000)
+            timbre_gate = _tg
+            print("[mt] 音色门开启：门限 %.3f（锚 = 净化参考）" % timbre_gate)
+        except Exception as e:  # noqa: BLE001
+            print("[mt] 音色门不可用，跳过逐句音色校验：" + str(e)[:120])
+
+    def _timbre_cos(path):
+        """产物对净化参考的倒谱余弦；测量失败抛异常（调用方跳过本句判定）。"""
+        import soundfile as _sf2
+        _wx, _wsr = _sf2.read(str(path), dtype="float64", always_2d=True)
+        _emb = timbre_enc.embed(_wx.mean(axis=1), _wsr, model_sr=8000)
+        _den = float(np.linalg.norm(_emb) * np.linalg.norm(timbre_ref) + 1e-9)
+        return float(np.dot(_emb, timbre_ref) / _den)
+
+    def _validate_existing(path, text):
+        """断点复用前的**当前门**校验（时长上下限 + 音色门，可用时）。
+
+        旧版本脚本产出的文件可能带着旧门的漏网缺陷（截断/音色漂移）——
+        复用 ≠ 免检。合格返回 None，不合格返回原因串。
+        """
+        try:
+            dur = _wav_seconds(path)
+        except Exception:
+            return "无法读取时长"
+        bad = []
+        if dur > _dur_limit(text):
+            bad.append("时长 %.1fs 超上限" % dur)
+        if dur < _dur_floor(text):
+            bad.append("时长 %.1fs 低于截断下限 %.1fs" % (dur, _dur_floor(text)))
+        if timbre_enc is not None:
+            try:
+                cos = _timbre_cos(path)
+                if cos < timbre_gate:
+                    bad.append("音色余弦 %.3f < 门限 %.3f" % (cos, timbre_gate))
+            except Exception:
+                pass  # 测量失败不阻塞复用（保守）
+        return "；".join(bad) if bad else None
+
     out_dir = Path(spec["out_wavs"][0]).parent
     os.makedirs(out_dir, exist_ok=True)
     # 断点续跑标记：以「语料文本 + 参考音频内容」哈希为键——语料或参考音频变了，
@@ -231,6 +301,9 @@ def main():
     # ⚠️ resumable 必须在 touch **之前**判定：touch 放前面的话，新规格第一次
     # 运行也会自造标记，把上一规格留下的同名 wav 错误复用（哈希守门失效，
     # 2026-11-21 复查时抓到的回归）。
+    # ⚠️ 复用 ≠ 免检：每个现有产物先过**当前门**（含 2026-11-22 新增的截断
+    # 下限与音色门），不合格 → 隔离进 rejected/ 并重造——旧版本脚本留下的
+    # 坏文件（lll 的 1.3s 截断句）不能因为"文件存在"就一直混在语料里。
     import hashlib
     ref_hash = hashlib.sha256(Path(a.ref).read_bytes()).hexdigest()[:16]
     spec_key = hashlib.sha256(json.dumps(
@@ -239,12 +312,29 @@ def main():
     marker = out_dir / f".corpus_{spec_key}.resumed"
     resumable = marker.exists()
     pending = []
+    quarantined = 0
     for i, (text, out) in enumerate(zip(spec["texts"], spec["out_wavs"])):
         if resumable and Path(out).is_file() and Path(out).stat().st_size > 44:
+            bad = _validate_existing(out, text)
+            if bad:
+                try:
+                    rej_dir = out_dir / "rejected"
+                    rej_dir.mkdir(parents=True, exist_ok=True)
+                    os.replace(out, rej_dir / Path(out).name)
+                    quarantined += 1
+                    print("[mt] 复用校验不合格（%s）：%s 已隔离，将重造" % (
+                        bad, Path(out).name), flush=True)
+                    pending.append(i)
+                    continue
+                except OSError:
+                    pass  # 隔离失败 → 保守复用
             print(json.dumps({"i": i, "ok": True, "skipped": True},
                              ensure_ascii=False), flush=True)
         else:
             pending.append(i)
+    if quarantined:
+        print("[mt] 复用校验共隔离 %d 个旧产物（corpus/rejected/ 下可查）" % quarantined,
+              flush=True)
     marker.touch(exist_ok=True)
     if not pending:
         print("[mt] all sentences already done (resume scan), exiting without model load")
@@ -304,6 +394,41 @@ def main():
     print("[mt] num_beams=%d low_vram=%s" % (num_beams,
                                              bool(getattr(tts, "low_vram", False))))
 
+    # 逐句音色门（2026-11-22 新增）：以净化参考为锚的 CMN 倒谱余弦，拦
+    # "内容对但音色漂"的句子（ASR 门拦不住）。门限 MTTS_CORPUS_TIMBRE_GATE
+    #（默认 0.975，0 = 关闭）。编码器轻量（无模型下载），engine_dir 缺失
+    # 或依赖不可用时降级跳过。放在断点续跑扫描之后：全量复用的重跑不付
+    # 编码器加载成本。
+    timbre_enc = None
+    timbre_ref = None
+    timbre_gate = 0.0
+    try:
+        _tg = float(os.environ.get("MTTS_CORPUS_TIMBRE_GATE", "0.975"))
+    except ValueError:
+        _tg = 0.975
+    if _tg > 0 and a.engine_dir:
+        try:
+            import numpy as np  # noqa: F401 —— _timbre_cos 闭包内也要用
+            import soundfile as sf
+            if a.engine_dir not in sys.path:
+                sys.path.insert(0, a.engine_dir)
+            from mtts_engine.speaker import SpeakerEncoder as _SE
+            timbre_enc = _SE(prefer="cepstral")
+            _rx, _rsr = sf.read(ref, dtype="float64", always_2d=True)
+            timbre_ref = timbre_enc.embed(_rx.mean(axis=1), _rsr, model_sr=8000)
+            timbre_gate = _tg
+            print("[mt] 音色门开启：门限 %.3f（锚 = 净化参考）" % timbre_gate)
+        except Exception as e:  # noqa: BLE001
+            print("[mt] 音色门不可用，跳过逐句音色校验：" + str(e)[:120])
+
+    def _timbre_cos(path):
+        """产物对净化参考的倒谱余弦；测量失败抛异常（调用方跳过本句判定）。"""
+        import soundfile as _sf2
+        _wx, _wsr = _sf2.read(str(path), dtype="float64", always_2d=True)
+        _emb = timbre_enc.embed(_wx.mean(axis=1), _wsr, model_sr=8000)
+        _den = float(np.linalg.norm(_emb) * np.linalg.norm(timbre_ref) + 1e-9)
+        return float(np.dot(_emb, timbre_ref) / _den)
+
     out_dir = Path(spec["out_wavs"][0]).parent
     os.makedirs(out_dir, exist_ok=True)
 
@@ -342,16 +467,38 @@ def main():
                 except Exception as e:  # noqa: BLE001
                     err = str(e)
                     break
-                # **时长哨兵**：产物超过期望时长 2.5 倍（≥10s 下限）判为失控
-                #（2026-11-21 实测：16 字句产出 59.9s 音频、其中 20s 纯静音）
+                # **时长哨兵**（2026-11-22 补下限）：上限 = 期望×2.5（≥10s，跑飞
+                # 检测）；下限 = 期望×0.4（≥0.8s，截断检测）——lll 实测 24 字句
+                # 仅合成出 1.3s，旧哨兵只拦长不拦短，内容残缺的截断句漏进语料。
+                # **音色门**（2026-11-22 新增）：零样本克隆逐句有方差，个别句
+                # 音色漂移（lll 实测 60 句中 8 句余弦 <0.97、最差 0.906 ≈ 底模
+                # 随机水平）。ASR 门只拦"内容不对"，拦不住"内容对但音色漂"。
+                # 用项目自带的 CMN 倒谱声纹（轻量、无模型下载），以净化参考为
+                # 锚逐句算余弦；低于门限 → 束 1 重试一次 → 仍低则弃句。
                 dur = _wav_seconds(tmp)
                 lim = _dur_limit(text)
-                if dur <= lim:
+                floor = _dur_floor(text)
+                cos = None
+                if timbre_enc is not None:
+                    try:
+                        cos = _timbre_cos(tmp)
+                    except Exception as e:  # noqa: BLE001
+                        print("[mt] 音色相似度测量失败（本句跳过音色判定）："
+                              + str(e)[:120])
+                bad = []
+                if dur > lim:
+                    bad.append("时长 %.1fs 超上限 %.1fs（疑似采样失控）" % (dur, lim))
+                if dur < floor:
+                    bad.append("时长 %.1fs 低于截断下限 %.1fs" % (dur, floor))
+                if cos is not None and cos < timbre_gate:
+                    bad.append("音色余弦 %.3f < 门限 %.3f" % (cos, timbre_gate))
+                if not bad:
                     ok = True
                     break
-                err = "生成时长 %.1fs 超限 %.1fs（疑似采样失控）" % (dur, lim)
-                print("[mt] 第 %d 句疑似生成失控（%d 字 -> %.1fs > %.1fs 限），%s" % (
-                    i + 1, len(text), dur, lim,
+                err = "；".join(bad)
+                print("[mt] 第 %d 句质检未过（%d 字 -> %.1fs / 余弦 %s），%s" % (
+                    i + 1, len(text), dur,
+                    ("%.3f" % cos) if cos is not None else "未测",
                     "改用 num_beams=1 重试" if attempt == 0 else "放弃本句"))
                 try:
                     os.remove(tmp)
