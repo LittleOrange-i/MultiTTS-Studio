@@ -787,24 +787,15 @@ def prepare_reference_array(x: np.ndarray, sr: int, **kw) -> tuple[np.ndarray, d
     # 高频被压的问题改由 timbre.equalize 的「高频保底」解决，不在参照上妥协。
     y, info = denoise_array(seg, sr, stage="reference", **kw)
     seg_q = reference_quality(y, sr)
-    # ── 净化后档位修正（2026-11-22）：帧级爆发标志在极低噪声底上虚高 ──
+    # ── 帧级爆发标志在净化后虚高，但**不做档位提升**（2026-11-22 撤销）──
     # 谱门把房间声压掉后，活动门限贴着数字静音走，擦音/轻声字尾被成批误标
-    # 「爆发」（温柔.wav 实测：b_ratio 6.7% → 17.8%，而噪声底 -88.9 dBFS /
-    # SNR 56.5 dB，产物极干净）——把明明干净的净化结果卡在 noisy 档，
-    # emo_alpha 被压到 0.7，还触发「质量不合格」误报。
-    # 修正判据用**事件级**爆发检测器（suppress_bursts 的输出：按
-    # 时长 >=0.13s + 合并口径检出真实爆发事件，严谨得多）：
-    #   * 事件数 == 0（没有真爆发）且噪声底 ≤ -75 dBFS（远低于可闻噪声）
-    #     且 SNR 达标 → 帧级 b_ratio 无定罪力，按 nf/snr 定档为 clean；
-    #   * 真笑声/掌声会被事件检测器捕获（count > 0），不受修正影响，
-    #     该脏仍脏。
-    if (seg_q["grade"] != "clean" and int(binfo.get("count", 0)) == 0
-            and seg_q["noise_floor_dbfs"] <= -75.0
-            and seg_q["snr_db"] >= 48.0):
-        seg_q = {**seg_q,
-                 "grade": "clean", "emo_alpha": 0.9,
-                 "burst_note": "帧级爆发标志在极低噪声底上虚高，"
-                               "已按事件级检测器（检出 0 事件）修正为 clean"}
+    # 「爆发」（温柔.wav 实测 b_ratio 6.7% → 17.8% 而噪声底 -88.9 dBFS），
+    # 档位因此落在 noisy。曾用事件级检测器（count==0 且 nf≤-75 且 snr≥48）
+    # 把档位提升到 clean —— 但提升会把 emo_alpha 从 0.7 抬到 0.9，**用户
+    # 实测 3/3 试听样例音色走样**（情感通道 ≈ 全强度主导 GPT 条件向量，
+    # 与 11-13 A/B 的 alpha=1.0 失败同机理）。教训：档位影响的不只是警告
+    # 文案，还有 emo_alpha 这个听感强敏感参数；在没有按参考分层的 alpha
+    # A/B 数据之前，保守档（0.7）优先。raw 档"dirty"的定罪力不受影响。
     info["reference"] = {
         "raw": raw_q, "bursts": binfo, "segment": sel, "clean": seg_q,
         "sr": int(sr), "duration_s": round(len(y) / sr, 3),

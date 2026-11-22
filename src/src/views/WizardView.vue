@@ -192,6 +192,32 @@ function revokeAudioUrl() {
     URL.revokeObjectURL(audioUrl.value);
     audioUrl.value = "";
   }
+  if (refAudioUrl.value) {
+    URL.revokeObjectURL(refAudioUrl.value);
+    refAudioUrl.value = "";
+  }
+}
+
+/** 读取参考音频为 Blob URL（原声对比播放用；素材均落盘在数据目录内）。
+ *  MIME 按扩展名给出（素材可能是 mp3/wav/m4a），Audio 元素也能自行嗅探。 */
+async function loadRefAudio() {
+  if (refAudioUrl.value || refAudioLoading.value || !refAudio.value) return;
+  refAudioLoading.value = true;
+  try {
+    const bytes = await fetchDataFileBytes(refAudio.value);
+    const ext = refAudio.value.split(".").pop()?.toLowerCase() ?? "";
+    const mime =
+      ext === "mp3" ? "audio/mpeg"
+      : ext === "m4a" || ext === "aac" ? "audio/aac"
+      : ext === "ogg" ? "audio/ogg"
+      : ext === "flac" ? "audio/flac"
+      : "audio/wav";
+    refAudioUrl.value = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime }));
+  } catch (e) {
+    toast.error(`读取原声参考失败：${e instanceof Error ? e.message : String(e)}`);
+  } finally {
+    refAudioLoading.value = false;
+  }
 }
 
 const isFirst = computed(() => step.value === 0);
@@ -307,6 +333,9 @@ const synthLogs = ref<string[]>([]);
 const synthError = ref("");
 const synthOutPath = ref("");
 const audioUrl = ref("");
+/** 原声参考的 Blob URL（试听完成后自动加载，供"原声 vs 合成"并排对比） */
+const refAudioUrl = ref("");
+const refAudioLoading = ref(false);
 
 /** 视频类扩展名：不适合直接做参考音（需要先提音轨） */
 const VIDEO_EXT = ["mp4", "mkv", "mov", "avi", "webm"];
@@ -478,6 +507,8 @@ async function runSynth() {
     const bytes = await fetchDataFileBytes(res.out_path);
     const blob = new Blob([new Uint8Array(bytes)], { type: "audio/wav" });
     if (audioUrl.value) URL.revokeObjectURL(audioUrl.value);
+    // 原声参考同步就绪：合成结果出来时，"原声 vs 合成"即可并排对比播放
+    void loadRefAudio();
     audioUrl.value = URL.createObjectURL(blob);
     toast.success(`试听合成完成，耗时 ${formatElapsedMs(res.elapsed_ms)}`);
   } catch (err) {
@@ -1457,7 +1488,28 @@ void loadEngineCode();
                 >
 
                 <div v-if="audioUrl" class="space-y-2 border-t border-border-subtle pt-2.5">
-                  <audio :src="audioUrl" controls class="w-full" />
+                  <!-- 原声 vs 合成 并排对比（2026-11-22 用户建议）：判断"像不像"
+                       必须回听参考本身，光凭记忆对比不可靠 -->
+                  <div class="space-y-1">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-2xs font-medium text-foreground">原声参考（对比基准）</span>
+                      <Button
+                        v-if="!refAudioUrl"
+                        size="sm"
+                        variant="outline"
+                        :disabled="refAudioLoading"
+                        @click="loadRefAudio"
+                      >
+                        <Play class="size-3" :class="refAudioLoading && 'animate-pulse'" />
+                        {{ refAudioLoading ? "加载中…" : "加载原声" }}
+                      </Button>
+                    </div>
+                    <audio v-if="refAudioUrl" :src="refAudioUrl" controls class="w-full" />
+                  </div>
+                  <div class="space-y-1">
+                    <div class="text-2xs text-muted-foreground">合成试听</div>
+                    <audio :src="audioUrl" controls class="w-full" />
+                  </div>
                   <div class="flex items-center gap-2">
                     <Button
                       size="sm"
