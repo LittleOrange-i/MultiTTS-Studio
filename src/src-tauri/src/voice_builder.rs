@@ -67,7 +67,9 @@ pub enum BuildEvent {
         /// 音区诊断（reference_f0 / model_best_f0 / gap_semitones / reachable）
         #[serde(skip_serializing_if = "Option::is_none")]
         pitch: Option<serde_json::Value>,
-        /// 交付态音色相似度 z 分数（finetune 路线；≥2.5 视为音色达标）
+        /// 交付态音色相似度 z 分数（全部路线：finetune 终审 / adapt、match 复验；
+        /// ≥2.5 视为音色达标 —— 2026-11-26 起 adapt/match 也如实落值，
+        /// 避免不达标构建被当成功）
         #[serde(skip_serializing_if = "Option::is_none")]
         similarity_z: Option<f64>,
     },
@@ -97,7 +99,7 @@ pub struct BuildResult {
     pub verdict: Option<String>,
     /// 音区诊断
     pub pitch: Option<serde_json::Value>,
-    /// 交付态音色相似度 z 分数（finetune 路线；≥2.5 视为音色达标）
+    /// 交付态音色相似度 z 分数（全部路线；≥2.5 视为音色达标）
     pub similarity_z: Option<f64>,
     /// 本次构建的日志文件（`logs/build/*.jsonl`）；日志不可用时为 None。
     /// 前端据此直接跳转「构建日志」页定位问题。

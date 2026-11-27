@@ -159,6 +159,41 @@ def semitones(a: float, b: float) -> float:
     return float(12.0 * np.log2(b / a))
 
 
+def ltas_bands(wav: np.ndarray, sr: int, lo_hz: float = 100.0, hi_hz: float = 8000.0,
+               n_bands: int = 20) -> np.ndarray | None:
+    """1/3 倍频程等权重 LTAS（dB，去整体电平：只保留谱形）。
+
+    口径与项目记忆的音色评分一致（100Hz~8kHz、20 带）：同一说话人跨带
+    能量分布的形状是音色感知的主要客观代理，比 MFCC 统计余弦更贴近
+    「听起来像不像」。两端不足 4096 样本或全静音返回 None。
+    """
+    w = np.asarray(wav, np.float32).reshape(-1)
+    if w.size < 4096:
+        return None
+    spec = np.abs(np.fft.rfft(w)) ** 2
+    freqs = np.fft.rfftfreq(w.size, 1.0 / sr)
+    edges = lo_hz * (2.0 ** (np.arange(n_bands + 1) / 3.0))
+    edges = edges[edges <= hi_hz * 1.02]
+    vals: list[float] = []
+    for i in range(len(edges) - 1):
+        m = (freqs >= edges[i]) & (freqs < edges[i + 1])
+        if not m.any():
+            continue
+        vals.append(10.0 * np.log10(max(float(spec[m].mean()), 1e-14)))
+    v = np.asarray(vals[:n_bands], np.float64)
+    if v.size < 6:
+        return None
+    return v - v.mean()
+
+
+def ltas_distance(a: np.ndarray | None, b: np.ndarray | None) -> float:
+    """两条 LTAS 的平均绝对差（dB，带宽取交集）。任一为 None 返回 NaN。"""
+    if a is None or b is None or a.size < 6 or b.size < 6:
+        return float("nan")
+    n = min(int(a.size), int(b.size))
+    return float(np.mean(np.abs(a[:n] - b[:n])))
+
+
 def pitch_report(ref_f0: float, model_f0: float, candidates: list[float]) -> dict:
     """如实报告音区能力差距，并给出可执行建议。"""
     lo = min(candidates) if candidates else model_f0

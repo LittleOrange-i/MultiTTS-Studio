@@ -32,6 +32,31 @@ PUNCT_BREAK = set(".;!?-:。；！？：”")     # 句末标点：插 pad + eos
 PUNCT_SOFT = set(",，、“")                 # 句中标点：只插 pad，不断句
 PUNCTUATIONS = PUNCT_BREAK | PUNCT_SOFT
 
+# ── sherpa-onnx 端侧中文前端契约（2026-11-26 全量审计实证）──────────────────
+#
+# 手机端 MultiTTS 1.8.3 捆绑的 sherpa-onnx 为 **v1.12.10**（libsherpa-onnx-jni.so
+# 符号/版本串实证），对 `jieba=1` 的 plain 系底模（theresa 等）走的是
+# `csrc/jieba-lexicon.cc::JiebaLexicon` —— 而本机 pip 装的 1.13.8 已改走
+# `character-lexicon.cc::CharacterLexicon`（PhraseMatcher），**两套算法不同**。
+# 旧版 `_plain_ids` 与两套都不一致：全角标点被整段丢弃、无标点断句、
+# 无跨词最大匹配 —— 本地探针/试听/验收的 token 序列与手机端不是同一条，
+# 这就是「本地像、手机不像」的契约层根因。
+#
+# 下面三个常量逐条对齐 v1.12.10 `jieba-lexicon.cc`：
+#   1. `IsPunct`（断句集合）：命中即“当前句收尾、下一句重新起句”；
+#   2. `InitTokens` 的全角/半角别名对：tokens.txt 只含半角标点时，全角标点
+#      复用对应半角的 token id（、→，、;→, 同理）；
+#   3. 前向最大匹配窗：`max_len = 10`（跨分词结果最多拼 11 个词查词表）。
+# 对拍验证：analysis/frontend_contract_20261126.py（109+ 用例逐 token 比对）。
+_SHERPA_SENT_PUNCTS = frozenset(
+    {",", ".", "!", "?", ":", '"', "'", "，", "。", "！", "？", "“", "”", "‘", "’"})
+_TOKEN_PUNCT_ALIASES = (
+    (",", "，"), (".", "。"), ("!", "！"), ("?", "？"), (":", "："),
+    ('"', "“"), ('"', "”"), ("'", "‘"), ("'", "’"), (";", "；"),
+)
+# jieba 词典只加载一次（模块级标记）；详见 TextFrontend._ensure_jieba_dict
+_JIEBA_DICT_KEY: str | None = None
+
 
 def read_tokens(path: str | Path) -> dict[str, int]:
     out: dict[str, int] = {}
@@ -45,10 +70,12 @@ def read_tokens(path: str | Path) -> dict[str, int]:
 
 
 def read_lexicon(path: str | Path) -> dict[str, list[str]]:
+    """读词表。**首个同名词条生效**：与 sherpa InitLexicon 的先到先得一致
+    （Python dict 默认后者覆盖 —— 旧实现与端侧在重复词条上会分道，这里对齐）。"""
     out: dict[str, list[str]] = {}
     for line in Path(path).read_text(encoding="utf-8").splitlines():
         parts = line.split()
-        if len(parts) >= 2:
+        if len(parts) >= 2 and parts[0] not in out:
             out[parts[0]] = parts[1:]
     return out
 
@@ -78,10 +105,10 @@ class TextFrontend:
 
     - `legacy`（aishell3 系）：tokens 含 `sil`/`eos`/`#0` —— 句首 sil、句末
       eos、标点写 pad、按句切分；
-    - `plain`（theresa/fanchen 系）：tokens 是「拼音字母 + IPA + 声调箭头 +
-      标点」的 52 元素表，无 sil/eos/#0 —— 序列就是逐字 lexicon 音素的平铺
-      拼接，标点写 tokens 里**自己的 id**（sherpa 的 `token2id_.count(w)` 分支），
-      全程不切句。
+    - `plain`（theresa/fanchen 系，jieba=1）：tokens 是「拼音字母 + IPA + 声调箭头 +
+      标点」的 52 元素表，无 sil/eos/#0 —— 走 **JiebaLexicon**：jieba 分词 →
+      连续标点折叠 → 词表前向最大匹配 → 标点写自己的 token id 并断句 →
+      逐句 AddBlank（详见 `_plain_ids` 的算法依据注释）。
 
     模式按 tokens.txt 内容自动识别，训练/探针/交付与手机端同一套规则。
     """
@@ -96,11 +123,29 @@ class TextFrontend:
     ):
         d = Path(model_dir)
         self.tokens = read_tokens(d / "tokens.txt")
-        self.lexicon = read_lexicon(d / "lexicon.txt")
+        # token 别名表（对应 sherpa InitTokens）：全角/半角标点互映 + 、→，、
+        # ;→,。只用于查 id，**不并入 self.tokens** —— len(tokens) 仍是真实词表
+        # 大小，供词表契约（reconstruct / finetune 的 vocab 口径）使用。
+        self._tok_alias = dict(self.tokens)
+        for a, b in _TOKEN_PUNCT_ALIASES:
+            if a in self._tok_alias and b not in self._tok_alias:
+                self._tok_alias[b] = self._tok_alias[a]
+            elif a not in self._tok_alias and b in self._tok_alias:
+                self._tok_alias[a] = self._tok_alias[b]
+        if "、" not in self._tok_alias and "，" in self._tok_alias:
+            self._tok_alias["、"] = self._tok_alias["，"]
+        if ";" not in self._tok_alias and "," in self._tok_alias:
+            self._tok_alias[";"] = self._tok_alias[","]
+        # 词表按端侧口径过筛：任一音素不在（别名后的）token 表的词条整条丢弃
+        # （对应 sherpa InitLexicon 里 ConvertTokensToIds 返回空则跳过该行）。
+        # 端侧在加载时丢弃，这里在查表前丢弃，保证两边词条集合一致。
+        self.lexicon = {w: ph for w, ph in read_lexicon(d / "lexicon.txt").items()
+                        if all(p in self._tok_alias for p in ph)}
         # jieba 分词开关：底模目录带 dict/（cppjieba 词典）即 sherpa 的分词路径
         #（theresa 系 metadata 也标 jieba=1）。显式传参可覆盖该文件级探测。
         if jieba is None:
             jieba = (d / "dict").is_dir()
+        self._jieba_dict_dir = d / "dict" if jieba else None
         self.use_jieba = bool(jieba)
         self._jieba = None
         if self.use_jieba:
@@ -110,7 +155,7 @@ class TextFrontend:
                 self._jieba = _jieba_mod
             except ImportError:
                 log("warn", "底模目录带 dict/（手机端走 jieba 分词路径）但未安装 jieba 包："
-                            "前端退回逐字模式，多音字上下文与手机端可能不一致。"
+                            "前端退化为逐字模式，多音字与手机端可能不一致。"
                             "建议安装：pip install jieba")
                 self.use_jieba = False
         # 约定自动识别：有 `sil` 走 legacy（aishell3 系），否则 plain（theresa 系）
@@ -128,14 +173,6 @@ class TextFrontend:
             if punctuation
             else set(PUNCTUATIONS)
         )
-        # plain 模式：sherpa 对标点「tokens 里有就直接写自己的 id」。
-        # 可写集 = metadata punctuation 字符串与 tokens.txt 的交集
-        #（metadata 缺省时退回通用标点集，两者都是 sherpa 的实际行为域）。
-        self.plain_punct = (
-            {c for c in punctuation if c in self.tokens}
-            if punctuation
-            else {c for c in PUNCTUATIONS if c in self.tokens}
-        )
         self.add_blank = bool(add_blank)
 
     def oov_chars(self, text: str) -> set[str]:
@@ -151,52 +188,144 @@ class TextFrontend:
             if ch not in PUNCTUATIONS and not ch.isspace() and ch not in self.lexicon
         }
 
-    def _plain_ids(self, text: str) -> list[int]:
-        """plain 约定（theresa 系）：lexicon 音素平铺 + 标点写自身 id。
+    def _ensure_jieba_dict(self) -> None:
+        """把 jieba 切到**底模自带词典**（模块级只做一次）。
 
-        与 sherpa 对该家族的实际加载行为对齐：
-        - 无 `sil`/`eos`/`#0`：句首句尾不插边界、不切句、标点不走 pad 回退，
-          tokens 里有的标点写自己的 id（`,` `.` `!` `?` 等），没有的（如全角
-          `，`）整体跳过；
-        - 带 dict/ 的底模（metadata jieba=1）走**分词路径**：先整词查 lexicon，
-          词级 OOV 退回逐字 —— 端侧 cppjieba 的 OOV 行为无法从 .so 完全静态
-          还原，此处以「逐字回退」为缺省，端侧验收探针（设计文档 P0 项）负责
-          证实或修正；
-        - 空格跳过（theresa 的 space token 只服务非中文路径）。
+        端侧 cppjieba 读的是模型 dict/ 下的 jieba.dict.utf8 / user.dict.utf8
+        （v1.12.10 jieba.cc 实证）；Python jieba 默认词典与它不同，分词结果
+        会在多音字上分道（实测「长长的」两边词边界不同）。必须显式加载同
+        一份词典，分词口径才与手机端对齐。
         """
-        ids: list[int] = []
+        global _JIEBA_DICT_KEY
+        dd = self._jieba_dict_dir
+        jb = self._jieba
+        if dd is None or jb is None or _JIEBA_DICT_KEY == str(dd):
+            return
+        main_dict = dd / "jieba.dict.utf8"
+        if not main_dict.is_file():
+            log("warn", f"底模 dict/ 缺 jieba.dict.utf8：沿用 jieba 默认词典，"
+                        f"多音字分词与手机端（cppjieba + 模型词典）可能不一致")
+            _JIEBA_DICT_KEY = str(dd)
+            return
+        try:
+            # set_dictionary 必须在词典初始化前生效；若本进程已用其它词典
+            # 初始化过（重建声纹库/二次构建），置 initialized=False 强制重建
+            if getattr(jb, "initialized", False):
+                jb.initialized = False
+            jb.set_dictionary(str(main_dict))
+            jb.initialize()
+            user = dd / "user.dict.utf8"
+            if user.is_file():
+                jb.load_userdict(str(user))
+            _JIEBA_DICT_KEY = str(dd)
+        except Exception as e:  # noqa: BLE001 —— 词典加载失败退回默认词典，不阻断
+            log("warn", f"加载底模 jieba 词典失败（沿用默认词典）：{e}")
+            _JIEBA_DICT_KEY = str(dd)
 
-        def _emit_word(w: str) -> None:
-            phones = self.lexicon.get(w)
-            if phones:
-                ids.extend(self.tokens[p] for p in phones if p in self.tokens)
-                return
-            # 词级 OOV：逐字回退（标点写自身 id，其余与 sherpa 一致静默跳过）
-            for ch in w:
-                if ch.isspace():
-                    continue
-                phones = self.lexicon.get(ch)
-                if phones:
-                    ids.extend(self.tokens[p] for p in phones if p in self.tokens)
-                elif ch in self.plain_punct:
-                    ids.append(self.tokens[ch])
-
+    def _segment(self, text: str) -> list[str]:
+        """分词：优先 jieba（模型自带词典）；包缺失/失败退化为逐字。"""
         if self.use_jieba and self._jieba is not None:
-            for w in self._jieba.cut(text):
-                _emit_word(w.lower())
-        else:
-            _emit_word(text)
-        if self.add_blank:
-            blanked = [0] * (len(ids) * 2 + 1)
-            blanked[1::2] = ids
-            return blanked
+            try:
+                self._ensure_jieba_dict()
+                return list(self._jieba.cut(text, HMM=True))
+            except Exception as e:  # noqa: BLE001 —— 分词失败退化，不阻断
+                log("warn", f"jieba 分词失败（本条退化为逐字）：{e}")
+        return list(text)
+
+    def _word_ids(self, w: str) -> list[int]:
+        """词 → token id，对应 JiebaLexicon::ConvertWordToIds 的三级回退：
+
+        1. 整词命中 lexicon → 按词条音素序列取 id；
+        2. 整词本身是 token（含全角标点别名，如 `，`→`,`）→ 单 token；
+        3. 拆字逐个查 lexicon（只查词表，不查 token 表 —— 与 C++ 一致）。
+        """
+        if w in self.lexicon:
+            return [self._tok_alias[p] for p in self.lexicon[w]]
+        if w in self._tok_alias:
+            return [self._tok_alias[w]]
+        ids: list[int] = []
+        for ch in w:
+            if ch in self.lexicon:
+                ids.extend(self._tok_alias[p] for p in self.lexicon[ch])
         return ids
 
+    def _plain_ids(self, text: str) -> list[int]:
+        """plain 约定（theresa 系，jieba=1）：**逐条复刻手机端 sherpa-onnx
+        v1.12.10 `JiebaLexicon::ConvertTextToTokenIds` 的全部规则**。
+
+        依据（2026-11-26 审计，analysis/frontend_contract_20261126.py 对拍）：
+        1. jieba Cut(hmm=true) 分词（Python jieba + **底模 dict/ 词典**，与
+           端侧 cppjieba 同一份词典）；
+        2. 连续标点/空格折叠（remove-spaces-after-punctuations）：紧跟标点/
+           空格的标点、空格丢弃，只留第一个；
+        3. **前向最大匹配**：从当前位置跨分词结果拼接（最多 11 个词）查
+           lexicon，命中即整体作词；未命中退化为单个分词结果；
+        4. 词 → id（`_word_ids` 三级回退）；OOV（数字/英文/无 token 的标点
+           如 `；：～`）**静默跳过** —— 端侧行为亦如此；
+        5. 标点断句：`_SHERPA_SENT_PUNCTS`（含全角 `，。！？“”‘’`）命中即
+           当前句收尾；收音后逐句 AddBlank（blank id 恒为 0，同端侧）；
+        6. **不做小写化**（JiebaLexicon 不 lowercase；legacy 的 Lexicon 才做）。
+
+        与本机 sherpa-onnx 1.13.8（CharacterLexicon/PhraseMatcher）的差异：
+        分词起点不同（jieba 词 vs 逐字），多音字与空格 token 可能分道；
+        1.13.8 不再是交付对齐目标，对拍脚本里已把差异单列为预期项。
+        """
+        # 1) 分词
+        words = self._segment(text)
+        # 2) 连续标点/空格折叠
+        collapsed: list[str] = []
+        for w in words:
+            if (collapsed and (w in _SHERPA_SENT_PUNCTS or w == " ")
+                    and (collapsed[-1] == " " or collapsed[-1] in _SHERPA_SENT_PUNCTS)):
+                continue
+            collapsed.append(w)
+        # 3) 前向最大匹配（跨词窗口 ≤ 11）
+        phrases: list[str] = []
+        i, n = 0, len(collapsed)
+        while i < n:
+            end = min(i + 10, n - 1)
+            w = ""
+            while end > i:
+                cand = "".join(collapsed[i:end + 1])
+                if cand in self.lexicon:
+                    w = cand
+                    i = end + 1
+                    break
+                end -= 1
+            if not w:
+                w = collapsed[i]
+                i += 1
+            phrases.append(w)
+        # 4) 词 → id，标点断句
+        sentences: list[list[int]] = []
+        cur: list[int] = []
+        for w in phrases:
+            ids = self._word_ids(w)
+            if not ids:
+                continue  # OOV：端侧同样静默跳过
+            cur.extend(ids)
+            if w in _SHERPA_SENT_PUNCTS:
+                sentences.append(cur)
+                cur = []
+        if cur:
+            sentences.append(cur)
+        # 5) 逐句 AddBlank（blank id = 0，与 sherpa AddBlank 的缺省一致）
+        out: list[int] = []
+        for s in sentences:
+            if self.add_blank:
+                buf = [0] * (len(s) * 2 + 1)
+                buf[1::2] = s
+                out.extend(buf)
+            else:
+                out.extend(s)
+        return out
+
     def __call__(self, text: str) -> list[int]:
-        # 与 sherpa 的 ToLowerCase 对齐（中文不受影响，ASCII 词条可命中 lexicon）
-        text = text.lower()
+        # plain 模式不做小写化（JiebaLexicon 原样送 jieba；ASCII 词条大写
+        # 本就无 token，行为与端侧一致）；legacy 的老 Lexicon 才 ToLowerCase
         if self.mode == "plain":
             return self._plain_ids(text)
+        text = text.lower()
         # 按 sherpa 的“句子”粒度组织：句末标点会结束当前句，并以 sil 开新句。
         # add_blank 是**逐句**插入 0 后再拼接，与 OfflineTtsImpl 的调用方式一致。
         sentences: list[list[int]] = []
@@ -260,6 +389,15 @@ class VitsModel:
 
         model = onnx.load(str(self.path))
         idx = -1
+        # ONNX 实际词表（enc_p.emb 行数）：与 tokens.txt 行数交叉校验用 ——
+        # 混合目录（两个底模残留并存）时“最大 ONNX”可能与目录里的
+        # tokens.txt/lexicon.txt 来自不同模型，token id 序列会整体错位。
+        self.vocab_size_onnx: int | None = None
+        for ini in model.graph.initializer:
+            name = ini.name[len("model."):] if ini.name.startswith("model.") else ini.name
+            if name == "enc_p.emb.weight" and len(ini.dims) == 2:
+                self.vocab_size_onnx = int(ini.dims[0])
+                break
         for i, ini in enumerate(model.graph.initializer):
             if ini.name.endswith(EMB_NAME_HINT) and len(ini.dims) == 2:
                 idx = i
@@ -289,23 +427,29 @@ class VitsModel:
         self.dyn_blob = model.SerializeToString()
         self.session = ort.InferenceSession(self.dyn_blob, sess_options=so,
                                             providers=["CPUExecutionProvider"])
-        # 输入签名自适应（2026-11-22 新底座）：vendor/jackyqs 导出是
-        # x/x_length + 三个独立 scale；sherpa 原生导出（theresa/fanchen 等）
-        # 是 tokens/tokens_lengths + 打包 scales。按会话实际输入名喂参，
-        # 两类底座共用同一推理路径。
+        # 输入签名自适应（2026-11-26 注释修正）：两类导出都存在 ——
+        # jackyqs/vendor 系导出是 x/x_length + 三个独立 scale（theresa 实测
+        # 就是这一类）；sherpa 官方另有一类打包 scales 的导出。按会话实际
+        # 输入名喂参，两类底座共用同一推理路径。
         self.in_names = {inp.name for inp in self.session.get_inputs()}
         log("info", f"VITS 已加载：{self.model_type} / {self.n_speakers} 说话人 / {self.sample_rate}Hz / gin={self.gin}")
 
-    def synth(
-        self,
-        ids: list[int],
-        sid: int,
-        table: np.ndarray | None = None,
-        *,
-        noise_scale: float = 0.667,
-        noise_scale_w: float = 0.8,
-        length_scale: float = 1.0,
-    ) -> np.ndarray:
+    def _split_sentences(self, ids: list[int]) -> list[list[int]]:
+        """按句边界切分 AddBlank 后的 token 序列。
+
+        sherpa 的 AddBlank 句内绝不会产生相邻双 blank（0,x,0,x,…,0），
+        因此 (0,0) 必然是标点断句产生的句边界（前端逐句 AddBlank 后拼接）。"""
+        chunks: list[list[int]] = [[ids[0]]]
+        for a, b in zip(ids, ids[1:]):
+            if a == 0 and b == 0:
+                chunks.append([b])
+            else:
+                chunks[-1].append(b)
+        return chunks
+
+    def _run_once(self, ids: list[int], sid: int, table: np.ndarray | None, *,
+                  noise_scale: float, noise_scale_w: float,
+                  length_scale: float) -> np.ndarray:
         x = np.asarray([ids], dtype=np.int64)
         tok = "x" if "x" in self.in_names else "tokens"
         tok_len = "x_length" if "x_length" in self.in_names else "tokens_lengths"
@@ -325,6 +469,40 @@ class VitsModel:
                                     else np.ascontiguousarray(table, dtype=np.float32))
         y = self.session.run(None, feeds)[0]
         return np.asarray(y, dtype=np.float32).reshape(-1)
+
+    def synth(
+        self,
+        ids: list[int],
+        sid: int,
+        table: np.ndarray | None = None,
+        *,
+        noise_scale: float = 0.667,
+        noise_scale_w: float = 0.8,
+        length_scale: float = 1.0,
+    ) -> np.ndarray:
+        """合成。与手机端 sherpa 的推理方式逐层对齐（2026-11-26）：
+
+        手机端 OfflineTtsConfig 缺省 `max_num_sentences=1` —— 标点断句后的
+        **每一句独立过模型**再拼接音频。VITS 的 flow/时长预测对整个序列
+        全局建模，整段一次推理与逐句推理的时长/韵律不同（实测同一句差
+        13%）。因此这里把前端产出的逐句 AddBlank 序列按 (0,0) 句边界切
+        开、逐句推理后拼接 —— 探针/试听/交付验证与手机端同口径。
+        已知残差：端侧 Generate 末尾还有 `ScaleSilence(silence_scale=0.2)`
+        的静音缩放后处理，本实现不做（对电平/时长/F0 探针影响很小；
+        需要时可在 Rust 组包/试听层补齐）。
+        """
+        ids = [int(v) for v in ids]
+        if not ids:
+            return np.zeros(0, dtype=np.float32)
+        chunks = self._split_sentences(ids) if self.add_blank else [ids]
+        if len(chunks) == 1:
+            return self._run_once(ids, sid, table, noise_scale=noise_scale,
+                                  noise_scale_w=noise_scale_w,
+                                  length_scale=length_scale)
+        outs = [self._run_once(c, sid, table, noise_scale=noise_scale,
+                               noise_scale_w=noise_scale_w,
+                               length_scale=length_scale) for c in chunks]
+        return np.concatenate(outs)
 
     def synth_with_row(self, ids, row: np.ndarray, **kw) -> np.ndarray:
         table = np.vstack([self.table, np.asarray(row, np.float32).reshape(1, self.gin)])

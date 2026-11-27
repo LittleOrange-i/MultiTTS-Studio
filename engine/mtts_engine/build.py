@@ -275,7 +275,9 @@ DELIVERY_TEXTS = [
 
 def calibrate_synth_params(target_f0: float, gen_f0: float,
                            model_f0s: list[float], *,
-                           corpus_seconds: float = 0.0) -> dict:
+                           corpus_seconds: float = 0.0,
+                           corpus_syl_rate: float = 0.0,
+                           model_syl_rate: float = 0.0) -> dict:
     """按目标音色标定交付态采样参数（写入 ONNX metadata，组包器优先采用）。
 
     此前包内 param 恒为底模通用缺省 0.667/0.8/1.0（`packager.rs` 写死、
@@ -283,6 +285,14 @@ def calibrate_synth_params(target_f0: float, gen_f0: float,
     报告 §5.3 实测：对高音目标（语料 F0 高于底模中位）更贴合的取值约为
     **0.8/1.0/1.15 并需 ~8% 电平补偿** —— 手机会用一组与"最像目标"无关的
     参数合成，听感薄/快/亮，即「本地试听像、手机上不像」的直接原因之一。
+
+    2026-11-27 第四轮（voice_mwygjc48 审计）：新增 **length_scale 语速标定**。
+    实测交付 preview 语速 6.09 音节/s vs 同句 IndexTTS 目标 3.94 音节/s
+    （快 1.54 倍）——「语速过快」的根因是底模时长预测器速率与目标语料
+    速率无关，此前 ls 恒 1.0 从不看目标语速。修正：语料侧与底模侧的
+    音节率都测得时，ls = 语料率 / 底模率，并限制在 1.0~1.6（实测
+    ls 1.6 时音质余弦仍保持、音节率降到 4.88；不设上限会拖沓到失真）。
+    语义上这是「用时长预测器唯一能控制的量去贴目标语速」，不碰 F0。
 
     标定规则（数值来自实测听感，机理注释如实标注置信度）：
     - `noise_scale`：VITS 中该值**乘在先验 std 上**，取值越大采样方差越大。
@@ -294,12 +304,17 @@ def calibrate_synth_params(target_f0: float, gen_f0: float,
       F0 方差扫描确认后再决定是否调整；
     - `noise_scale_w`：与 noise_scale 同向（0.9 > 0.8，同样是放大时长采样
       方差）。旧注释"幅度减半/更收敛"与数值方向同样矛盾，一并修正；
-    - `length_scale`：合成 F0 低于目标时按半音差线性补偿，钳制 1.0~1.2
-      （实测 1.15 听感最优，超 1.2 韵律会拖沓）。⚠️ VITS 中 length_scale
-      只缩放时长预测器输出（语速），**不改变基频 F0** —— 该补偿是听感
-      层面的韵律/节奏调整，不是音高补偿（P2-1，待 A/B 确认后决定去留）；
-    - 语料 <60s 时补偿减半：短语料训练出的音区本身方差大，过度补偿会把
-      随机噪声放大成系统性偏移。
+    - `length_scale`：不再恒 1.0。旧版“合成 F0 偏低时按半音差线性放大
+      length_scale（最高 1.2）”的**音区补偿**分支已于 2026-11-26 删除
+      （VITS 中 length_scale 只缩放时长预测器输出，不改变基频；四句扫描
+      实测均值≈0 属抽样噪声）；但 2026-11-27 第四轮实测确认
+      「语速」维度必须保留：温柔/慢速目标与底模快节奏的差 1.5 倍，
+      只能用 ls 贴回 —— 与已删除的音区补偿是两回事（那是以 ls 抬 F0，
+      无效；这是以 ls 贴语速，实测有效且不抬 F0）。
+
+    `gen_f0` / `corpus_seconds` 形参保留仅为调用方签名兼容，已不参与
+    判定（历史上分别服务于已删除的 ls 补偿与其减半因子）；新增的
+    `corpus_syl_rate` / `model_syl_rate` 只服务语速标定。
 
     返回的三个键会随 `export_full_onnx` 写进 ONNX metadata
     `mtts_noise_scale` / `mtts_noise_scale_w` / `mtts_length_scale`。
@@ -310,14 +325,18 @@ def calibrate_synth_params(target_f0: float, gen_f0: float,
         med = float(np.median(f0s)) if f0s else 0.0
         if med > 0 and target_f0 > med + 100.0:
             ns, nsw = 0.8, 0.9
-        if gen_f0 > 0:
-            gap = abs(semitones(gen_f0, target_f0))
-            # 只在合成偏低（听感拖沓/音区未到）时补偿语速；偏高时不加速
-            # —— 加速会同时压短元音时长，进一步推高 F0 造成过补偿。
-            direction = semitones(gen_f0, target_f0)  # 正=合成低于目标
-            if direction > 0 and gap > 0.5:
-                factor = 0.5 if corpus_seconds < 60.0 else 1.0
-                ls = min(1.2, max(1.0, 1.0 + min(gap, 4.0) * 0.05 * factor))
+    # ── 语速标定（2026-11-27 第四轮）──
+    # 交付语速 ≈ 底模语速 / ls：要把交付语速贴回目标，需要
+    # ls = 底模率 / 语料率（旧公式方向写反，实测温柔 6.79/3.14 = 2.16 →
+    # 夹上限 1.6；旧方向算出 0.46 → 被 [1.0,1.6] 下限归一，标定静默失效）。
+    # 夹在 [1.0, 1.6]：底模本来就慢于目标（需加速）时不加速 —— 提速交给
+    # 端侧语速参数，交付包只保底不快；1.6 上限防拖沓失真（A/B 实测
+    # ls 1.6 音节率降判 4.88、余弦不变；2.16 倍的全幅贴回会明显拖沓，
+    # 「接近目标节奏」优先于「精确等于」）。
+    if corpus_syl_rate > 1.0 and model_syl_rate > 1.0:
+        ratio = model_syl_rate / corpus_syl_rate
+        if ratio > 1.05:  # 5% 以内视为同速，不动
+            ls = float(min(1.6, max(1.0, ratio)))
     return {
         "noise_scale": round(float(ns), 4),
         "noise_scale_w": round(float(nsw), 4),
@@ -393,6 +412,11 @@ def _delivery_probe(model: VitsModel, frontend: TextFrontend, speaker_id: int,
     yard_label = ("底模本底" if base_rms > 0 else "目标电平")
     lo = yard / 3.0 if yard > 0 else 0.0
     hi = yard * 3.0 if yard > 0 else 0.0
+    # 语速回归的语速抽头不再写死 (0.9, 1.0, 1.1)：2026-11-27 第四轮实测，
+    # 温柔目标语速标定后交付 ls=1.5 左右，旧抽头会把多语速回归拉到
+    # 1.35~1.65 全部偏离标定点，「回归时测的语速」与「用户听到的语速」脱节。
+    # 改为绕标定点对称展开（×0.9 / ×1.0 / ×1.1），始终覆盖真实交付点。
+    speeds = tuple(round(base_ls * s, 4) for s in (0.9, 1.0, 1.1)) if base_ls != 1.0 else speeds
     for ti, text in enumerate(DELIVERY_TEXTS):
         ids = frontend(text)
         for speed in speeds:
@@ -648,6 +672,30 @@ def run_build(spec: dict) -> dict:
                              lambda d, t, m, **kw: progress(d, t, m, **kw))
     src_wavs = [p for p, _ in pairs]
 
+    # ── 语速统计（2026-11-27 第四轮）：语速标定的目标侧输入 ──────────
+    # 「语速过快」实测根因：底模时长预测器节奏与目标语料无关（温柔同句
+    # 6.09 vs 3.94 音节/s），而旧流水线里没有任何一处看语速。取**带文本**
+    # 的语料对统计目标音节率（汉字数/秒，静音包含在内 —— 与底模侧同口径
+    # 对比即可，不需要 VAD 剔静音）。
+    def _zh_syl_count(t: str) -> int:
+        # 只数汉字（去掉标点/空格/数字字母）；多音字按一字一音节，误差双方抵消
+        return sum(1 for ch in t if "\u4e00" <= ch <= "\u9fff")
+
+    corpus_syl_rate = 0.0
+    _syl_n, _sec_n = 0, 0.0
+    for w, t in pairs:
+        if not t.strip() or w not in decoded:
+            continue
+        n = _zh_syl_count(t)
+        if n <= 0:
+            continue
+        _syl_n += n
+        _sec_n += decoded[w].size / 16000.0
+    if _syl_n >= 20 and _sec_n >= 4.0:
+        corpus_syl_rate = _syl_n / _sec_n
+        log("info", f"目标语料语速：{corpus_syl_rate:.2f} 音节/s（{_syl_n} 音节 / "
+                    f"{_sec_n:.1f}s，语速标定用）")
+
     stage("encoder", "加载声纹编码器…")
     encoder = SpeakerEncoder(cache_dir=spec.get("encoder_cache"), prefer=spec.get("encoder", "auto"))
     log("info", f"声纹编码器：{encoder.describe()}")
@@ -658,6 +706,16 @@ def run_build(spec: dict) -> dict:
     frontend = TextFrontend(base_dir,
                             punctuation=model.meta.get("punctuation"),
                             add_blank=model.add_blank)
+    # 词表一致性交叉检查（2026-11-26）：混合目录（两个底模残留并存）时，
+    # “取最大 ONNX”与目录里的 tokens.txt/lexicon.txt 可能来自不同模型 ——
+    # token id 序列会整体错位，音素全错甚至全场白跑。enc_p.emb 行数是
+    # ONNX 自己的词表大小，与 tokens.txt 条数不一致时显式告警
+    # （不硬失败：个别底模可能带额外特殊 token，功能问题由交付态回验兜底）。
+    if model.vocab_size_onnx and model.vocab_size_onnx != len(frontend.tokens):
+        log("warn", f"底模词表疑似错配：ONNX enc_p 词表 {model.vocab_size_onnx} ≠ "
+                    f"tokens.txt 条数 {len(frontend.tokens)}（{base_dir}）。"
+                    "若目录里混有两个底模的残留，请在引擎中心重新下载同一套"
+                    "（ONNX + tokens + lexicon + dict）后再构建")
     # ── 真声锚点（P1-C，2026-11-21）：真声切片是流水线里唯一无偏的目标样本 ──
     # 仿音语料相对真声有系统性偏差（README §2.6 自测：F0 −2.4 半音、300–800Hz
     # 厚度差 −4.9 dB）。此前目标声纹 / target_f0 / 电平基准全部取自「仿音为主
@@ -701,6 +759,27 @@ def run_build(spec: dict) -> dict:
                 f"（说明原始余弦区分度有限，后续按 z 分数评估）")
     log("info", f"底模最相似说话人 sid={best_sid}，余弦={float(sims[best_sid]):.4f}，"
                 f"z={calibration.z(float(sims[best_sid])):.2f}")
+    # 声纹库逐 sid F0（build_bank v2）：三处用途 —— 候选池并入 F0 匹配集、
+    # 训练预算的音区难度、交付采样参数标定的底模中位。旧缓存没有该字段时为空，
+    # 各调用点自动退回旧抽样逻辑。
+    bank_f0s = np.asarray(bank_info.get("f0s") or [], np.float32)
+    if bank_f0s.size >= model.n_speakers:
+        _bf = [f for f in bank_f0s[: model.n_speakers] if f > 0]
+        log("info", f"声纹库 F0 索引：{len(_bf)}/{model.n_speakers} 人有效，"
+                    f"中位 {float(np.median(_bf)):.0f}Hz，范围 "
+                    f"{float(np.min(_bf)):.0f}~{float(np.max(_bf)):.0f}Hz"
+                    + (f"；参考 {target_f0:.0f}Hz 最近者 Δ"
+                       f"{min(abs(semitones(f, target_f0)) for f in _bf):.2f} 半音"
+                       if target_f0 > 0 else ""))
+    # 锚点 LTAS（1/3 倍频程谱形，去整体电平）：交付口径重排的谱形参照 ——
+    # 实测声纹余弦对感知相似有盲区，LTAS 差与 F0 差才是听感主导项
+    from .metrics import ltas_bands
+    target_ltas = None
+    if anchor_clips:
+        try:
+            target_ltas = ltas_bands(np.concatenate(anchor_clips), 16000)
+        except Exception as e:  # noqa: BLE001 —— 谱形参照不可得时重排自动降级为 z+F0
+            log("warn", f"锚点 LTAS 计算失败（重排不带谱形项）：{e}")
 
     resources = copy_model_resources(base_dir, model_out,
                                      include_far=bool(spec.get("include_rule_far", True)))
@@ -808,15 +887,19 @@ def run_build(spec: dict) -> dict:
         corpus_seconds = sum(c.size / 16000 for c in clips)
         _explicit_epochs = spec.get("epochs") is not None and int(spec.get("epochs") or 0) > 0
         epochs = int(spec.get("epochs") or 0) or 12  # 未指定时的原始基线
-        # 音区难度：底模 F0 分布中位数来自 bank 抽样（24 档采样足够稳）
-        bank_f0s = []
-        for sid in range(0, model.n_speakers, max(1, model.n_speakers // 24)):
-            f = f0_median(model.synth(frontend(CALIB_SENTENCES[0]), sid,
-                                      noise_scale=0.0, noise_scale_w=0.0),
-                          model.sample_rate)
-            if f > 0:
-                bank_f0s.append(f)
-        _med = float(np.median(bank_f0s)) if bank_f0s else 0.0
+        # 音区难度：底模 F0 分布中位数优先用声纹库自带的逐 sid F0（全量，
+        # build_bank v2）；旧缓存无该字段时退回 24 档抽样（旧行为）
+        if bank_f0s.size >= model.n_speakers:
+            _bank_f0_list = [f for f in bank_f0s[: model.n_speakers] if f > 0]
+        else:
+            _bank_f0_list = []
+            for sid in range(0, model.n_speakers, max(1, model.n_speakers // 24)):
+                f = f0_median(model.synth(frontend(CALIB_SENTENCES[0]), sid,
+                                          noise_scale=0.0, noise_scale_w=0.0),
+                              model.sample_rate)
+                if f > 0:
+                    _bank_f0_list.append(f)
+        _med = float(np.median(_bank_f0_list)) if _bank_f0_list else 0.0
         _diff = abs(semitones(target_f0, _med)) if (target_f0 > 0 and _med > 0) else 0.0
         # 语料量：项目实测 100 句 ≈ 400s 需要 30~50 轮；每 120s 一档。
         # 系数 2026-11-22 从 6 上调到 12（261s → 36 轮）：wr 实测 24 轮
@@ -995,12 +1078,16 @@ def run_build(spec: dict) -> dict:
         speaker_id = best_sid
         n_speakers = model.n_speakers
         score = float(sims[best_sid])
-        mf0s = []
-        for sid in range(0, model.n_speakers, max(1, model.n_speakers // 12)):
-            w = model.synth(frontend(CALIB_SENTENCES[0]), sid, noise_scale=0.0, noise_scale_w=0.0)
-            fv = f0_median(w, model.sample_rate)
-            if fv > 0:
-                mf0s.append(fv)
+        # 底模 F0 范围：优先用声纹库逐 sid F0（全量），旧缓存退回 12 档抽样
+        if bank_f0s.size >= model.n_speakers:
+            mf0s = [float(f) for f in bank_f0s[: model.n_speakers] if f > 0]
+        else:
+            mf0s = []
+            for sid in range(0, model.n_speakers, max(1, model.n_speakers // 12)):
+                w = model.synth(frontend(CALIB_SENTENCES[0]), sid, noise_scale=0.0, noise_scale_w=0.0)
+                fv = f0_median(w, model.sample_rate)
+                if fv > 0:
+                    mf0s.append(fv)
         mf0 = f0_median(model.synth(frontend(CALIB_SENTENCES[0]), best_sid,
                                     noise_scale=0.0, noise_scale_w=0.0), model.sample_rate)
         opt = {"mode": "match",
@@ -1021,6 +1108,8 @@ def run_build(spec: dict) -> dict:
         synth_params = calibrate_synth_params(
             target_f0, mf0, mf0s,
             corpus_seconds=sum(c.size / 16000 for c in clips),
+            corpus_syl_rate=corpus_syl_rate,
+            model_syl_rate=model_syl_rate,
         )
         log("info", f"交付态采样参数标定：noise_scale={synth_params['noise_scale']} "
                     f"noise_scale_w={synth_params['noise_scale_w']} "
@@ -1028,6 +1117,53 @@ def run_build(spec: dict) -> dict:
                     "组包时同步进 config.yaml param）")
         opt["synth_params"] = synth_params
     else:
+        # ── 交付采样参数标定前移（2026-11-27）：ls 恒 1.0 后标定不再依赖优化
+        # 结果的 gen_f0（旧版把 ns=0.8 高音档放在优化后算，但重排需要交付参数
+        # —— 前移后 optimize 的交付口径重排能用上真正的交付参数）；底模 F0
+        # 分布用声纹库全量索引（旧抽样退回）。
+        if bank_f0s.size >= model.n_speakers:
+            _adapt_f0s = [float(f) for f in bank_f0s[: model.n_speakers] if f > 0]
+        else:
+            _adapt_f0s = []
+            for sid in range(0, model.n_speakers, max(1, model.n_speakers // 12)):
+                _adapt_f0s.append(f0_median(
+                    model.synth(frontend(CALIB_SENTENCES[0]), sid,
+                                noise_scale=0.0, noise_scale_w=0.0),
+                    model.sample_rate))
+            _adapt_f0s = [f for f in _adapt_f0s if f > 0]
+        # ── 底模侧语速（2026-11-27 第四轮）：与目标侧同口径（同句、同音节计数、
+        # 同“含静音”时长），ns=0 确定性合成 2 抽签中位 —— 语速不像 F0 会随 ns
+        # 漂移，实测各档位时长差 <3%（A/B 数据），ns=0 即可。样本句用校准句
+        #（与候选/验收同文本族），不用语料句 —— 语料句与常用句的文本结构不同
+        # 会引入系统性偏差。
+        model_syl_rate = 0.0
+        _ms_n, _ms_sec = 0, 0.0
+        for _t in CALIB_SENTENCES:
+            _n = _zh_syl_count(_t)
+            if _n <= 0:
+                continue
+            _ds = []
+            for _ in range(2):
+                _w = model.synth(frontend(_t), 0,
+                                 noise_scale=0.0, noise_scale_w=0.0)
+                if _w.size:
+                    _ds.append(_w.size / model.sample_rate)
+            if _ds:
+                _ms_n += _n
+                _ms_sec += float(np.median(_ds))
+        if _ms_n > 0 and _ms_sec > 0:
+            model_syl_rate = _ms_n / _ms_sec
+            log("info", f"底模侧语速：{model_syl_rate:.2f} 音节/s（sid0 校准句中位）")
+        synth_params = calibrate_synth_params(
+            target_f0, 0.0, _adapt_f0s,
+            corpus_seconds=sum(c.size / 16000 for c in clips),
+            corpus_syl_rate=corpus_syl_rate,
+            model_syl_rate=model_syl_rate,
+        )
+        log("info", f"交付态采样参数标定：noise_scale={synth_params['noise_scale']} "
+                    f"noise_scale_w={synth_params['noise_scale_w']} "
+                    f"length_scale={synth_params['length_scale']}（写入 ONNX metadata，"
+                    "组包时同步进 config.yaml param；交付口径重排用同一组参数）")
         stage("optimize", "求解专属说话人向量（每一轮都真实合成并比对声纹）…")
         opt = optimize_speaker(
             model, frontend, encoder, W, target,
@@ -1036,6 +1172,10 @@ def run_build(spec: dict) -> dict:
             seed=int(spec.get("seed", 20261106)),
             target_f0=target_f0,
             calibration=calibration,
+            bank_f0s=bank_f0s if bank_f0s.size >= model.n_speakers else None,
+            target_ltas=target_ltas,
+            delivery_params=synth_params,
+            asr_data_dir=spec.get("data_dir"),
         )
         stage("bake", "把新音色烘焙进 ONNX…")
         model.bake(opt["row"], out_onnx,
@@ -1045,20 +1185,16 @@ def run_build(spec: dict) -> dict:
         score = opt["score"]
         log("info", f"适配完成：z {opt['baseline_score']:.2f} → {opt['score']:.2f}"
                     f"（余弦 {opt['baseline_cosine']:.4f} → {opt['cosine']:.4f}，"
-                    f"{opt['evaluations']} 次实测合成）")
+                    f"{opt['evaluations']} 次实测合成；胜出候选 {opt.get('best_from')}）")
+        if opt.get("rerank"):
+            _rr = opt["rerank"][0]
+            log("info", f"交付口径重排冠军：{_rr.get('candidate')}"
+                        f"（score={_rr.get('score')}，z={_rr.get('z')}，"
+                        f"ΔF0={_rr.get('gap_st')}st，LTAS={_rr.get('ltas_db')}dB）")
         log("info" if opt["verdict"] == "匹配良好" else "warn",
             f"裁定：{opt['verdict']}；音区 {opt['pitch']['verdict']}"
             f"（参考 {opt['pitch']['reference_f0']}Hz / 生成 {opt['pitch']['model_best_f0']}Hz）")
-        # adapt 模式同样标定（生成 F0 取优化器实测值，底模范围取 bank 抽样）
-        synth_params = calibrate_synth_params(
-            target_f0, float(opt.get("f0_generated") or 0.0),
-            [float(f) for f in (opt.get("pitch") or {}).get("model_range") or [] if f > 0],
-            corpus_seconds=sum(c.size / 16000 for c in clips),
-        )
-        log("info", f"交付态采样参数标定：noise_scale={synth_params['noise_scale']} "
-                    f"noise_scale_w={synth_params['noise_scale_w']} "
-                    f"length_scale={synth_params['length_scale']}（写入 ONNX metadata，"
-                    "组包时同步进 config.yaml param）")
+        # 标定已在 optimize 前完成（见上方前移注释）
         opt["synth_params"] = synth_params
 
     # ── 把标定参数统一写进交付态 ONNX metadata（三种模式共用）──
@@ -1081,8 +1217,12 @@ def run_build(spec: dict) -> dict:
         _onnx.save(_mo, str(out_onnx))
 
     stage("verify", "用交付态模型独立复验…")
+    # 第四轮（2026-11-27）：复验改用交付参数抽签（与 preview/手机同口径）。
+    # 旧版 ns=0 确定性采样验收，实测与交付音频 F0 差 3.4 半音 ——
+    # 验收报告与用户耳朵看到的是两个不同的分布。
     ver = verify_model(out_onnx, frontend, encoder, target, speaker_id, model.sample_rate,
-                       calibration=calibration, target_f0=target_f0)
+                       calibration=calibration, target_f0=target_f0,
+                       synth_params=(dict(_sp) if _sp else None))
     if not ver["loadable"] or float(ver.get("rms") or 0.0) <= 1e-6:
         raise RuntimeError("交付态模型无法合成有效语音（静音/空波形），构建失败")
     final = VitsModel(out_onnx)
@@ -1157,7 +1297,10 @@ def run_build(spec: dict) -> dict:
                                    synth_params=delivery_params, baseline_model=model)
     if not intel.get("ok", True):
         raise RuntimeError("交付态可懂度回验未通过："
-                           + "；".join(intel.get("problems", [])[:2]))
+                           + "；".join(intel.get("problems", [])[:2])
+                           + "。建议：重试本构建（候选抽签有随机性）；若复现，"
+                             "请换更清晰的参考音频或降低期望（当前底模检索式"
+                             "适配的发音上限）")
     if intel.get("checks"):
         log("info", f"可懂度回验：{len(intel['checks'])} 句合成音频经 ASR 还原比对通过"
                     + (f"（底模本底 CER {intel['baseline_cer']}，阻断线 {intel['block_cer']}）"
@@ -1168,6 +1311,25 @@ def run_build(spec: dict) -> dict:
                           noise_scale_w=float(delivery_params["noise_scale_w"]),
                           length_scale=float(delivery_params["length_scale"]))
     preview_path = save_wav(work_dir / f"preview-{voice_code}.wav", preview, final.sample_rate)
+
+    # ── 交付口径 F0 终审拦截（2026-11-27 第四轮）────────────────
+    # verify 已改为交付参数抽签口径，但只报告不拦截 —— 这里补上硬门：
+    # 交付口径下任意常用句 F0 偏差 >2.5 半音（「换个人」量级）时阻断构建，
+    # 不再把「验收达标、试听跑调」的包发出去。同时输出诊断行，把逐句差距
+    # 直接写进构建日志，用户不用翻 meta 也能看到分叉。
+    if target_f0 > 0 and ver.get("loadable") and ver.get("f0_by_text"):
+        _worst = float(ver.get("worst_text_gap_st") or 0.0)
+        if _worst > 2.5:
+            raise RuntimeError(
+                f"交付口径音区拦截：常用句 F0 偏差达 {_worst:.1f} 半音"
+                f"（逐句 {[f'{f:.0f}Hz' for f in ver['f0_by_text']]} vs 参考 "
+                f"{target_f0:.0f}Hz）—— 声纹库索引（ns=0）与交付参数（ns>0）"
+                "F0 漂移超阈，请重试构建（候选抽签有随机性）；若复现，"
+                "说明该目标音色在当前底模上音区不可达，建议降低期望或换底模")
+        elif _worst > 1.5:
+            log("warn", f"交付口径音区告警：最差句偏差 {_worst:.1f} 半音"
+                        f"（逐句 {[f'{f:.0f}Hz' for f in ver['f0_by_text']]} vs 参考 "
+                        f"{target_f0:.0f}Hz，未阻断）")
 
     # ── finetune 裁定终审：音区 + 相似度双门槛 ─────────────────
     # 音区（F0）只说明"音高对上了"，不说明"音色像不像"。交付态复验给出了
@@ -1238,6 +1400,15 @@ def run_build(spec: dict) -> dict:
             log("info" if "均已达目标" in verdict else "warn",
                 f"交付态相似度：z={_ztxt}"
                 f"（cos={float(ver.get('cosine') or 0):.4f}，达标线 2.5）")
+
+    # adapt/match 路线同样落 similarity_z（2026-11-26）：此前只有 finetune
+    # 写 —— make_package.verdict_ok 在 similarity_z=None 时会把音色完全不
+    # 达标的 adapt 构建当成功（实测 hh/theresa：z=0.69 仍打「✅ 已生成」），
+    # 用户拿到包试听才发现音色不对。z 口径与 finetune 同源（verify_model
+    # 多句中位、底模配对分布校准），达标线 2.5 也一致。
+    if mode != "finetune" and similarity_z is None \
+            and ver.get("loadable") and ver.get("z") is not None:
+        similarity_z = float(ver["z"])
 
     meta = {
         "voice_code": voice_code,

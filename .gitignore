@@ -61,6 +61,9 @@ desktop.ini
 
 # ===== analysis/ 工作区（原始分析现场，文档已收敛至 docs/，夹具已收敛至 fixtures/）=====
 analysis/*
+# 例外：前端契约对拍脚本是长期回归门禁（TextFrontend vs 端侧 sherpa 前端
+# 逐 token 一致），不是一次性分析现场 —— 必须随仓库分发
+!analysis/frontend_contract_20261126.py
 
 # ===== 密钥与个人配置 =====
 .env

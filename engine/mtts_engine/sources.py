@@ -198,6 +198,13 @@ def main():
     ap.add_argument("--beams", type=int, default=0,
                     help=">0 强制 num_beams（父进程看门狗重启用）；0=按机器能力自动")
     a = ap.parse_args()
+    # 行缓冲（2026-11-26）：[mt]/>> 诊断行与 JSON 事件**同序实时**到达父进程。
+    # 旧版 stdout 块缓冲：[mt] 日志攒到下个 flush=True 才一起吐，构建日志里
+    # 「先见句失败、后见音色门开启」这种时序错乱就是这么来的，排障时误导。
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:  # noqa: BLE001 —— 环境不支持时退回块缓冲，不影响功能
+        pass
     if a.src_dir:
         sys.path.insert(0, a.src_dir)
     spec = json.load(open(a.spec, encoding="utf-8"))
@@ -394,43 +401,9 @@ def main():
     print("[mt] num_beams=%d low_vram=%s" % (num_beams,
                                              bool(getattr(tts, "low_vram", False))))
 
-    # 逐句音色门（2026-11-22 新增）：以净化参考为锚的 CMN 倒谱余弦，拦
-    # "内容对但音色漂"的句子（ASR 门拦不住）。门限 MTTS_CORPUS_TIMBRE_GATE
-    #（默认 0.975，0 = 关闭）。编码器轻量（无模型下载），engine_dir 缺失
-    # 或依赖不可用时降级跳过。放在断点续跑扫描之后：全量复用的重跑不付
-    # 编码器加载成本。
-    timbre_enc = None
-    timbre_ref = None
-    timbre_gate = 0.0
-    try:
-        _tg = float(os.environ.get("MTTS_CORPUS_TIMBRE_GATE", "0.975"))
-    except ValueError:
-        _tg = 0.975
-    if _tg > 0 and a.engine_dir:
-        try:
-            import numpy as np  # noqa: F401 —— _timbre_cos 闭包内也要用
-            import soundfile as sf
-            if a.engine_dir not in sys.path:
-                sys.path.insert(0, a.engine_dir)
-            from mtts_engine.speaker import SpeakerEncoder as _SE
-            timbre_enc = _SE(prefer="cepstral")
-            _rx, _rsr = sf.read(ref, dtype="float64", always_2d=True)
-            timbre_ref = timbre_enc.embed(_rx.mean(axis=1), _rsr, model_sr=8000)
-            timbre_gate = _tg
-            print("[mt] 音色门开启：门限 %.3f（锚 = 净化参考）" % timbre_gate)
-        except Exception as e:  # noqa: BLE001
-            print("[mt] 音色门不可用，跳过逐句音色校验：" + str(e)[:120])
-
-    def _timbre_cos(path):
-        """产物对净化参考的倒谱余弦；测量失败抛异常（调用方跳过本句判定）。"""
-        import soundfile as _sf2
-        _wx, _wsr = _sf2.read(str(path), dtype="float64", always_2d=True)
-        _emb = timbre_enc.embed(_wx.mean(axis=1), _wsr, model_sr=8000)
-        _den = float(np.linalg.norm(_emb) * np.linalg.norm(timbre_ref) + 1e-9)
-        return float(np.dot(_emb, timbre_ref) / _den)
-
-    out_dir = Path(spec["out_wavs"][0]).parent
-    os.makedirs(out_dir, exist_ok=True)
+    # （音色门编码器/参照锚已在断点续跑扫描前初始化完成 —— 2026-11-26 审计
+    # 删除了此处与前面完全重复的第二次初始化块：重复块除了多付一次编码器
+    # 加载与参照重读外无任何行为差异，还给日志输出顺序添乱。）
 
     for i in pending:
         text = spec["texts"][i]
@@ -896,7 +869,10 @@ class IndexTtsSource(CorpusSource):
                                     f"语料合成 {len(produced)}/{total} 句 · 失败 {failures}")
                     else:
                         failures += 1
-                        log("warn", f"IndexTTS 第 {i + 1} 句失败：{str(ev.get('error'))[:160]}")
+                        # error 字段缺失/为 None 时给出可读兑底：旧版会打出
+                        # 「第 N 句失败：None」，排障时这是纯噪声（2026-11-26）
+                        err_txt = str(ev.get("error") or "未知错误（子进程未返回错误信息）")
+                        log("warn", f"IndexTTS 第 {i + 1} 句失败：{err_txt[:160]}")
                         progress_fn(len(produced), total,
                                     f"语料合成 {len(produced)}/{total} 句 · 第 {i + 1} 句失败")
                 else:

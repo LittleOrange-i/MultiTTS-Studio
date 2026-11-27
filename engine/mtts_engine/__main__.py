@@ -19,11 +19,14 @@ from .util import done, emit, fail, find_ffmpeg
 
 
 def _parse_spec(args) -> dict:
+    # utf-8-sig：容忍 UTF-8 BOM（Windows 记事本/PowerShell 5.1 保存的 JSON 常带
+    # BOM，旧实现直接 JSONDecodeError：Unexpected UTF-8 BOM，CLI 手写 spec 的
+    # 用户会踩坑）；对无 BOM 文件与 utf-8 读法完全等价
     if getattr(args, "spec_file", None):
-        return json.loads(Path(args.spec_file).read_text(encoding="utf-8"))
+        return json.loads(Path(args.spec_file).read_text(encoding="utf-8-sig"))
     raw = getattr(args, "spec", None) or "{}"
     if raw.startswith("@"):
-        return json.loads(Path(raw[1:]).read_text(encoding="utf-8"))
+        return json.loads(Path(raw[1:]).read_text(encoding="utf-8-sig"))
     return json.loads(raw)
 
 
