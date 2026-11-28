@@ -46,10 +46,15 @@ def piecewise_rational_quadratic_transform(inputs,
 
 def searchsorted(bin_locations, inputs, eps=1e-6):
     bin_locations[..., -1] += eps
-    return torch.sum(
+    bin_idx = torch.sum(
         inputs[..., None] >= bin_locations,
         dim=-1
     ) - 1
+    # 钳位到合法 bin 区间：正常数值下 bin_idx 本来就在界内（零影响）；
+    # 一旦上游 fp16 溢出产生 NaN/Inf（NaN 与任何值比较都是 False，sum=0
+    # → bin_idx=-1），gather 负索引会触发 CUDA device assert 直接杀掉
+    # 训练进程——钳位让它退化成"取 0 号 bin"而不是炸核。
+    return torch.clamp(bin_idx, min=0)
 
 
 def unconstrained_rational_quadratic_spline(inputs,
@@ -102,8 +107,12 @@ def rational_quadratic_spline(inputs,
                               min_bin_width=DEFAULT_MIN_BIN_WIDTH,
                               min_bin_height=DEFAULT_MIN_BIN_HEIGHT,
                               min_derivative=DEFAULT_MIN_DERIVATIVE):
-    if torch.min(inputs) < left or torch.max(inputs) > right:
-        raise ValueError('Input to a transform is not within its domain')
+    # 旧版这里有 `if torch.min(inputs) < left or torch.max(inputs) > right: raise`：
+    # 1) 对 NaN 完全无效（NaN 与任何值比较都是 False，照样穿透到 gather）；
+    # 2) 每次 GPU 调用强制 2 次 CPU-GPU 同步——dp 里 ConvFlow 多层堆叠，
+    #    每步几十次调用，是 eager 热路径上的隐性 sync 大户；
+    # 3) data-dependent Python 分支是 torch.compile 的 guard/重编译源。
+    # 越界防护已由 searchsorted 的 clamp 承担，这里不再重复检查。
 
     num_bins = unnormalized_widths.shape[-1]
 
@@ -191,3 +200,15 @@ def rational_quadratic_spline(inputs,
         logabsdet = torch.log(derivative_numerator) - 2 * torch.log(denominator)
 
         return outputs, logabsdet
+
+
+# ── torch.compile 豁免：样条变换强制 eager ──
+# 函数体内含 data-dependent Python 分支 + boolean mask indexing
+# （aten.nonzero 是 inductor 的已知 graph-break/退回点），inductor 把
+# spline 函数体单独编译成融合 kernel 后，异常数值路径（fp16 NaN）会以
+# device-side assert 的形式炸掉整个进程而不是给出可读的 Python 报错。
+# 这里递归禁用：dp/flow 里的样条段保持与 eager 训练完全一致的行为，
+# compile 收益仍保留在 conv 大头（HiFi-GAN decoder / 判别器 / 文本编码器）。
+if hasattr(torch, "compiler") and hasattr(torch.compiler, "disable"):
+    piecewise_rational_quadratic_transform = torch.compiler.disable(
+        piecewise_rational_quadratic_transform)

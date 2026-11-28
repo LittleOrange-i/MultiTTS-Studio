@@ -98,11 +98,18 @@ try:
     _FAST = True
 
     def maximum_path(neg_cent, mask):
-        """Cython 版包装（pinned 直传 + GPU 预计算有效长度）。"""
+        """Cython 版包装（pinned 直传 + GPU 预计算有效长度）。
+
+        path 缓冲复用前必须清零：maximum_path_c 只写有效区 [t_y, t_x]，
+        padded 区若残留上一批的 1（或 torch.empty 的未初始化垃圾）会
+        污染 attn → 时长监督 w → dp 的 g → ConvFlow 输入跑飞（2026-11-28
+        A10 实测：续训第 1 步就 device assert 的根因）。
+        """
         neg, t_t_max, t_s_max = _prepare(neg_cent, mask)
-        path = _pinned_buffer(neg.shape, torch.int32).numpy()
-        maximum_path_c(path, neg, t_t_max, t_s_max)
-        return _path_to_device(path, neg_cent.device, neg_cent.dtype)
+        path_buf = _pinned_buffer(neg.shape, torch.int32)
+        path_buf.zero_()
+        maximum_path_c(path_buf.numpy(), neg, t_t_max, t_s_max)
+        return _path_to_device(path_buf.numpy(), neg_cent.device, neg_cent.dtype)
 
 except ImportError:
     # —— 纯 NumPy 回退（与 engine/mtts_engine/finetune.py 的生产版逐字一致）——
@@ -126,7 +133,10 @@ except ImportError:
         """
         neg, t_ys, t_xs = _prepare(neg_cent, mask)
         b, t_y_all, t_x_all = neg.shape
-        path = _pinned_buffer(neg.shape, torch.int32).numpy()
+        # 缓冲复用前清零（同 Cython 分支：padded 区残留会污染下游 attn/w）
+        path_buf = _pinned_buffer(neg.shape, torch.int32)
+        path_buf.zero_()
+        path = path_buf.numpy()
         max_neg = np.float32(-1e9)
         for i in range(b):
             t_y, t_x = int(t_ys[i]), int(t_xs[i])

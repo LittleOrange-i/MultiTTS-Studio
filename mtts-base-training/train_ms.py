@@ -32,6 +32,17 @@ import glob
 import logging
 import os
 import time
+
+# ── 日志静音：必须放在 import 训练模块之前 ──
+# utils.py 在 import 时执行 basicConfig(level=DEBUG)，而 import 链
+# data_utils → mel_processing → librosa → numba 的首次 jit 编译会刷出
+# 数百行 DEBUG（bytecode dump）；compile 阶段的 filelock 锁日志同理。
+# 放在 import 之后设置等于没设——时序上日志已经打完了。
+for _noisy in ("numba", "numba.core", "librosa", "matplotlib", "filelock",
+               "torch._dynamo", "torch._inductor"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+logging.getLogger().setLevel(logging.INFO)  # root 兜底（train.log 的 DEBUG 由 get_logger 自设）
+
 import torch
 import torch.multiprocessing as mp
 import torch.distributed as dist
@@ -53,10 +64,6 @@ from models import SynthesizerTrn, MultiPeriodDiscriminator
 from losses import generator_loss, discriminator_loss, feature_loss, kl_loss
 from mel_processing import mel_spectrogram_torch, spec_to_mel_torch
 from text.symbols import symbols
-
-# 抑制 numba/librosa 的 DEBUG 日志刷屏（终端只留训练关键信息）
-for _noisy in ("numba.core", "numba", "librosa", "matplotlib"):
-    logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 torch.backends.cudnn.benchmark = True
 # TF32（Ampere 及以上 GPU 免费加速：matmul/cudnn 用 TF32 替代 FP32，

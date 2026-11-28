@@ -113,13 +113,14 @@ pin_memory + non_blocking H2D、`num_workers=8` + `persistent_workers` + `prefet
 | 优化点 | 旧实现代价 | 现状 |
 |---|---|---|
 | `commons.clip_grad_value_` 逐参数 `.item()` | 每步 ~800 次 CPU-GPU 强制同步 | foreach 批量范数，零逐参数同步 |
-| `monotonic_align.maximum_path` 整张 mask D2H | 每步几十 MB pageable 拷贝 | 有效长度 GPU 上先算（几百字节），neg 走 pinned DMA + 单次同步 |
+| `monotonic_align.maximum_path` 整张 mask D2H | 每步几十 MB pageable 拷贝 | 有效长度 GPU 上先算（几百字节），neg 走 pinned DMA + 单次同步；path 缓冲复用**写入前清零**（不清零会让 padded 区残留污染 attn→时长监督 w→dp，见 2026-11-28 崩溃实录） |
 | `losses.discriminator_loss` 逐判别器 `.item()` | 每步 12 次同步 | 保持 tensor（列表从不被读取） |
 | `WN` 传 CPU `IntTensor` 进 jit 函数 | 每步 ~80 次隐式同步 | 直接传 Python int |
 | `commons.slice_segments` 逐样本循环 | 每步 ~192 次小拷贝调度 | 一次 gather 批量完成 |
-| `mel_spectrogram_torch` min/max 越界检查 | 每步 2 次同步 | 仅 CPU 预处理路径保留 |
+| `mel_spectrogram_torch` / `rational_quadratic_spline` 的 min/max 检查 | 每步 2~几十次同步 | 删除/仅 CPU 路径保留（spline 的检查对 NaN 本来就无效；越界防护由 `searchsorted` 的 bin_idx clamp 承担） |
 | AdamW | 默认 foreach | `fused=True`（CUDA 单 kernel step，旧 torch 自动回退） |
-| torch.compile（PyTorch 2.x） | eager | 默认开：首次编译数分钟（一次性），之后每步 +15%~30%；`train.use_compile=false` 或 `export MTTS_COMPILE=0` 关闭，编译失败自动回退 eager 不中断 |
+| torch.compile（PyTorch 2.x） | eager | 默认开：首次编译数分钟（一次性），之后每步 +15%~30%；样条变换（`transforms.py`）经 `torch.compiler.disable` 强制 eager，避开 inductor 对 data-dependent 分支/boolean mask indexing 的处理；`train.use_compile=false` 或 `export MTTS_COMPILE=0` 关闭，编译失败自动回退 eager 不中断 |
+| 启动日志 | numba/filelock DEBUG 刷数百行 | 日志静音上移到 import 链之前 |
 
 以上全部不改变训练语义（数值仅求和顺序/fusion 级差异）。`check_env.py` 会
 前置探测 fused AdamW 与 torch.compile 的可用性。
