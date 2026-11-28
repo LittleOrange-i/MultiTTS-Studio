@@ -219,23 +219,26 @@ def run(rank, n_gpus, hps):
         epoch_str = 1
         global_step = 0
 
-    # ── torch.compile（PyTorch 2.x：把 G/D 前向+反向融成更少的 kernel，
-    #    A10 上 HiFi-GAN decoder 一堆中小 Conv1d 收益最明显）──
-    # 必须放在 load_checkpoint 之后：包装层的参数 key 会带 _orig_mod 前缀，
-    # 先 load 后 compile 才能保证断点续训的 key 对得上（保存时用 _unwrap 剥）。
-    # 仅单卡路径启用（DDP + compile 兼容面复杂，多卡保持 eager）；
-    # suppress_errors 让任何编译失败自动回退 eager，训练绝不因此中断。
+    # ── torch.compile（PyTorch 2.x）——只编译纯卷积大模块 ──
+    # HiFi-GAN decoder + 判别器 ≈ 训练算力的大头，且是零全局状态、零数据
+    # 依赖的纯 conv 栈，dynamo/inductor 对它们稳定。encoder/flow/dp 含
+    # 样条（data-dependent 分支）、numpy DP、全局缓冲池、jit-scripted WN，
+    # dynamo 对这类函数的 codegen 反复出坑（2026-11-28 两轮 A10 实测：
+    # UnboundLocalError 坏 wrapper / 半小时编译还 shapes 重编译），一律
+    # 保持 eager——monotonic_align 与 transforms 里另有 compiler.disable
+    # 双保险。
+    # 必须放在 load_checkpoint 之后（compile 前加载，key 才不带 _orig_mod
+    # 前缀；保存/加载时 utils 会剥离该前缀，两种历史 checkpoint 都兼容）。
     if _compile_enabled(hps) and not use_ddp and hasattr(torch, "compile"):
         try:
             import torch._dynamo as _dynamo
-            # 9 个谱长 bucket 各自特化 shape，防缓存挤爆后整图回退 eager
             _dynamo.config.cache_size_limit = 64
-            _dynamo.config.suppress_errors = True
-            net_g = torch.compile(net_g)
+            _dynamo.config.suppress_errors = True  # 编译期失败自动回退 eager
+            net_g.dec = torch.compile(net_g.dec)
             net_d = torch.compile(net_d)
-            logger.info("torch.compile 已启用：首次进训练循环会编译数分钟（一次性），"
-                        "之后每步加速 15%~30%。关闭方式：config train.use_compile=false "
-                        "或 export MTTS_COMPILE=0")
+            logger.info("torch.compile 已启用（仅 decoder/判别器）：首次进训练循环"
+                        "编译 1~2 分钟（一次性），之后该部分加速 15%~30%。关闭方式："
+                        "config train.use_compile=false 或 export MTTS_COMPILE=0")
         except Exception as _e:  # noqa: BLE001
             logger.info(f"torch.compile 不可用（{_e}），继续 eager 训练")
 

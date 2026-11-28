@@ -15,6 +15,22 @@ logging.basicConfig(stream=sys.stdout, level=logging.DEBUG)
 logger = logging
 
 
+def _strip_orig_mod(state_dict):
+  """剥掉 torch.compile 包装层的 _orig_mod 前缀。
+
+  compile 可以挂在任意层级：顶层（key 形如 `_orig_mod.enc_p.emb.weight`）
+  或子模块（key 形如 `dec._orig_mod.conv_pre.weight`）；不剥掉会导致
+  断点续训时权重全部 miss、模型从随机初始化重新开始。
+  """
+  out = {}
+  for k, v in state_dict.items():
+    if k.startswith('_orig_mod.'):       # compile 挂顶层：剥头
+      k = k[len('_orig_mod.'):]
+    k = k.replace('._orig_mod.', '.')    # compile 挂子模块：剥中
+    out[k] = v
+  return out
+
+
 def load_checkpoint(checkpoint_path, model, optimizer=None):
   assert os.path.isfile(checkpoint_path)
   checkpoint_dict = torch.load(checkpoint_path, map_location='cpu')
@@ -22,7 +38,7 @@ def load_checkpoint(checkpoint_path, model, optimizer=None):
   learning_rate = checkpoint_dict['learning_rate']
   if optimizer is not None:
     optimizer.load_state_dict(checkpoint_dict['optimizer'])
-  saved_state_dict = checkpoint_dict['model']
+  saved_state_dict = _strip_orig_mod(checkpoint_dict['model'])
   if hasattr(model, 'module'):
     state_dict = model.module.state_dict()
   else:
@@ -50,7 +66,9 @@ def save_checkpoint(model, optimizer, learning_rate, iteration, checkpoint_path)
     state_dict = model.module.state_dict()
   else:
     state_dict = model.state_dict()
-  torch.save({'model': state_dict,
+  # compile 包装层（任意层级）的 _orig_mod 前缀在落盘前剥掉，
+  # 保证 checkpoint 的 key 与原生模型一致
+  torch.save({'model': _strip_orig_mod(state_dict),
               'iteration': iteration,
               'optimizer': optimizer.state_dict(),
               'learning_rate': learning_rate}, checkpoint_path)

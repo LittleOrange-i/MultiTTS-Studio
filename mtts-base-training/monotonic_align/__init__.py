@@ -168,3 +168,13 @@ except ImportError:
                     index -= 1
             assert int(path[i, :t_y].sum()) == t_y
         return _path_to_device(path, neg_cent.device, neg_cent.dtype)
+
+
+# ── torch.compile 豁免：maximum_path 强制 eager ──
+# 本函数含全局 pinned 缓冲池、.numpy()、cuda synchronize 与 CPU 串行 DP——
+# dynamo 对它的编译决策不稳定（有时 break 有时 inline），而 inductor 给
+# 这类「全局复用 tensor + in-place + CPU kernel」图生成的 wrapper 本身有
+# bug（UnboundLocalError，2026-11-28 torch2.13 实测炸掉训练）。DP 是 CPU
+# 串行算法编译无收益，禁编零损失。
+if hasattr(torch, "compiler") and hasattr(torch.compiler, "disable"):
+    maximum_path = torch.compiler.disable(maximum_path)
