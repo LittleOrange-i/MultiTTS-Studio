@@ -17,6 +17,19 @@
 训练无需关心当前用的是哪条 —— 只是速度差异（NumPy 版约慢 20%~40%，
 不想编译就先跑起来，之后随时编译加速）。
 
+## 传输层优化（2026-11-28，A10 热路径）
+
+DP 本体是 CPU 串行算法（Cython/NumPy），GPU→CPU 的数据搬运绕不开，但可以
+把每步的搬运成本压到最低：
+
+1. **有效长度在 GPU 上先算**：旧版把整张 mask（与 neg_cent 同尺寸，几十 MB）
+   拷回 CPU 只为了取两列求和；现在在 GPU 上对 mask 求和成 [b] 小张量再拷回
+   （几百字节），整张 mask 的 D2H 直接消失。
+2. **pinned 内存 + 单次同步**：pageable 内存 D2H 要先经 CPU staging 拷一次；
+   pinned 内存走 DMA 直传，快约 2 倍。neg 与两个长度张量一起发起
+   non_blocking 拷贝，单次 synchronize 等齐 —— 同步点从"每搬一块等一次"
+   压缩成一次。bucket 采样后 shape 种类有限，缓冲池按 (shape, dtype) 复用。
+
 ## 可选加速（Linux/gcc 环境，一行命令）
 
     cd monotonic_align && python setup.py build_ext --inplace
@@ -26,6 +39,57 @@ core.pyx 是纯 C 扩展（prange 多线程），不依赖 CUDA —— NVIDIA/AM
 import numpy as np
 import torch
 
+# ── pinned 缓冲池：复用固定 shape 的锁页内存，免反复 cudaHostAlloc ──
+_pinned_pool = {}
+
+
+def _pinned_buffer(shape, dtype):
+    """取一块（shape, dtype) 匹配的 pinned 缓冲，没有就分配并入库。"""
+    key = (tuple(shape), dtype)
+    buf = _pinned_pool.get(key)
+    if buf is None:
+        try:
+            buf = torch.empty(shape, dtype=dtype, pin_memory=True)
+        except (RuntimeError, AssertionError):
+            # 无 CUDA 的环境（CPU 冒烟测试）：pin_memory 不可用，退回普通内存
+            buf = torch.empty(shape, dtype=dtype)
+        _pinned_pool[key] = buf
+    return buf
+
+
+def _prepare(neg_cent, mask):
+    """neg_cent 与有效帧数搬到 CPU；GPU 路径走 pinned + 单次同步。
+
+    有效长度在 GPU 上对 mask 求和成 [b] 小张量（语义与旧版
+    `m.sum(1)[:, 0]` / `m.sum(2)[:, 0]` 逐值一致），再随 neg 一起拷回。
+    返回 (neg_np_fp32, t_t_max_np_int32, t_s_max_np_int32)。
+    """
+    t_t_max = mask.sum(1)[:, 0].to(torch.int32)   # 每条样本的音频帧有效长度
+    t_s_max = mask.sum(2)[:, 0].to(torch.int32)   # 每条样本的文本 token 有效长度
+    if neg_cent.is_cuda:
+        neg_pin = _pinned_buffer(neg_cent.shape, torch.float32)
+        tt_pin = _pinned_buffer(t_t_max.shape, torch.int32)
+        ts_pin = _pinned_buffer(t_s_max.shape, torch.int32)
+        # neg_cent 可能是 autocast 下的 fp16：copy_ 跨 dtype 自动转换到 fp32
+        neg_pin.copy_(neg_cent.detach(), non_blocking=True)
+        tt_pin.copy_(t_t_max, non_blocking=True)
+        ts_pin.copy_(t_s_max, non_blocking=True)
+        # 单次同步：三块拷贝都在默认流上排队，等齐后 CPU 才能读
+        torch.cuda.synchronize(neg_cent.device)
+        return neg_pin.numpy(), tt_pin.numpy(), ts_pin.numpy()
+    return (neg_cent.detach().cpu().numpy().astype(np.float32),
+            t_t_max.cpu().numpy(), t_s_max.cpu().numpy())
+
+
+def _path_to_device(path_np, device, dtype):
+    """DP 结果（写入 pinned 缓冲的 int32 path）→ 目标设备。
+
+    默认同步拷贝（pinned 源走 DMA）：保证返回前传输完成，下一批覆写
+    同一块缓冲才是安全的（缓冲池复用的正确性依赖这一点）。
+    """
+    return torch.from_numpy(path_np).to(device=device, dtype=dtype)
+
+
 try:
     # 编译过的 Cython 扩展与本文件同目录（setup.py build_ext --inplace 的产物）
     from .core import maximum_path_c
@@ -34,15 +98,11 @@ try:
     _FAST = True
 
     def maximum_path(neg_cent, mask):
-        """Cython 版包装（与上游 core 调用方式一致）。"""
-        device, dtype = neg_cent.device, neg_cent.dtype
-        neg = neg_cent.detach().cpu().numpy().astype(np.float32)
-        m = mask.detach().cpu().numpy()
-        path = np.zeros(neg.shape, dtype=np.int32)
-        t_t_max = m.sum(1)[:, 0].astype(np.int32)  # 音频帧有效长度
-        t_s_max = m.sum(2)[:, 0].astype(np.int32)  # 文本 token 有效长度
+        """Cython 版包装（pinned 直传 + GPU 预计算有效长度）。"""
+        neg, t_t_max, t_s_max = _prepare(neg_cent, mask)
+        path = _pinned_buffer(neg.shape, torch.int32).numpy()
         maximum_path_c(path, neg, t_t_max, t_s_max)
-        return torch.from_numpy(path).to(device=device, dtype=dtype)
+        return _path_to_device(path, neg_cent.device, neg_cent.dtype)
 
 except ImportError:
     # —— 纯 NumPy 回退（与 engine/mtts_engine/finetune.py 的生产版逐字一致）——
@@ -64,12 +124,9 @@ except ImportError:
         一起，ASR 完全听不出内容（2026-11-16 实测 CER 0.8~1.0，底模正常）。
         第一维是音频帧（t_y），第二维是文本 token（t_x）。
         """
-        neg = neg_cent.detach().cpu().numpy().astype(np.float32)
-        m = mask.detach().cpu().numpy()
+        neg, t_ys, t_xs = _prepare(neg_cent, mask)
         b, t_y_all, t_x_all = neg.shape
-        path = np.zeros((b, t_y_all, t_x_all), dtype=np.int32)
-        t_ys = m.sum(axis=1)[:, 0].astype(np.int32)  # 音频帧有效长度
-        t_xs = m.sum(axis=2)[:, 0].astype(np.int32)  # 文本 token 有效长度
+        path = _pinned_buffer(neg.shape, torch.int32).numpy()
         max_neg = np.float32(-1e9)
         for i in range(b):
             t_y, t_x = int(t_ys[i]), int(t_xs[i])
@@ -100,4 +157,4 @@ except ImportError:
                 if index != 0 and (index == y or value[y - 1, index] < value[y - 1, index - 1]):
                     index -= 1
             assert int(path[i, :t_y].sum()) == t_y
-        return torch.from_numpy(path).to(device=neg_cent.device, dtype=neg_cent.dtype)
+        return _path_to_device(path, neg_cent.device, neg_cent.dtype)

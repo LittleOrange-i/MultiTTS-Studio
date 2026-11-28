@@ -132,7 +132,9 @@ def plot_alignment_to_numpy(alignment, info=None):
 
 def load_wav_to_torch(full_path):
   sampling_rate, data = read(full_path)
-  return torch.FloatTensor(data.astype(np.float32)), sampling_rate
+  # from_numpy 直接共享 astype 的结果（旧 FloatTensor(ndarray) 会再复制
+  # 一整段波形，batch=64 时每批白付 ~64MB 的内存搬运）
+  return torch.from_numpy(data.astype(np.float32)), sampling_rate
 
 #dataPath = './baker_waves/'
 #dataPost = '.wav'

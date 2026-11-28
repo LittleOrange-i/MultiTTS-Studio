@@ -147,7 +147,10 @@ class WN(torch.nn.Module):
 
   def forward(self, x, x_mask, g=None, **kwargs):
     output = torch.zeros_like(x)
-    n_channels_tensor = torch.IntTensor([self.hidden_channels])
+    # 通道数直接传 Python int：旧版每次 forward 造一个 CPU IntTensor
+    # 传进 jit 函数，tensor[0] 在脚本内取值是隐式 CPU-GPU 同步点
+    # （WN 每步被 posterior encoder + flow 调 ~80 次）
+    n_channels_int = self.hidden_channels
 
     if g is not None:
       g = self.cond_layer(g)
@@ -163,7 +166,7 @@ class WN(torch.nn.Module):
       acts = commons.fused_add_tanh_sigmoid_multiply(
           x_in,
           g_l,
-          n_channels_tensor)
+          n_channels_int)
       acts = self.drop(acts)
 
       res_skip_acts = self.res_skip_layers[i](acts)

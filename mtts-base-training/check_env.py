@@ -50,6 +50,18 @@ def main():
             free, total = torch.cuda.mem_get_info()
             warn(f"显存 {free / 2**30:.0f}G 可用 / {total / 2**30:.0f}G",
                  "≥16G 稳；<12G 把 config 的 batch_size 降到 8")
+            # A10 加速特性可用性（训练脚本会自动探测并回退，这里前置提示）
+            try:
+                _p = torch.nn.Parameter(torch.zeros(4, device="cuda"))
+                torch.optim.AdamW([_p], lr=1e-3, fused=True)
+                mark(True, "fused AdamW（优化器 step 单 kernel 融合）可用")
+            except Exception:
+                warn("fused AdamW 不可用", "训练自动回退默认优化器，每步多 ~10ms")
+            if hasattr(torch, "compile"):
+                mark(True, "torch.compile 可用（config train.use_compile 默认开）")
+            else:
+                warn("torch.compile 不可用（torch < 2.0）",
+                     "训练自动回退 eager，吞吐低 15%~30%，建议换 torch≥2.0 镜像")
     except ImportError:
         mark(False, "torch 未安装", "镜像自带 torch；若被 pip 覆盖坏了 → 重启实例重置镜像")
 

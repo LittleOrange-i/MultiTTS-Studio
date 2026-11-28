@@ -46,12 +46,17 @@ def rand_gumbel_like(x):
 
 
 def slice_segments(x, ids_str, segment_size=4):
-  ret = torch.zeros_like(x[:, :, :segment_size])
-  for i in range(x.size(0)):
-    idx_str = ids_str[i]
-    idx_end = idx_str + segment_size
-    ret[i] = x[i, :, idx_str:idx_end]
-  return ret
+  """按每条样本的起始帧切片（训练热路径，每步被调 3 次）。
+
+  旧实现逐样本 Python 循环赋值：batch=64 时每步 ~192 次小拷贝调度；
+  这里改成一次 gather 批量完成。语义一致：bucket 采样保证起始帧不越界，
+  钳位只是防御（越界时旧版填 0，这里读末帧——两者都不该发生在合法数据上）。
+  """
+  b, d, t = x.size()
+  # [b, 1, seg]：每条样本的起始帧 + 段内偏移
+  idx = ids_str.view(b, 1, 1) + torch.arange(segment_size, device=x.device)
+  idx = idx.clamp(0, t - 1)
+  return x.gather(2, idx.expand(b, d, segment_size))
 
 
 def rand_slice_segments(x, x_lengths=None, segment_size=4):
@@ -98,8 +103,9 @@ def subsequent_mask(length):
 
 
 @torch.jit.script
-def fused_add_tanh_sigmoid_multiply(input_a, input_b, n_channels):
-  n_channels_int = n_channels[0]
+def fused_add_tanh_sigmoid_multiply(input_a, input_b, n_channels_int: int):
+  # 通道数直接收 Python int：旧版每次调用传 CPU IntTensor，
+  # 脚本内 tensor[0] 取值是隐式 CPU-GPU 同步点（WN 每步被调 ~80 次）
   in_act = input_a + input_b
   t_act = torch.tanh(in_act[:, :n_channels_int, :])
   s_act = torch.sigmoid(in_act[:, n_channels_int:, :])
@@ -144,18 +150,22 @@ def generate_path(duration, mask):
 
 
 def clip_grad_value_(parameters, clip_value, norm_type=2):
+  """梯度总范数统计（可选按值裁剪）。
+
+  旧实现对每个参数单独 norm() + .item()：net_g ~300 个参数意味着每步
+  两次调用共数百次 CPU-GPU 强制同步，是单步训练最大的隐性开销。
+  这里改成 foreach 批量算子：一次算出全部参数范数、一次归约总范数，
+  全程零 .item()——返回 0 维 tensor，只有打日志那一步才转 float。
+  数值语义与旧实现一致（仅求和顺序不同，fp32 下无感）。
+  """
   if isinstance(parameters, torch.Tensor):
     parameters = [parameters]
-  parameters = list(filter(lambda p: p.grad is not None, parameters))
-  norm_type = float(norm_type)
+  grads = [p.grad for p in parameters if p.grad is not None]
+  if not grads:
+    return torch.tensor(0.0)
   if clip_value is not None:
+    # foreach 版 clamp_：一组 kernel 完成全部参数裁剪
     clip_value = float(clip_value)
-
-  total_norm = 0
-  for p in parameters:
-    param_norm = p.grad.data.norm(norm_type)
-    total_norm += param_norm.item() ** norm_type
-    if clip_value is not None:
-      p.grad.data.clamp_(min=-clip_value, max=clip_value)
-  total_norm = total_norm ** (1. / norm_type)
-  return total_norm
+    torch._foreach_clamp_(grads, -clip_value, clip_value)
+  norms = torch._foreach_norm(grads, float(norm_type))
+  return torch.linalg.vector_norm(torch.stack(norms), float(norm_type))

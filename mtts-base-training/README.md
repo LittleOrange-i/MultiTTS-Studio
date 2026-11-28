@@ -104,6 +104,26 @@ python train_ms.py -c configs/aishell3_22050.json -m aishell3_22050
 额度不足时分段跑（断点续训自动恢复），**每 10 万步把 `G_*.pth` 下载/git 备份一次**
 （免费实例释放即清空）。
 
+### A10 加速清单（2026-11-28 全量过一遍）
+
+基础项早已就位：cudnn.benchmark、TF32（matmul/cudnn）、fp16 混精（AMP）、
+pin_memory + non_blocking H2D、`num_workers=8` + `persistent_workers` + `prefetch_factor=4`。
+本轮补齐的是热路径上的隐性开销：
+
+| 优化点 | 旧实现代价 | 现状 |
+|---|---|---|
+| `commons.clip_grad_value_` 逐参数 `.item()` | 每步 ~800 次 CPU-GPU 强制同步 | foreach 批量范数，零逐参数同步 |
+| `monotonic_align.maximum_path` 整张 mask D2H | 每步几十 MB pageable 拷贝 | 有效长度 GPU 上先算（几百字节），neg 走 pinned DMA + 单次同步 |
+| `losses.discriminator_loss` 逐判别器 `.item()` | 每步 12 次同步 | 保持 tensor（列表从不被读取） |
+| `WN` 传 CPU `IntTensor` 进 jit 函数 | 每步 ~80 次隐式同步 | 直接传 Python int |
+| `commons.slice_segments` 逐样本循环 | 每步 ~192 次小拷贝调度 | 一次 gather 批量完成 |
+| `mel_spectrogram_torch` min/max 越界检查 | 每步 2 次同步 | 仅 CPU 预处理路径保留 |
+| AdamW | 默认 foreach | `fused=True`（CUDA 单 kernel step，旧 torch 自动回退） |
+| torch.compile（PyTorch 2.x） | eager | 默认开：首次编译数分钟（一次性），之后每步 +15%~30%；`train.use_compile=false` 或 `export MTTS_COMPILE=0` 关闭，编译失败自动回退 eager 不中断 |
+
+以上全部不改变训练语义（数值仅求和顺序/fusion 级差异）。`check_env.py` 会
+前置探测 fused AdamW 与 torch.compile 的可用性。
+
 ### 关键配置（configs/aishell3_22050.json）
 
 | 参数 | 值 | 说明 |

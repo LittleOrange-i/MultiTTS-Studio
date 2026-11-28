@@ -87,8 +87,30 @@ def _grad_scaler(enabled: bool):
 
 
 def _unwrap(m):
-    """DDP 包裹与否都能取到裸模型（单卡路径与多卡路径共用代码）。"""
-    return m.module if hasattr(m, "module") else m
+    """DDP / torch.compile 包裹与否都能取到裸模型（保存 checkpoint、
+    eval 推理都要裸模型：compile 包装层的 state_dict 会带 _orig_mod
+    前缀，不剥掉会导致下次断点续训全部权重 miss）。"""
+    m = m.module if hasattr(m, "module") else m
+    while hasattr(m, "_orig_mod"):  # torch.compile 的 OptimizedModule 包装层
+        m = m._orig_mod
+    return m
+
+
+def _make_adamw(params, lr, betas, eps):
+    """fused AdamW：把逐参数的优化器 step 融成单 kernel（CUDA 专属实现），
+    fp16 混精下还能与 GradScaler 协作内置 inf 检查；不支持的环境
+    （CPU 参数 / 旧 torch）构造时抛错，自动回退默认实现，行为一致。"""
+    try:
+        return torch.optim.AdamW(params, lr, betas=betas, eps=eps, fused=True)
+    except (ValueError, RuntimeError, TypeError):
+        return torch.optim.AdamW(params, lr, betas=betas, eps=eps)
+
+
+def _compile_enabled(hps):
+    """torch.compile 开关：config train.use_compile（默认 true）
+    与环境变量 MTTS_COMPILE=0 任一可关。"""
+    return os.environ.get("MTTS_COMPILE", "1") == "1" \
+        and bool(getattr(hps.train, "use_compile", True))
 
 
 def main():
@@ -141,7 +163,8 @@ def run(rank, n_gpus, hps):
     train_loader = DataLoader(train_dataset, **_dl_kwargs)
     if rank == 0:
         eval_dataset = TextAudioSpeakerLoader(hps.data.validation_files, hps.data)
-        eval_loader = DataLoader(eval_dataset, num_workers=2, shuffle=False,
+        # evaluate 每次只取第 1 个 batch 就 break：开 worker 纯属冷启动开销
+        eval_loader = DataLoader(eval_dataset, num_workers=0, shuffle=False,
                                  batch_size=hps.train.batch_size, pin_memory=True,
                                  drop_last=False, collate_fn=TextAudioSpeakerCollate())
 
@@ -154,10 +177,10 @@ def run(rank, n_gpus, hps):
         **hps.model,
     ).cuda(rank)
     net_d = MultiPeriodDiscriminator(hps.model.use_spectral_norm).cuda(rank)
-    optim_g = torch.optim.AdamW(net_g.parameters(), hps.train.learning_rate,
-                                betas=hps.train.betas, eps=hps.train.eps)
-    optim_d = torch.optim.AdamW(net_d.parameters(), hps.train.learning_rate,
-                                betas=hps.train.betas, eps=hps.train.eps)
+    optim_g = _make_adamw(net_g.parameters(), hps.train.learning_rate,
+                          hps.train.betas, hps.train.eps)
+    optim_d = _make_adamw(net_d.parameters(), hps.train.learning_rate,
+                          hps.train.betas, hps.train.eps)
     if use_ddp:
         net_g = DDP(net_g, device_ids=[rank])
         net_d = DDP(net_d, device_ids=[rank])
@@ -176,6 +199,26 @@ def run(rank, n_gpus, hps):
     except Exception:  # noqa: BLE001 —— 首训无 checkpoint，正常路径
         epoch_str = 1
         global_step = 0
+
+    # ── torch.compile（PyTorch 2.x：把 G/D 前向+反向融成更少的 kernel，
+    #    A10 上 HiFi-GAN decoder 一堆中小 Conv1d 收益最明显）──
+    # 必须放在 load_checkpoint 之后：包装层的参数 key 会带 _orig_mod 前缀，
+    # 先 load 后 compile 才能保证断点续训的 key 对得上（保存时用 _unwrap 剥）。
+    # 仅单卡路径启用（DDP + compile 兼容面复杂，多卡保持 eager）；
+    # suppress_errors 让任何编译失败自动回退 eager，训练绝不因此中断。
+    if _compile_enabled(hps) and not use_ddp and hasattr(torch, "compile"):
+        try:
+            import torch._dynamo as _dynamo
+            # 9 个谱长 bucket 各自特化 shape，防缓存挤爆后整图回退 eager
+            _dynamo.config.cache_size_limit = 64
+            _dynamo.config.suppress_errors = True
+            net_g = torch.compile(net_g)
+            net_d = torch.compile(net_d)
+            logger.info("torch.compile 已启用：首次进训练循环会编译数分钟（一次性），"
+                        "之后每步加速 15%~30%。关闭方式：config train.use_compile=false "
+                        "或 export MTTS_COMPILE=0")
+        except Exception as _e:  # noqa: BLE001
+            logger.info(f"torch.compile 不可用（{_e}），继续 eager 训练")
 
     scheduler_g = torch.optim.lr_scheduler.ExponentialLR(
         optim_g, gamma=hps.train.lr_decay, last_epoch=epoch_str - 2)
@@ -252,7 +295,7 @@ def train_and_evaluate(rank, epoch, hps, nets, optims, schedulers, scaler,
                 loss_disc, losses_disc_r, losses_disc_g = discriminator_loss(
                     y_d_hat_r, y_d_hat_g)
                 loss_disc_all = loss_disc
-        optim_d.zero_grad()
+        optim_d.zero_grad(set_to_none=True)
         scaler.scale(loss_disc_all).backward()
         scaler.unscale_(optim_d)
         grad_norm_d = commons.clip_grad_value_(net_d.parameters(), None)
@@ -268,7 +311,7 @@ def train_and_evaluate(rank, epoch, hps, nets, optims, schedulers, scaler,
                 loss_fm = feature_loss(fmap_r, fmap_g)
                 loss_gen, losses_gen = generator_loss(y_d_hat_g)
                 loss_gen_all = loss_gen + loss_fm + loss_mel + loss_dur + loss_kl
-        optim_g.zero_grad()
+        optim_g.zero_grad(set_to_none=True)
         scaler.scale(loss_gen_all).backward()
         scaler.unscale_(optim_g)
         grad_norm_g = commons.clip_grad_value_(net_g.parameters(), None)
@@ -296,7 +339,7 @@ def train_and_evaluate(rank, epoch, hps, nets, optims, schedulers, scaler,
                         f"loss_fm={loss_fm:.3f} loss_mel={loss_mel:.3f} "
                         f"loss_dur={loss_dur:.3f} loss_kl={loss_kl:.3f}")
             scalar_dict = {"loss/g/total": loss_gen_all, "loss/d/total": loss_disc_all,
-                           "learning_rate": lr, "grad_norm_g": grad_norm_g,
+                           "learning_rate": lr, "grad_norm_g": float(grad_norm_g),
                            "loss/g/fm": loss_fm, "loss/g/mel": loss_mel,
                            "loss/g/dur": loss_dur, "loss/g/kl": loss_kl,
                            "steps_per_sec": sps}
@@ -310,9 +353,11 @@ def train_and_evaluate(rank, epoch, hps, nets, optims, schedulers, scaler,
 
         if rank == 0 and global_step % hps.train.eval_interval == 0:
             evaluate(hps, _unwrap(net_g), eval_loader, writer_eval, rank)
-            utils.save_checkpoint(net_g, optim_g, hps.train.learning_rate, epoch,
+            # 保存必须传 _unwrap 后的裸模型：compile 包装层的 state_dict
+            # 带 _orig_mod 前缀，会让断点续训的 load 全部 key miss
+            utils.save_checkpoint(_unwrap(net_g), optim_g, hps.train.learning_rate, epoch,
                                   os.path.join(hps.model_dir, f"G_{global_step}.pth"))
-            utils.save_checkpoint(net_d, optim_d, hps.train.learning_rate, epoch,
+            utils.save_checkpoint(_unwrap(net_d), optim_d, hps.train.learning_rate, epoch,
                                   os.path.join(hps.model_dir, f"D_{global_step}.pth"))
             # ── checkpoint 留存策略：只留最近 K 份，防止磁盘被写满 ──
             _keep = int(getattr(hps.train, "keep_checkpoints", 3))

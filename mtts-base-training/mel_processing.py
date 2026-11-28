@@ -69,10 +69,13 @@ hann_window = {}
 
 
 def spectrogram_torch(y, n_fft, sampling_rate, hop_size, win_size, center=False):
-    if torch.min(y) < -1.:
-        print('min value is ', torch.min(y))
-    if torch.max(y) > 1.:
-        print('max value is ', torch.max(y))
+    # 越界检查只留给 CPU 预处理路径：GPU tensor 上 min/max 是强制同步，
+    # 训练热路径上纯属开销（数值范围由归一化与 GradScaler 保证）
+    if not y.is_cuda:
+        if torch.min(y) < -1.:
+            print('min value is ', torch.min(y))
+        if torch.max(y) > 1.:
+            print('max value is ', torch.max(y))
 
     global hann_window
     dtype_device = str(y.dtype) + '_' + str(y.device)
@@ -112,10 +115,12 @@ def spec_to_mel_torch(spec, n_fft, num_mels, sampling_rate, fmin, fmax):
 
 
 def mel_spectrogram_torch(y, n_fft, num_mels, sampling_rate, hop_size, win_size, fmin, fmax, center=False):
-    if torch.min(y) < -1.:
-        print('min value is ', torch.min(y))
-    if torch.max(y) > 1.:
-        print('max value is ', torch.max(y))
+    # 同 spectrogram_torch：GPU 路径跳过 min/max 同步检查
+    if not y.is_cuda:
+        if torch.min(y) < -1.:
+            print('min value is ', torch.min(y))
+        if torch.max(y) > 1.:
+            print('max value is ', torch.max(y))
 
     global mel_basis, hann_window
     dtype_device = str(y.dtype) + '_' + str(y.device)

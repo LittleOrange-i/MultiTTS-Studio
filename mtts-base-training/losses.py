@@ -25,8 +25,10 @@ def discriminator_loss(disc_real_outputs, disc_generated_outputs):
     r_loss = torch.mean((1-dr)**2)
     g_loss = torch.mean(dg**2)
     loss += (r_loss + g_loss)
-    r_losses.append(r_loss.item())
-    g_losses.append(g_loss.item())
+    # 保持 tensor：旧版这里 .item()，6 个子判别器每步 12 次 CPU-GPU
+    # 强制同步；这两个列表在训练循环里从不被读取，纯属白付的同步税
+    r_losses.append(r_loss)
+    g_losses.append(g_loss)
 
   return loss, r_losses, g_losses
 
