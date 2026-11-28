@@ -12,16 +12,20 @@ from text import cleaned_text_to_sequence
 
 
 def _load_spec_cached(spec_filename):
-    """读谱图缓存：mmap 直映射 page cache，免整块读入堆内存。
+    """读谱图缓存：默认整块顺序读，mmap 仅在本地 NVMe 上 opt-in。
 
-    num_workers × prefetch × batch 的缓存张量常驻内存是数据管线的隐性
-    大头；mmap 后由操作系统按需换入换出，worker 内存占用随之减半。
-    旧 torch（< 2.1）没有 mmap 参数时回退普通 load。
+    mmap 理论上省堆内存，但 /mnt/workspace 是 NAS/云盘：mmap 把顺序读
+    变成随机 4KB page fault，每个 batch ~7000 次 fault × 每次一次网络
+    往返，实测比 torch.load 直接读慢 40~70%（2026-11-28 A10 实测 sps
+    2.3 → 1.3）。默认关闭；确要试验（仅本地盘有意义）：
+    export MTTS_SPEC_MMAP=1。
     """
-    try:
-        return torch.load(spec_filename, map_location="cpu", mmap=True)
-    except TypeError:
-        return torch.load(spec_filename)
+    if os.environ.get("MTTS_SPEC_MMAP", "0") == "1":
+        try:
+            return torch.load(spec_filename, map_location="cpu", mmap=True)
+        except TypeError:  # torch < 2.1 无 mmap 参数
+            pass
+    return torch.load(spec_filename)
 
 
 class TextAudioLoader(torch.utils.data.Dataset):

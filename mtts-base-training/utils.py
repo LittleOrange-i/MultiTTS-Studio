@@ -60,8 +60,9 @@ def load_checkpoint(checkpoint_path, model, optimizer=None):
 
 
 def save_checkpoint(model, optimizer, learning_rate, iteration, checkpoint_path):
-  logger.info("Saving model and optimizer state at iteration {} to {}".format(
-    iteration, checkpoint_path))
+  # 注意契约：iteration 字段存的是 **epoch**（load 侧用它恢复 epoch 进度）；
+  # 文件名才是 global_step。日志显式标注 epoch，避免误读成"只存到 step 5"。
+  logger.info("Saving checkpoint (epoch {}) to {}".format(iteration, checkpoint_path))
   if hasattr(model, 'module'):
     state_dict = model.module.state_dict()
   else:

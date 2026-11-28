@@ -121,6 +121,19 @@ pin_memory + non_blocking H2D、`num_workers=8` + `persistent_workers` + `prefet
 | AdamW | 默认 foreach | 默认 foreach 批量实现；fused 单 kernel step 在 torch ≥2.10 有「GradScaler + 续训 state → `Expected grad_scale and found_inf to be None`」断言坑（2026-11-28 torch2.13 实测），`train.fused_optimizer=true` 或 `MTTS_FUSED=1` 才开，收益仅 ~2~5% |
 | torch.compile（PyTorch 2.x） | eager | **只编译纯卷积大模块**（HiFi-GAN decoder + 判别器 ≈ 训练算力大头，零全局状态零数据依赖，dynamo 稳定）：首次编译 1~2 分钟（一次性），该部分 +15%~30%。encoder/flow/dp（样条 data-dependent 分支、numpy DP、全局缓冲池、jit-scripted WN）与 `monotonic_align`（compiler.disable 双保险）一律 eager——dynamo 对这类函数的 codegen 反复出坑（UnboundLocalError 坏 wrapper）。`train.use_compile=false` 或 `export MTTS_COMPILE=0` 关闭；checkpoint 读写自动剥 `_orig_mod` 前缀，compile 与非 compile 存的档互认 |
 | STFT 精度 | autocast 域内 half 复数 FFT（ComplexHalf，实验性） | `mel_spectrogram_torch` 的 STFT 强制 fp32（cuFFT fp32 fast path，更快更稳） |
+| 谱图缓存读取 | 默认整块顺序读 | mmap 仅 `MTTS_SPEC_MMAP=1` opt-in：NAS/云盘上 mmap 把顺序读变成随机 4KB page fault（每 batch ~7000 次网络往返），实测慢 40~70%，默认关 |
+
+### checkpoint 与续训的步数语义（FAQ）
+
+- **存档点 = `eval_interval` 的倍数**：不到倍数就不落盘，属正常。
+- **文件名 `G_<step>.pth` 里的 step 是全局步数**；checkpoint 内部的
+  `iteration` 字段存的是 **epoch**（续训用它恢复 epoch 与近似步数：
+  `global_step ≈ (epoch-1) × 每 epoch 步数`）。
+- 因此**中途反复改 config 重启时，只要没跨过新的存档点，加载的一直是
+  同一份旧档**（如"从 epoch 2 / step≈1123 续训"）——不是没保存，是没到
+  保存点。跑过新的 `eval_interval` 倍数后会覆盖/新增同名或下一档文件。
+- 存档粒度损失：续训最多回退一个 epoch（~1123 步）重跑，这是 vendor
+  设计（checkpoint 不记录精确 step）。
 | 启动日志 | numba/filelock DEBUG 刷数百行 | 日志静音上移到 import 链之前 |
 
 以上全部不改变训练语义（数值仅求和顺序/fusion 级差异）。`check_env.py` 会
