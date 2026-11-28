@@ -130,10 +130,21 @@ def mel_spectrogram_torch(y, n_fft, num_mels, sampling_rate, hop_size, win_size,
     y = torch.nn.functional.pad(y.unsqueeze(1), (int((n_fft-hop_size)/2), int((n_fft-hop_size)/2)), mode='reflect')
     y = y.squeeze(1)
 
-    spec = torch.stft(y, n_fft, hop_length=hop_size, win_length=win_size, window=hann_window[wnsize_dtype_device],
-                      center=center, pad_mode='reflect', normalized=False, onesided=True)
-
-    spec = torch.sqrt(spec.pow(2).sum(-1) + 1e-6)
+    # MultiTTS Studio 兼容补丁：PyTorch ≥2.0 的 torch.stft 对实数输入
+    # 必须显式 return_complex=True（上游代码写于 torch 1.6 时代）。
+    # 与 spectrogram_torch 的补丁同构：先试新 API，旧 torch 回退。
+    try:
+        spec_c = torch.stft(y, n_fft, hop_length=hop_size, win_length=win_size,
+                            window=hann_window[wnsize_dtype_device],
+                            center=center, pad_mode='reflect', normalized=False,
+                            onesided=True, return_complex=True)
+        spec = torch.sqrt(spec_c.real.pow(2) + spec_c.imag.pow(2) + 1e-6)
+    except TypeError:
+        spec = torch.stft(y, n_fft, hop_length=hop_size, win_length=win_size,
+                          window=hann_window[wnsize_dtype_device],
+                          center=center, pad_mode='reflect', normalized=False,
+                          onesided=True)
+        spec = torch.sqrt(spec.pow(2).sum(-1) + 1e-6)
 
     spec = torch.matmul(mel_basis[fmax_dtype_device], spec)
     spec = spectral_normalize_torch(spec)

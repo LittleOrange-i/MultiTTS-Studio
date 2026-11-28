@@ -1,0 +1,17 @@
+# 魔搭 Notebook 依赖（极简版）
+#
+# ⚠️ 原则：只装镜像里没有的包，绝不触碰预装包的版本。
+# 之前版本包含 numpy/Cython<3/scipy 导致 pip 把预装的 numpy 2.5 降级到 2.4、
+# Cython 3 降级到 0.29，连带破坏 vllm/ms-opencompass 等预装包。
+# numpy/scipy/Cython/setuptools 均为镜像预装，不要写入本清单。
+#
+# ⚠️ 绝不安装 torch/torchaudio：镜像自带的 torch 是随加速器预装的
+# （NVIDIA=cuda 版 / AMD=rocm 版），pip 重装会直接打坏环境。
+librosa
+soundfile
+matplotlib
+tqdm
+pypinyin
+tensorboard
+onnx
+onnxruntime

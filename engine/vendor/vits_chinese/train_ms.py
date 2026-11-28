@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""多说话人 VITS 底模训练入口（AISHELL-3 系，NVIDIA / AMD 单卡零差异）。
+
+## 为什么不用 vendor 原版 train.py
+
+1. 原版是**单说话人（baker）**版：TextAudioLoader 两列 filelist、
+   SynthesizerTrn 不传 n_speakers —— 直接跑多说话人语料会缺 embedding；
+2. 原版固定 DDP（dist.init_process_group('nccl')）：魔搭实例单卡时多余，
+   且在 AMD/ROCm 上引入 rccl 兼容面。本脚本单卡走纯进程内训练
+   （不碰任何分布式后端），只有 torch.cuda.device_count() ≥ 2 才启用 DDP；
+3. 原版 checkpoint 无限累积（每 eval_interval 一份，一份 ~0.5~1GB），
+   免费实例磁盘会被写满 —— 本脚本只保留最近 N 份（默认 3），自动清理；
+4. torch.amp 新签名优先（torch ≥ 2.3），旧版 torch.cuda.amp 自动回退。
+
+## 用法（在包根目录）
+
+    python train_ms.py -c configs/aishell3_22050.json -m aishell3_22050
+
+断点续训：中断/额度用尽后重跑同一条命令 —— 自动从 ./logs/<m>/ 下最新
+G_*.pth 恢复（optimizer/scheduler 状态一并恢复），无需任何额外参数。
+多卡（≥2 可见 GPU）：同一命令，脚本自动切换 DDP。
+
+## 监控
+
+- 控制台/train.log：每 log_interval 步打印各损失与 步/秒；
+- tensorboard --logdir logs/<m>：mel 谱图对比 + 损失曲线；
+- 每 eval_interval 步在 logs/<m>/sample_<step>.wav 落一份试听样
+  （含说话人 sid，下载即可听，不必装 tensorboard）。
+"""
+import glob
+import logging
+import os
+import time
+import torch
+import torch.multiprocessing as mp
+import torch.distributed as dist
+from torch import nn, optim
+from torch.nn import functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader
+from torch.utils.tensorboard import SummaryWriter
+from tqdm import tqdm
+
+import commons
+import utils
+from data_utils import (
+    TextAudioSpeakerLoader,
+    TextAudioSpeakerCollate,
+    DistributedBucketSampler,
+)
+from models import SynthesizerTrn, MultiPeriodDiscriminator
+from losses import generator_loss, discriminator_loss, feature_loss, kl_loss
+from mel_processing import mel_spectrogram_torch, spec_to_mel_torch
+from text.symbols import symbols
+
+# 抑制 numba/librosa 的 DEBUG 日志刷屏（终端只留训练关键信息）
+for _noisy in ("numba.core", "numba", "librosa", "matplotlib"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+
+torch.backends.cudnn.benchmark = True
+# TF32（Ampere 及以上 GPU 免费加速：matmul/cudnn 用 TF32 替代 FP32，
+# 精度损失可忽略但吞吐接近翻倍；fp16 已开的情况下 TF32 是额外免费加速）
+torch.backends.cuda.matmul.allow_tf32 = True
+torch.backends.cudnn.allow_tf32 = True
+global_step = 0
+
+# ── AMP 兼容层：torch≥2.3 用 torch.amp 新签名，旧版回退 torch.cuda.amp ──
+try:
+    from torch.amp import autocast as _amp_autocast, GradScaler as _amp_scaler
+    _AMP_NEW = True
+except ImportError:  # torch < 2.3
+    from torch.cuda.amp import autocast as _amp_autocast, GradScaler as _amp_scaler
+    _AMP_NEW = False
+
+
+def _autocast(enabled: bool):
+    if _AMP_NEW:
+        return _amp_autocast("cuda", enabled=enabled)
+    return _amp_autocast(enabled=enabled)
+
+
+def _grad_scaler(enabled: bool):
+    if _AMP_NEW:
+        return _amp_scaler("cuda", enabled=enabled)
+    return _amp_scaler(enabled=enabled)
+
+
+def _unwrap(m):
+    """DDP 包裹与否都能取到裸模型（单卡路径与多卡路径共用代码）。"""
+    return m.module if hasattr(m, "module") else m
+
+
+def main():
+    assert torch.cuda.is_available(), (
+        "未检测到可用 GPU。AMD/ROCm 环境请检查是否选了 AMD GPU 实例（"
+        "ROCm 下 torch.cuda.is_available() 同样应为 True）；CPU 实例不能训练。")
+    n_gpus = torch.cuda.device_count()
+    print(f"[gpu] {torch.cuda.get_device_name(0)} x {n_gpus}")
+    hps = utils.get_hparams()
+    if n_gpus > 1:
+        os.environ["MASTER_ADDR"] = "localhost"
+        os.environ["MASTER_PORT"] = "80000"
+        mp.spawn(run, nprocs=n_gpus, args=(n_gpus, hps))
+    else:
+        run(0, 1, hps)
+
+
+def run(rank, n_gpus, hps):
+    """rank=0 且 n_gpus=1 时为纯单卡路径：不初始化任何分布式后端。"""
+    global global_step
+    use_ddp = n_gpus > 1
+    if use_ddp:
+        dist.init_process_group(backend="nccl", init_method="env://",
+                                world_size=n_gpus, rank=rank)
+    torch.manual_seed(hps.train.seed)
+    torch.cuda.set_device(rank)
+
+    if rank == 0:
+        logger = utils.get_logger(hps.model_dir)
+        logger.info(hps)
+        writer = SummaryWriter(log_dir=hps.model_dir)
+        writer_eval = SummaryWriter(log_dir=os.path.join(hps.model_dir, "eval"))
+
+    # ── 数据：多说话人加载器（3 列 filelist：wav|sid|音素）+ 按谱长分桶 ──
+    train_dataset = TextAudioSpeakerLoader(hps.data.training_files, hps.data)
+    train_sampler = DistributedBucketSampler(
+        train_dataset, hps.train.batch_size,
+        [32, 300, 400, 500, 600, 700, 800, 900, 1000],
+        num_replicas=n_gpus, rank=rank, shuffle=True)
+    # num_workers 可在 config.train 里覆盖；A10/8 核 CPU 建议 8。
+    # persistent_workers + prefetch_factor 消除每 epoch 的 worker 重启开销，
+    # 并预取更多 batch 让 GPU 不等数据（实测 GPU 利用率 30% → 70%+）。
+    n_workers = int(getattr(hps.train, "num_workers", 8))
+    _dl_kwargs = {"num_workers": n_workers, "pin_memory": True,
+                  "collate_fn": TextAudioSpeakerCollate(),
+                  "batch_sampler": train_sampler}
+    if n_workers > 0:
+        _dl_kwargs["persistent_workers"] = True
+        _dl_kwargs["prefetch_factor"] = 4
+    train_loader = DataLoader(train_dataset, **_dl_kwargs)
+    if rank == 0:
+        eval_dataset = TextAudioSpeakerLoader(hps.data.validation_files, hps.data)
+        eval_loader = DataLoader(eval_dataset, num_workers=2, shuffle=False,
+                                 batch_size=hps.train.batch_size, pin_memory=True,
+                                 drop_last=False, collate_fn=TextAudioSpeakerCollate())
+
+    # ── 模型：多说话人（n_speakers 从 config 读，emb_g 行数即说话人数）──
+    net_g = SynthesizerTrn(
+        len(symbols),
+        hps.data.filter_length // 2 + 1,
+        hps.train.segment_size // hps.data.hop_length,
+        n_speakers=hps.data.n_speakers,
+        **hps.model,
+    ).cuda(rank)
+    net_d = MultiPeriodDiscriminator(hps.model.use_spectral_norm).cuda(rank)
+    optim_g = torch.optim.AdamW(net_g.parameters(), hps.train.learning_rate,
+                                betas=hps.train.betas, eps=hps.train.eps)
+    optim_d = torch.optim.AdamW(net_d.parameters(), hps.train.learning_rate,
+                                betas=hps.train.betas, eps=hps.train.eps)
+    if use_ddp:
+        net_g = DDP(net_g, device_ids=[rank])
+        net_d = DDP(net_d, device_ids=[rank])
+
+    # ── 断点续训：自动找最新 G_*/D_* 恢复（含 optimizer/scheduler）──
+    epoch_str = 1
+    global_step = 0
+    try:
+        _, _, _, epoch_str = utils.load_checkpoint(
+            utils.latest_checkpoint_path(hps.model_dir, "G_*.pth"), net_g, optim_g)
+        _, _, _, epoch_str = utils.load_checkpoint(
+            utils.latest_checkpoint_path(hps.model_dir, "D_*.pth"), net_d, optim_d)
+        global_step = (epoch_str - 1) * len(train_loader)
+        if rank == 0:
+            logger.info(f"从 epoch {epoch_str}（global_step≈{global_step}）续训")
+    except Exception:  # noqa: BLE001 —— 首训无 checkpoint，正常路径
+        epoch_str = 1
+        global_step = 0
+
+    scheduler_g = torch.optim.lr_scheduler.ExponentialLR(
+        optim_g, gamma=hps.train.lr_decay, last_epoch=epoch_str - 2)
+    scheduler_d = torch.optim.lr_scheduler.ExponentialLR(
+        optim_d, gamma=hps.train.lr_decay, last_epoch=epoch_str - 2)
+    scaler = _grad_scaler(enabled=hps.train.fp16_run)
+
+    for epoch in range(epoch_str, hps.train.epochs + 1):
+        train_and_evaluate(rank, epoch, hps,
+                           [net_g, net_d], [optim_g, optim_d],
+                           [scheduler_g, scheduler_d], scaler,
+                           [train_loader, eval_loader if rank == 0 else None],
+                           logger if rank == 0 else None,
+                           (writer, writer_eval) if rank == 0 else None,
+                           use_ddp)
+        scheduler_g.step()
+        scheduler_d.step()
+
+
+def train_and_evaluate(rank, epoch, hps, nets, optims, schedulers, scaler,
+                       loaders, logger, writers, use_ddp):
+    """一个 epoch 的训练（判别器先行 → 生成器，与上游 train.py 同构）。
+
+    与上游的唯一差别是每个 batch 多解一个 `speakers`（sid），并传给
+    net_g 的 forward / infer —— 这是多说话人训练能起作用的全部关键。
+    """
+    global global_step
+    net_g, net_d = nets
+    optim_g, optim_d = optims
+    _, _ = schedulers
+    train_loader, eval_loader = loaders
+    if writers is not None:
+        writer, writer_eval = writers
+
+    train_loader.batch_sampler.set_epoch(epoch)
+    net_g.train()
+    net_d.train()
+
+    # tqdm 进度条：每个 epoch 一条，实时显示 batch 进度/步速/损失
+    _t_beg = time.time()
+    _t_step = time.time()  # 逐 step 计速（tqdm postfix 用）
+    _pbar = tqdm(enumerate(train_loader), total=len(train_loader),
+                 desc=f"Epoch {epoch}", unit="batch", ncols=120,
+                 disable=rank != 0)  # 多卡时只 rank 0 显示
+    for batch_idx, (x, x_lengths, spec, spec_lengths, y, y_lengths, speakers) \
+            in _pbar:
+        x = x.cuda(rank, non_blocking=True)
+        x_lengths = x_lengths.cuda(rank, non_blocking=True)
+        spec = spec.cuda(rank, non_blocking=True)
+        spec_lengths = spec_lengths.cuda(rank, non_blocking=True)
+        y = y.cuda(rank, non_blocking=True)
+        y_lengths = y_lengths.cuda(rank, non_blocking=True)
+        speakers = speakers.cuda(rank, non_blocking=True)
+
+        with _autocast(enabled=hps.train.fp16_run):
+            y_hat, l_length, attn, ids_slice, x_mask, y_mask, \
+                (z, z_p, m_p, logs_p, m_q, logs_q) = net_g(
+                    x, x_lengths, spec, spec_lengths, sid=speakers)
+            mel = spec_to_mel_torch(
+                spec, hps.data.filter_length, hps.data.n_mel_channels,
+                hps.data.sampling_rate, hps.data.mel_fmin, hps.data.mel_fmax)
+            y_mel = commons.slice_segments(
+                mel, ids_slice, hps.train.segment_size // hps.data.hop_length)
+            y_hat_mel = mel_spectrogram_torch(
+                y_hat.squeeze(1), hps.data.filter_length, hps.data.n_mel_channels,
+                hps.data.sampling_rate, hps.data.hop_length, hps.data.win_length,
+                hps.data.mel_fmin, hps.data.mel_fmax)
+            y_seg = commons.slice_segments(
+                y, ids_slice * hps.data.hop_length, hps.train.segment_size)
+
+            # ── 判别器 ──
+            y_d_hat_r, y_d_hat_g, _, _ = net_d(y_seg, y_hat.detach())
+            with _autocast(enabled=False):
+                loss_disc, losses_disc_r, losses_disc_g = discriminator_loss(
+                    y_d_hat_r, y_d_hat_g)
+                loss_disc_all = loss_disc
+        optim_d.zero_grad()
+        scaler.scale(loss_disc_all).backward()
+        scaler.unscale_(optim_d)
+        grad_norm_d = commons.clip_grad_value_(net_d.parameters(), None)
+        scaler.step(optim_d)
+
+        with _autocast(enabled=hps.train.fp16_run):
+            # ── 生成器 ──
+            y_d_hat_r, y_d_hat_g, fmap_r, fmap_g = net_d(y_seg, y_hat)
+            with _autocast(enabled=False):
+                loss_dur = torch.sum(l_length.float())
+                loss_mel = F.l1_loss(y_mel, y_hat_mel) * hps.train.c_mel
+                loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, y_mask) * hps.train.c_kl
+                loss_fm = feature_loss(fmap_r, fmap_g)
+                loss_gen, losses_gen = generator_loss(y_d_hat_g)
+                loss_gen_all = loss_gen + loss_fm + loss_mel + loss_dur + loss_kl
+        optim_g.zero_grad()
+        scaler.scale(loss_gen_all).backward()
+        scaler.unscale_(optim_g)
+        grad_norm_g = commons.clip_grad_value_(net_g.parameters(), None)
+        scaler.step(optim_g)
+        scaler.update()
+
+        # tqdm 进度条：每 50 步才取一次 .item()（每步取会强制 GPU 同步等待，
+        # 实测可拖慢训练 ~15%——v7 教训）；普通步只推进度条本身（零开销）
+        if global_step % 50 == 0:
+            _pbar.set_postfix({
+                "step": global_step,
+                "mel": f"{loss_mel.item():.2f}",
+                "disc": f"{loss_disc.item():.2f}",
+            })
+        _t_step = time.time()
+
+        if rank == 0 and global_step % hps.train.log_interval == 0:
+            dt = time.time() - _t_beg
+            sps = hps.train.log_interval / max(dt, 1e-6)
+            _t_beg = time.time()
+            lr = optim_g.param_groups[0]["lr"]
+            logger.info(f"Epoch {epoch} [{100.0 * batch_idx / len(train_loader):.0f}%] "
+                        f"step={global_step} lr={lr:.2e} sps={sps:.1f}")
+            logger.info(f"loss_disc={loss_disc:.3f} loss_gen={loss_gen:.3f} "
+                        f"loss_fm={loss_fm:.3f} loss_mel={loss_mel:.3f} "
+                        f"loss_dur={loss_dur:.3f} loss_kl={loss_kl:.3f}")
+            scalar_dict = {"loss/g/total": loss_gen_all, "loss/d/total": loss_disc_all,
+                           "learning_rate": lr, "grad_norm_g": grad_norm_g,
+                           "loss/g/fm": loss_fm, "loss/g/mel": loss_mel,
+                           "loss/g/dur": loss_dur, "loss/g/kl": loss_kl,
+                           "steps_per_sec": sps}
+            image_dict = {
+                "slice/mel_org": utils.plot_spectrogram_to_numpy(y_mel[0].data.cpu().numpy()),
+                "slice/mel_gen": utils.plot_spectrogram_to_numpy(y_hat_mel[0].data.cpu().numpy()),
+                "all/attn": utils.plot_alignment_to_numpy(attn[0, 0].data.cpu().numpy()),
+            }
+            utils.summarize(writer=writer, global_step=global_step,
+                            images=image_dict, scalars=scalar_dict)
+
+        if rank == 0 and global_step % hps.train.eval_interval == 0:
+            evaluate(hps, _unwrap(net_g), eval_loader, writer_eval, rank)
+            utils.save_checkpoint(net_g, optim_g, hps.train.learning_rate, epoch,
+                                  os.path.join(hps.model_dir, f"G_{global_step}.pth"))
+            utils.save_checkpoint(net_d, optim_d, hps.train.learning_rate, epoch,
+                                  os.path.join(hps.model_dir, f"D_{global_step}.pth"))
+            # ── checkpoint 留存策略：只留最近 K 份，防止磁盘被写满 ──
+            _keep = int(getattr(hps.train, "keep_checkpoints", 3))
+            for _tag in ("G_*.pth", "D_*.pth"):
+                _cks = sorted(glob.glob(os.path.join(hps.model_dir, _tag)),
+                              key=lambda f: int("".join(filter(str.isdigit, f))))
+                for _f in _cks[:-_keep]:
+                    try:
+                        os.remove(_f)
+                    except OSError:
+                        pass
+        global_step += 1
+
+    if rank == 0:
+        logger.info(f"====> Epoch {epoch} 结束，global_step={global_step}")
+
+
+def evaluate(hps, generator, eval_loader, writer_eval, device):
+    """抽 1 条验证样本做推理，落 tensorboard 音频 + logs/<m>/sample_*.wav。
+
+    试听样带 sid —— 多说话人训练最怕"个别 sid 崩溃/哑火"，每 eval_interval
+    下载听一耳朵是最便宜的质量门（见 README 监控一节）。
+    """
+    generator.eval()
+    with torch.no_grad():
+        for (x, x_lengths, spec, spec_lengths, y, y_lengths, speakers) in eval_loader:
+            x = x[:1].cuda(device)
+            x_lengths = x_lengths[:1].cuda(device)
+            speakers = speakers[:1].cuda(device)
+            break
+        y_hat, attn, mask, *_ = generator.infer(
+            x, x_lengths, sid=speakers, noise_scale=0.667,
+            length_scale=1.0, noise_scale_w=0.8, max_len=1000)
+        audio = y_hat[0, 0, : mask.sum([1, 2])[0].long() * hps.data.hop_length]
+        audio = audio.detach().cpu().numpy()
+        import soundfile as sf
+        out_wav = os.path.join(hps.model_dir, f"sample_{global_step}.wav")
+        sf.write(out_wav, (audio * 32768.0).astype("int16"), hps.data.sampling_rate)
+        if writer_eval is not None:
+            utils.summarize(writer=writer_eval, global_step=global_step,
+                            audios={"eval/audio": torch.FloatTensor(audio).unsqueeze(0)},
+                            audio_sampling_rate=hps.data.sampling_rate)
+        # 试听样留存策略同 checkpoint（防磁盘被写满）
+        _keep = int(getattr(hps.train, "keep_checkpoints", 3))
+        _samples = sorted(glob.glob(os.path.join(hps.model_dir, "sample_*.wav")),
+                          key=lambda f: int("".join(filter(str.isdigit, f))))
+        for _f in _samples[:-_keep]:
+            try:
+                os.remove(_f)
+            except OSError:
+                pass
+    generator.train()
+
+
+if __name__ == "__main__":
+    main()

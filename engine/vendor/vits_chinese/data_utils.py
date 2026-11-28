@@ -69,14 +69,17 @@ class TextAudioLoader(torch.utils.data.Dataset):
         audio_norm = audio / self.max_wav_value
         audio_norm = audio_norm.unsqueeze(0)
         spec_filename = filename.replace(".wav", ".spec.pt")
-        if os.path.exists(spec_filename):
+        # 谱图缓存（默认开启）：与 TextAudioSpeakerLoader 同逻辑
+        _spec_cache = os.environ.get("MTTS_SPEC_CACHE", "1") == "1"
+        if _spec_cache and os.path.exists(spec_filename):
             spec = torch.load(spec_filename)
         else:
             spec = spectrogram_torch(audio_norm, self.filter_length,
                 self.sampling_rate, self.hop_length, self.win_length,
                 center=False)
             spec = torch.squeeze(spec, 0)
-            torch.save(spec, spec_filename)
+            if _spec_cache:
+                torch.save(spec, spec_filename)
         return spec, audio_norm
 
     def get_text(self, text):
@@ -203,14 +206,21 @@ class TextAudioSpeakerLoader(torch.utils.data.Dataset):
         audio_norm = audio / self.max_wav_value
         audio_norm = audio_norm.unsqueeze(0)
         spec_filename = filename.replace(".wav", ".spec.pt")
-        if os.path.exists(spec_filename):
+        # 谱图缓存（训练包相对上游的补丁）：默认开启（MTTS_SPEC_CACHE 缺省即 1）。
+        # 实测魔搭 A10 实例的数据供给是训练瓶颈（CPU 实时 STFT 赶不上 GPU 消费），
+        # 开启后首个 epoch 慢（计算+写盘 ~54GB），第二个 epoch 起直接读缓存，
+        # 数据供给能力翻 3~5 倍，GPU 利用率从数据饥饿恢复到满负荷。
+        # 磁盘充足时务必开启；确需关闭：export MTTS_SPEC_CACHE=0。
+        _spec_cache = os.environ.get("MTTS_SPEC_CACHE", "1") == "1"
+        if _spec_cache and os.path.exists(spec_filename):
             spec = torch.load(spec_filename)
         else:
             spec = spectrogram_torch(audio_norm, self.filter_length,
                 self.sampling_rate, self.hop_length, self.win_length,
                 center=False)
             spec = torch.squeeze(spec, 0)
-            torch.save(spec, spec_filename)
+            if _spec_cache:
+                torch.save(spec, spec_filename)
         return spec, audio_norm
 
     def get_text(self, text):
