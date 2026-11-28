@@ -118,8 +118,9 @@ pin_memory + non_blocking H2D、`num_workers=8` + `persistent_workers` + `prefet
 | `WN` 传 CPU `IntTensor` 进 jit 函数 | 每步 ~80 次隐式同步 | 直接传 Python int |
 | `commons.slice_segments` 逐样本循环 | 每步 ~192 次小拷贝调度 | 一次 gather 批量完成 |
 | `mel_spectrogram_torch` / `rational_quadratic_spline` 的 min/max 检查 | 每步 2~几十次同步 | 删除/仅 CPU 路径保留（spline 的检查对 NaN 本来就无效；越界防护由 `searchsorted` 的 bin_idx clamp 承担） |
-| AdamW | 默认 foreach | `fused=True`（CUDA 单 kernel step，旧 torch 自动回退） |
+| AdamW | 默认 foreach | 默认 foreach 批量实现；fused 单 kernel step 在 torch ≥2.10 有「GradScaler + 续训 state → `Expected grad_scale and found_inf to be None`」断言坑（2026-11-28 torch2.13 实测），`train.fused_optimizer=true` 或 `MTTS_FUSED=1` 才开，收益仅 ~2~5% |
 | torch.compile（PyTorch 2.x） | eager | 默认开：首次编译数分钟（一次性），之后每步 +15%~30%；样条变换（`transforms.py`）经 `torch.compiler.disable` 强制 eager，避开 inductor 对 data-dependent 分支/boolean mask indexing 的处理；`train.use_compile=false` 或 `export MTTS_COMPILE=0` 关闭，编译失败自动回退 eager 不中断 |
+| STFT 精度 | autocast 域内 half 复数 FFT（ComplexHalf，实验性） | `mel_spectrogram_torch` 的 STFT 强制 fp32（cuFFT fp32 fast path，更快更稳） |
 | 启动日志 | numba/filelock DEBUG 刷数百行 | 日志静音上移到 import 链之前 |
 
 以上全部不改变训练语义（数值仅求和顺序/fusion 级差异）。`check_env.py` 会

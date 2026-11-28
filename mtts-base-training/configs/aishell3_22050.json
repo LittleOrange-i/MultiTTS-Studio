@@ -11,6 +11,7 @@
     "num_workers": 8,
     "fp16_run": true,
     "use_compile": true,
+    "fused_optimizer": false,
     "lr_decay": 0.999875,
     "segment_size": 8192,
     "init_lr_ratio": 1,

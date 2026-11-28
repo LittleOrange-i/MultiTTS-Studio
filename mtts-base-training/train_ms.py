@@ -103,14 +103,24 @@ def _unwrap(m):
     return m
 
 
-def _make_adamw(params, lr, betas, eps):
-    """fused AdamW：把逐参数的优化器 step 融成单 kernel（CUDA 专属实现），
-    fp16 混精下还能与 GradScaler 协作内置 inf 检查；不支持的环境
-    （CPU 参数 / 旧 torch）构造时抛错，自动回退默认实现，行为一致。"""
-    try:
-        return torch.optim.AdamW(params, lr, betas=betas, eps=eps, fused=True)
-    except (ValueError, RuntimeError, TypeError):
-        return torch.optim.AdamW(params, lr, betas=betas, eps=eps)
+def _make_adamw(params, lr, betas, eps, fused=False):
+    """AdamW 构造：默认 foreach 批量实现。
+
+    fused=True（CUDA 单 kernel step）在 torch ≥2.10 的新 Adam 分发下与
+    「GradScaler + 断点续训恢复的 optimizer state」组合会触发
+    `Expected grad_scale and found_inf to be None` 断言（2026-11-28
+    A10/torch2.13 实测崩）：GradScaler 按 fused 协议传入 grad_scale/
+    found_inf，而 maybe_fallback 让实际执行走了 foreach 路径。
+    收益差也小（foreach 本身已是批量 kernel，fused 相对它只快 ~2~5%），
+    默认关闭；确要试验：config train.fused_optimizer=true 或
+    export MTTS_FUSED=1（不支持的环境构造时抛错自动回退）。
+    """
+    if fused or os.environ.get("MTTS_FUSED", "0") == "1":
+        try:
+            return torch.optim.AdamW(params, lr, betas=betas, eps=eps, fused=True)
+        except (ValueError, RuntimeError, TypeError):
+            pass
+    return torch.optim.AdamW(params, lr, betas=betas, eps=eps)
 
 
 def _compile_enabled(hps):
@@ -185,9 +195,11 @@ def run(rank, n_gpus, hps):
     ).cuda(rank)
     net_d = MultiPeriodDiscriminator(hps.model.use_spectral_norm).cuda(rank)
     optim_g = _make_adamw(net_g.parameters(), hps.train.learning_rate,
-                          hps.train.betas, hps.train.eps)
+                          hps.train.betas, hps.train.eps,
+                          fused=bool(getattr(hps.train, "fused_optimizer", False)))
     optim_d = _make_adamw(net_d.parameters(), hps.train.learning_rate,
-                          hps.train.betas, hps.train.eps)
+                          hps.train.betas, hps.train.eps,
+                          fused=bool(getattr(hps.train, "fused_optimizer", False)))
     if use_ddp:
         net_g = DDP(net_g, device_ids=[rank])
         net_d = DDP(net_d, device_ids=[rank])

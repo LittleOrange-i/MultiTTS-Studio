@@ -51,12 +51,18 @@ def main():
             warn(f"显存 {free / 2**30:.0f}G 可用 / {total / 2**30:.0f}G",
                  "≥16G 稳；<12G 把 config 的 batch_size 降到 8")
             # A10 加速特性可用性（训练脚本会自动探测并回退，这里前置提示）
-            try:
-                _p = torch.nn.Parameter(torch.zeros(4, device="cuda"))
-                torch.optim.AdamW([_p], lr=1e-3, fused=True)
-                mark(True, "fused AdamW（优化器 step 单 kernel 融合）可用")
-            except Exception:
-                warn("fused AdamW 不可用", "训练自动回退默认优化器，每步多 ~10ms")
+            _major = int(torch.__version__.split(".")[1] if torch.__version__.split(".")[0] == "2" else 99)
+            if _major >= 10:
+                warn("torch ≥2.10：fused AdamW 默认关闭",
+                     "新 Adam 分发与 GradScaler+续训 state 组合有断言坑（2026-11-28 "
+                     "torch2.13 实测），训练走 foreach 批量实现；试验 fused：MTTS_FUSED=1")
+            else:
+                try:
+                    _p = torch.nn.Parameter(torch.zeros(4, device="cuda"))
+                    torch.optim.AdamW([_p], lr=1e-3, fused=True)
+                    mark(True, "fused AdamW 可用（config train.fused_optimizer 可开）")
+                except Exception:
+                    warn("fused AdamW 不可用", "训练自动回退默认优化器")
             if hasattr(torch, "compile"):
                 mark(True, "torch.compile 可用（config train.use_compile 默认开）")
             else:

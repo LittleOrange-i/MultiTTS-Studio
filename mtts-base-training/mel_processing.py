@@ -89,14 +89,18 @@ def spectrogram_torch(y, n_fft, sampling_rate, hop_size, win_size, center=False)
     # MultiTTS Studio 兼容补丁：PyTorch ≥2.0 的 torch.stft 对实数输入
     # 必须显式 return_complex=True（上游代码写于 torch 1.6 时代）。
     try:
-        spec_c = torch.stft(y, n_fft, hop_length=hop_size, win_length=win_size,
-                            window=hann_window[wnsize_dtype_device],
+        # STFT 强制 fp32：autocast 域内 y 常是 fp16，half 复数 FFT 是实验性
+        # 路径（ComplexHalf 警告）且 cuFFT 对 half 无完整 fast path——升
+        # fp32 既快又稳，输出谱与 fp32 数据侧谱同精度
+        spec_c = torch.stft(y.float(), n_fft, hop_length=hop_size, win_length=win_size,
+                            window=hann_window[wnsize_dtype_device].float(),
                             center=center, pad_mode='reflect', normalized=False,
                             onesided=True, return_complex=True)
         spec = torch.sqrt(spec_c.real.pow(2) + spec_c.imag.pow(2) + 1e-6)
     except TypeError:
-        spec = torch.stft(y, n_fft, hop_length=hop_size, win_length=win_size,
-                          window=hann_window[wnsize_dtype_device],
+        # 旧 torch 回退分支：同样强制 fp32（理由同上）
+        spec = torch.stft(y.float(), n_fft, hop_length=hop_size, win_length=win_size,
+                          window=hann_window[wnsize_dtype_device].float(),
                           center=center, pad_mode='reflect', normalized=False, onesided=True)
         spec = torch.sqrt(spec.pow(2).sum(-1) + 1e-6)
     return spec
@@ -139,14 +143,18 @@ def mel_spectrogram_torch(y, n_fft, num_mels, sampling_rate, hop_size, win_size,
     # 必须显式 return_complex=True（上游代码写于 torch 1.6 时代）。
     # 与 spectrogram_torch 的补丁同构：先试新 API，旧 torch 回退。
     try:
-        spec_c = torch.stft(y, n_fft, hop_length=hop_size, win_length=win_size,
-                            window=hann_window[wnsize_dtype_device],
+        # STFT 强制 fp32：autocast 域内 y 常是 fp16，half 复数 FFT 是实验性
+        # 路径（ComplexHalf 警告）且 cuFFT 对 half 无完整 fast path——升
+        # fp32 既快又稳，输出谱与 fp32 数据侧谱同精度
+        spec_c = torch.stft(y.float(), n_fft, hop_length=hop_size, win_length=win_size,
+                            window=hann_window[wnsize_dtype_device].float(),
                             center=center, pad_mode='reflect', normalized=False,
                             onesided=True, return_complex=True)
         spec = torch.sqrt(spec_c.real.pow(2) + spec_c.imag.pow(2) + 1e-6)
     except TypeError:
-        spec = torch.stft(y, n_fft, hop_length=hop_size, win_length=win_size,
-                          window=hann_window[wnsize_dtype_device],
+        # 旧 torch 回退分支：同样强制 fp32（理由同上）
+        spec = torch.stft(y.float(), n_fft, hop_length=hop_size, win_length=win_size,
+                          window=hann_window[wnsize_dtype_device].float(),
                           center=center, pad_mode='reflect', normalized=False,
                           onesided=True)
         spec = torch.sqrt(spec.pow(2).sum(-1) + 1e-6)
