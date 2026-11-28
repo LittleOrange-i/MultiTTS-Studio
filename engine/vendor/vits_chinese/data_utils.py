@@ -70,7 +70,12 @@ class TextAudioLoader(torch.utils.data.Dataset):
         audio_norm = audio_norm.unsqueeze(0)
         spec_filename = filename.replace(".wav", ".spec.pt")
         # 谱图缓存（默认开启）：与 TextAudioSpeakerLoader 同逻辑
+        # 缓存默认 fp16 存储（2026-11-28）：线性谱幅值 ≤512，fp16 相对精度 ~1e-3，
+        # 误差远小于 int16 音频量化与 fp16 混精训练本身的舍入，训练无感；
+        # 体积减半（~50GB → ~25GB），是 100G 免费实例磁盘的主要减压项。
+        # 旧行为回退：export MTTS_SPEC_DTYPE=fp32；关闭缓存：export MTTS_SPEC_CACHE=0
         _spec_cache = os.environ.get("MTTS_SPEC_CACHE", "1") == "1"
+        _spec_fp16 = os.environ.get("MTTS_SPEC_DTYPE", "fp16") != "fp32"
         if _spec_cache and os.path.exists(spec_filename):
             spec = torch.load(spec_filename)
         else:
@@ -79,8 +84,8 @@ class TextAudioLoader(torch.utils.data.Dataset):
                 center=False)
             spec = torch.squeeze(spec, 0)
             if _spec_cache:
-                torch.save(spec, spec_filename)
-        return spec, audio_norm
+                torch.save(spec.half() if _spec_fp16 else spec, spec_filename)
+        return spec.float(), audio_norm
 
     def get_text(self, text):
         text_norm = cleaned_text_to_sequence(text)
@@ -208,10 +213,15 @@ class TextAudioSpeakerLoader(torch.utils.data.Dataset):
         spec_filename = filename.replace(".wav", ".spec.pt")
         # 谱图缓存（训练包相对上游的补丁）：默认开启（MTTS_SPEC_CACHE 缺省即 1）。
         # 实测魔搭 A10 实例的数据供给是训练瓶颈（CPU 实时 STFT 赶不上 GPU 消费），
-        # 开启后首个 epoch 慢（计算+写盘 ~54GB），第二个 epoch 起直接读缓存，
-        # 数据供给能力翻 3~5 倍，GPU 利用率从数据饥饿恢复到满负荷。
-        # 磁盘充足时务必开启；确需关闭：export MTTS_SPEC_CACHE=0。
+        # 开启后首个 epoch 慢（计算+写盘，fp16 缓存 ~25GB），第二个 epoch 起
+        # 直接读缓存，数据供给能力翻 3~5 倍，GPU 利用率从数据饥饿恢复到满负荷。
+        # 缓存默认 fp16 存储（2026-11-28）：线性谱幅值 ≤512，fp16 相对精度 ~1e-3，
+        # 误差远小于 int16 音频量化与 fp16 混精训练本身的舍入，训练无感；
+        # 体积减半（fp32 旧值 ~50GB → ~25GB），是 100G 免费实例磁盘的主要减压项。
+        # 磁盘充足时务必开启；回退 fp32：export MTTS_SPEC_DTYPE=fp32；
+        # 确需关闭：export MTTS_SPEC_CACHE=0。
         _spec_cache = os.environ.get("MTTS_SPEC_CACHE", "1") == "1"
+        _spec_fp16 = os.environ.get("MTTS_SPEC_DTYPE", "fp16") != "fp32"
         if _spec_cache and os.path.exists(spec_filename):
             spec = torch.load(spec_filename)
         else:
@@ -220,8 +230,8 @@ class TextAudioSpeakerLoader(torch.utils.data.Dataset):
                 center=False)
             spec = torch.squeeze(spec, 0)
             if _spec_cache:
-                torch.save(spec, spec_filename)
-        return spec, audio_norm
+                torch.save(spec.half() if _spec_fp16 else spec, spec_filename)
+        return spec.float(), audio_norm
 
     def get_text(self, text):
         text_norm = cleaned_text_to_sequence(text)

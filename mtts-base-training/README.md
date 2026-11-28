@@ -54,7 +54,17 @@ python prep_aishell3.py --aishell3 /mnt/workspace/AISHELL-3 --sr 22050 --val-spk
 ```
 
 自动解压、检测格式、提取文本、重采样。约 30~60 分钟（CPU）。
-完成后可删除 `/mnt/workspace/AISHELL-3` 释放 19GB。
+
+**prep 完成后立刻清盘（100G 实例必做，这是训练期爆盘的头号原因）：**
+
+```bash
+rm -rf /mnt/workspace/AISHELL-3     # zip 19G + 解压出的 44.1k 原始音频 ~25G，合计 ~44G
+df -h /mnt/workspace                # 确认可用 ≥60G 再开训
+```
+
+⚠️ 只删 zip 不够——解压出来的 44.1kHz 原始音频也在同一目录里，必须整目录删。
+此前的「释放 19GB」说法只算了 zip，漏了 25G 原始音频，训练第一个 epoch 写
+谱图缓存时直接把 100G 盘写满。
 
 ## 5. 训练
 
@@ -65,12 +75,34 @@ python train_ms.py -c configs/aishell3_22050.json -m aishell3_22050
 - 断点续训：中断后重跑同一条命令，自动从最新 checkpoint 恢复
 - 每 5000 步在 `logs/aishell3_22050/sample_*.wav` 落试听样
 - 每 10000 步存 checkpoint（只保留最近 3 份）
-- 谱图缓存默认开启：第 1 epoch 慢（写缓存 ~54GB），第 2 epoch 起快 3~5 倍
+- 谱图缓存默认开启（**fp16，~25GB**）：第 1 epoch 慢（边算边写缓存），第 2 epoch 起快 3~5 倍
 
-### 停止判据
+### 磁盘预算（100G 数据盘）
 
-- 总步数 ≥ 500K（batch_size=64 时约 300 epoch）且 `loss_mel < 0.55` 且不再下降
-- 试听样连续 3 份稳定清晰、无电音
+| 项目 | 占用 | 备注 |
+|---|---|---|
+| 下载 zip + 解压（预处理期峰值） | ~57G | prep 完成立删 |
+| 重采样 wav（训练期保留） | ~13G | filelist 指向它们，不能删 |
+| 谱图缓存（fp16，默认） | ~25G | 训练首 epoch 写入 |
+| checkpoint ×3（G+D 各一份） | ~2.5G | 自动只留最近 3 份 |
+| tensorboard + 代码 + 杂项 | ~2G | |
+| **训练期合计（预处理产物已删净）** | **~43G** | 富余充足 |
+
+### 停止判据（不要为凑步数烧额度）
+
+- config `epochs: 300`（batch 64 ≈ **41 万步**）就是设计好的训练量上限——**不需要 1M 步**；
+- 最低可用线 ≈ **15 万步**：可先导出 ONNX 走一遍导出/组装/真包回归全链路验证；
+- 推荐停点 **25~40 万步**：`loss_mel < 0.55` 且 5 万步内不再下降，且试听样连续 3 份
+  稳定清晰、无电音，即停；
+- 底模只负责「结构契约 + 高质量起点 + 218 人说话人库」；目标音色像不像由
+  每包 60~100 句微调决定——多训几十万步换不来可感知收益。
+
+### 算力预算
+
+吞吐看 tqdm 的 `it/s`：总时数 ≈ 总步数 ÷ it/s。A10 24G（batch 64，fp16+TF32）
+实测约 2.5~3.5 it/s → 41 万步 ≈ **33~46 GPU 小时**，外加首 epoch 写缓存 2~4 小时。
+额度不足时分段跑（断点续训自动恢复），**每 10 万步把 `G_*.pth` 下载/git 备份一次**
+（免费实例释放即清空）。
 
 ### 关键配置（configs/aishell3_22050.json）
 
@@ -128,5 +160,5 @@ python export_base_onnx.py \
 | `SR doesn't match` | 重跑 `prep_aishell3.py --sr 22050` |
 | DataLoader worker 报错 | config 加 `"num_workers": 4` |
 | AMD 算子报错 | `fp16_run: false` 续训 |
-| 磁盘写满 | 删原始下载目录；`.spec.pt` 缓存约 54GB |
+| 磁盘写满 | `rm -rf /mnt/workspace/AISHELL-3`（zip+解压共 ~44G，只删 zip 不够）；缓存已默认 fp16（~25G）；`df -h /mnt/workspace` 排查大头 |
 | `emb_g 行数 ≠ n_speakers` | 用 `logs/<m>/config.json` 导出 |

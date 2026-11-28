@@ -13,16 +13,21 @@ VITS 训练必需、推理图通常不含）时才重建：
   `vocab_size` 参数消费）；
 - 审计不通过 → 抛出带逐项差异清单的错误。
 
-## 当前结论（theresa 实测，2026-11-22）
+## 当前结论（theresa 实测，2026-11-22；2026-11-28 校正机制清单）
 
 theresa.onnx（csukuangfj/vits-zh-hf-theresa，22050Hz/804 人）审计**不通过**，
 该底座只能走 adapt 声纹适配路线：
 
-1. `dec.conv_pre` 卷积核 7 ≠ vendor models.py 写死的 5；
-2. 解码器上采样通道逐层减半 [256,128,64,32] ≠ vendor 的 [512,512,256,32]
-   （rates [8,8,2,2]）；
-3. flow 卷积核 1 ≠ vendor 写死的 5；
-4. 推理图**不含 enc_q**（VITS 训练的后验编码器），权重无从重建。
+1. 解码器上采样通道逐层减半 [256,128,64,32]（upsample_initial_channel 256）
+   ≠ vendor 的 [512,256,128,64]（rates [8,8,2,2]）；
+2. flow 卷积核 1 ≠ vendor 写死的 5；
+3. 推理图**不含 enc_q**（VITS 训练的后验编码器），权重无从重建。
+
+> 2026-11-28 校正：此前第 1 项写作「dec.conv_pre 卷积核 7 ≠ vendor 的 5」——
+> 这是错的，vendor models.py 的 Generator.conv_pre 本来就是 Conv1d(.., 7, 1, padding=3)，
+> theresa 在这一项上与 vendor 一致。VENDOR_DEC_PRE_KERNEL 已同步改为 7；
+> 在此之前该常数甚至会把 vendor 自己导出的 ONNX 误判为「结构不兼容」。
+> theresa 真正的结构死穴是上采样通道布局与无 enc_q。
 
 因此微调路线需训练齐备的底座（ONNX + config.json + G_*.pth 同目录）：
 同仓带权重的 aishell3，或自训 22050 底座（首选，见设计文档）。
@@ -41,7 +46,9 @@ from .vits import read_tokens
 
 # vendor 训练代码里**写死、config 无字段**的结构常数（models.py）：
 # 这些不一致无法靠改 config 兼容，必须审计拦截。
-VENDOR_DEC_PRE_KERNEL = 5      # SynthesizerTrn.dec.conv_pre = Conv1d(.., 5, 1, padding=2)
+# 2026-11-28 校正：vendor models.py 的 Generator.conv_pre 是 Conv1d(.., 7, 1, padding=3)，
+# 此前误记为 5 —— 旧常数会把 vendor 训练代码自己导出的 ONNX 也判成不兼容。
+VENDOR_DEC_PRE_KERNEL = 7      # SynthesizerTrn.dec.conv_pre = Conv1d(.., 7, 1, padding=3)
 VENDOR_FLOW_KERNEL = 5         # ResidualCouplingBlock 流层 kernel_size=5
 VENDOR_ATTN_LAYERS = 6         # enc_p.encoder 层数
 

@@ -96,7 +96,8 @@ def main():
         du = shutil.disk_usage(p)
         free_gb = du.free / 2**30
         mark(free_gb > 50, f"磁盘可用 {free_gb:.0f}G（建议 ≥50G）",
-             "磁盘紧张：--max-spk 150 减语料量，并在 prep 完成后删除原始下载目录")
+             "磁盘紧张：prep 完成后 rm -rf 下载目录（zip+解压 ~44G，只删 zip 不够）；"
+             "谱图缓存已默认 fp16（~25G）")
 
     if args.data:
         print("== 语料 ==")
