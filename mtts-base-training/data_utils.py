@@ -1,3 +1,4 @@
+import json
 import time
 import os
 import random
@@ -177,6 +178,7 @@ class TextAudioSpeakerLoader(torch.utils.data.Dataset):
         3) computes spectrograms from audio files.
     """
     def __init__(self, audiopaths_sid_text, hparams):
+        self._filelist_path = audiopaths_sid_text
         self.audiopaths_sid_text = load_filepaths_and_text(audiopaths_sid_text)
         self.max_wav_value = hparams.max_wav_value
         self.sampling_rate = hparams.sampling_rate
@@ -203,14 +205,49 @@ class TextAudioSpeakerLoader(torch.utils.data.Dataset):
         # wav_length ~= file_size / (wav_channels * Bytes per dim) = file_size / (1 * 2)
         # spec_length = wav_length // hop_length
 
+        # 启动提速：下面的 getsize 要对全部样本各做一次 stat——AISHELL-3
+        # 全量 8.8 万次，/mnt/workspace 是 NAS，冷启动可拖 5~15 分钟，每次
+        # 重启实例/续训都要重来一遍。文件大小只用于分桶（真实 spec 长度在
+        # 装载时现算，不影响训练语义），所以落一份旁路缓存：条目集合一致
+        # 就直接复用上次记录的大小，跳过全部 stat。缓存过期（新增/删除样本）
+        # 时自动重建。
+        sizes_cache = self._read_sizes_cache()
+        sizes_new = {}
+
         audiopaths_sid_text_new = []
         lengths = []
         for audiopath, sid, text in self.audiopaths_sid_text:
             if self.min_text_len <= len(text) and len(text) <= self.max_text_len:
                 audiopaths_sid_text_new.append([audiopath, sid, text])
-                lengths.append(os.path.getsize(audiopath) // (2 * self.hop_length))
+                size = sizes_cache.get(audiopath)
+                if size is None:
+                    size = sizes_new[audiopath] = os.path.getsize(audiopath)
+                lengths.append(size // (2 * self.hop_length))
+        if sizes_new:
+            self._write_sizes_cache(sizes_new, bool(sizes_cache))
         self.audiopaths_sid_text = audiopaths_sid_text_new
         self.lengths = lengths
+
+    def _sizes_cache_path(self):
+        return self._filelist_path + ".sizes.json"
+
+    def _read_sizes_cache(self):
+        try:
+            with open(self._sizes_cache_path(), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def _write_sizes_cache(self, sizes_new, has_old):
+        # 只补记本次新 stat 的条目；已有完整缓存时新增样本极少见（全量
+        # 重 prep 后条目集合会大幅变化，此时全量重建一次也值得）
+        if not has_old:
+            sizes_new.update(self._read_sizes_cache())
+        try:
+            with open(self._sizes_cache_path(), "w", encoding="utf-8") as f:
+                json.dump(sizes_new, f)
+        except OSError:
+            pass  # 只影响下次启动速度，写失败不拦训练
 
     def get_audio_text_speaker_pair(self, audiopath_sid_text):
         # separate filename, speaker_id and text

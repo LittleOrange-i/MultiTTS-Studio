@@ -174,9 +174,13 @@ def get_hparams(init=True):
                       help='JSON file for configuration')
   parser.add_argument('-m', '--model', type=str, required=True,
                       help='Model name')
-  
+  parser.add_argument('-o', '--out-dir', type=str, default=None,
+                      help='训练产物目录（checkpoint/试听样/train.log/tensorboard/'
+                           'config.json 全部落在这里，换实例整目录打包迁移）；'
+                           '缺省 ./logs/<model 名>')
+
   args = parser.parse_args()
-  model_dir = os.path.join("./logs", args.model)
+  model_dir = args.out_dir if args.out_dir else os.path.join("./logs", args.model)
 
   if not os.path.exists(model_dir):
     os.makedirs(model_dir)

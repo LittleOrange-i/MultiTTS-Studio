@@ -54,6 +54,7 @@ from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
 import commons
+import monotonic_align
 import utils
 from data_utils import (
     TextAudioSpeakerLoader,
@@ -130,6 +131,35 @@ def _compile_enabled(hps):
         and bool(getattr(hps.train, "use_compile", True))
 
 
+def _startup_sanity_check(rank):
+    """开机自检：GPU 上用合成数据校验 monotonic_align（约 2 秒，跑在训练前）。
+
+    「路径总帧 == 每样本音频帧数」是 DP 的硬性不变量（traceback 每行恰好
+    写一个 1）。2026-11-30 事故：monotonic_align 的 pinned 缓冲池键冲突让
+    t_s_max 覆盖 t_t_max，对齐塌缩成对角线，而 mel/kl/disc 指标全程"正常"，
+    11.5 万步（约 30 GPU 时）全部报废——这类静默错误用合成数据开机就能拦住。
+    """
+    if rank != 0:
+        return
+    torch.manual_seed(1234)
+    for b, t_y, t_x in ((2, 354, 42), (4, 226, 27)):
+        neg = torch.randn(b, t_y, t_x).cuda(rank)
+        mask = torch.ones(b, t_y, t_x).cuda(rank)
+        path = monotonic_align.maximum_path(neg, mask)
+        tot = int(path.sum())
+        expect = b * t_y
+        if tot != expect:
+            raise RuntimeError(
+                f"[开机自检] monotonic_align 输出异常：路径总帧 {tot} ≠ 期望 "
+                f"{expect}。时长监督将被教坏（每 token 一帧），训练已拒绝启动。"
+                f"请核对 monotonic_align/__init__.py（2026-11-30 修复版指纹 "
+                f"cdd75f3c7b054804a531b2fbf0932788）与编译产物后重试。")
+
+
+# 时长哨兵连续失败计数（见 evaluate 末尾）
+_dur_fail_streak = 0
+
+
 def main():
     assert torch.cuda.is_available(), (
         "未检测到可用 GPU。AMD/ROCm 环境请检查是否选了 AMD GPU 实例（"
@@ -160,6 +190,8 @@ def run(rank, n_gpus, hps):
         logger.info(hps)
         writer = SummaryWriter(log_dir=hps.model_dir)
         writer_eval = SummaryWriter(log_dir=os.path.join(hps.model_dir, "eval"))
+        _startup_sanity_check(rank)
+        logger.info("[开机自检] monotonic_align GPU 路径通过（路径总帧 = 音频帧数）")
 
     # ── 数据：多说话人加载器（3 列 filelist：wav|sid|音素）+ 按谱长分桶 ──
     train_dataset = TextAudioSpeakerLoader(hps.data.training_files, hps.data)
@@ -418,6 +450,29 @@ def evaluate(hps, generator, eval_loader, writer_eval, device):
         import soundfile as sf
         out_wav = os.path.join(hps.model_dir, f"sample_{global_step}.wav")
         sf.write(out_wav, (audio * 32768.0).astype("int16"), hps.data.sampling_rate)
+
+        # ── 时长哨兵：试听样时长应与句子真实时长同量级。比值 <60% 连续 4 次
+        # （即 2 万步）直接中止训练——2026-11-30 缓冲别名事故里指标全程"正常"，
+        # 唯独时长塌缩，靠这里能在 5 千步内报警、2 万步内止损。
+        # 训练早期 dp 尚未学会时长、比值偏低属正常，故先警告后中止。
+        real_frames = int(spec_lengths[0])
+        pred_frames = int(mask.sum([1, 2])[0])
+        ratio = pred_frames / max(real_frames, 1)
+        global _dur_fail_streak
+        if ratio < 0.6:
+            _dur_fail_streak += 1
+            print(f"\n[时长哨兵] ⚠️ 第 {global_step} 步试听样时长仅达真实句子的 "
+                  f"{ratio:.0%}（预测 {pred_frames} 帧 / 真实 {real_frames} 帧），"
+                  f"连续失败 {_dur_fail_streak}/4——对齐或时长监督链路可能异常")
+            if _dur_fail_streak >= 4:
+                raise RuntimeError(
+                    "[时长哨兵] 连续 4 次试听样时长 < 真实句子的 60%："
+                    "对齐/时长监督链路确认异常（参考 2026-11-30 monotonic_align "
+                    "缓冲别名事故）。训练已中止，请核对 monotonic_align/__init__.py"
+                    "（修复版指纹 cdd75f3c7b054804a531b2fbf0932788）后重新训练。")
+        else:
+            _dur_fail_streak = 0
+
         if writer_eval is not None:
             utils.summarize(writer=writer_eval, global_step=global_step,
                             audios={"eval/audio": torch.FloatTensor(audio).unsqueeze(0)},

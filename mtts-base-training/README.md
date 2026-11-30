@@ -69,11 +69,20 @@ df -h /mnt/workspace                # 确认可用 ≥60G 再开训
 ## 5. 训练
 
 ```bash
-python train_ms.py -c configs/aishell3_22050.json -m aishell3_22050
+python train_ms.py -c configs/aishell3_22050.json -m aishell3_22050 \
+  -o /mnt/workspace/runs/aishell3_22050
 ```
 
+- **`-o` 指定产物目录**：checkpoint（`G_*.pth`/`D_*.pth`）、试听样（`sample_*.wav`）、
+  `train.log`、tensorboard、`config.json` **全部落在这一个目录**。换设备实例迁移
+  就整目录打包带走，不再依赖代码包里的 `logs/`（不传 `-o` 时仍是旧行为 `logs/<m>`）
+- **开机自检**：每次启动先在 GPU 上用合成数据校验 monotonic_align（路径总帧 ≠
+  音频帧数直接拒绝开训，约 2 秒）——2026-11-30 缓冲别名事故（对齐塌缩、指标全程
+  "正常"、11.5 万步全废）之后加的闸门
+- **时长哨兵**：每 5000 步的试听样若时长 < 真实句子的 60%，打警告；连续 4 次
+  （即 2 万步）自动中止训练。训练早期 dp 未学会时长、比值偏低属正常，先警告后中止
 - 断点续训：中断后重跑同一条命令，自动从最新 checkpoint 恢复
-- 每 5000 步在 `logs/aishell3_22050/sample_*.wav` 落试听样
+- 每 5000 步在 `<产物目录>/sample_*.wav` 落试听样
 - 每 10000 步存 checkpoint（只保留最近 3 份）
 - 谱图缓存默认开启（**fp16，~25GB**）：第 1 epoch 慢（边算边写缓存），第 2 epoch 起快 3~5 倍
 
@@ -159,8 +168,8 @@ pin_memory + non_blocking H2D、`num_workers=8` + `persistent_workers` + `prefet
 
 ```bash
 python export_base_onnx.py \
-  --config configs/aishell3_22050.json \
-  --g-ckpt logs/aishell3_22050/G_<最大步数>.pth \
+  --config <产物目录>/config.json \
+  --g-ckpt <产物目录>/G_<最大步数>.pth \
   --out ./dist/aishell3-22050/model.onnx
 ```
 
@@ -170,12 +179,12 @@ python export_base_onnx.py \
 |---|---|---|
 | 1 | `dist/aishell3-22050/model.onnx` | fp32 主模型 |
 | 2 | `dist/aishell3-22050/model.int8.onnx` | int8 版 |
-| 3 | `logs/aishell3_22050/G_*.pth` | **改名 `G_AISHELL.pth`** |
-| 4 | `configs/aishell3_22050.json` | **改名 `config.json`** |
+| 3 | `<产物目录>/G_*.pth` | **改名 `G_AISHELL.pth`** |
+| 4 | `<产物目录>/config.json` | **改名 `config.json`** |
 | 5 | `aishell3/tokens.txt` | 前端词表 |
 | 6 | `aishell3/lexicon.txt` | 前端词典 |
 | 7 | `filelists/spk_map.json` | 说话人表 |
-| 8 | `logs/aishell3_22050/sample_*.wav` | 试听样 |
+| 8 | `<产物目录>/sample_*.wav` | 试听样 |
 
 ## 8. 回本地组装
 
@@ -191,6 +200,8 @@ python export_base_onnx.py \
 | 报错 | 处理 |
 |---|---|
 | `No module named torch` | 重启实例重置镜像，重装依赖（不含 torch） |
+| **开机自检失败（路径总帧 ≠ 音频帧数）** | monotonic_align 版本不齐：`md5sum monotonic_align/__init__.py` 应为 `cdd75f3c7b054804a531b2fbf0932788`（2026-11-30 修复版），core.pyx 与 .so 用 `cd monotonic_align && python setup.py build_ext --inplace` 重编 |
+| **时长哨兵中止（试听样时长 < 真实 60%×4 次）** | 同上，对齐/时长监督链路异常——先核对 monotonic_align 版本，再重训；**不要**无视告警续训 |
 | `CUDA out of memory` | batch_size 降 48 或 32 |
 | `SR doesn't match` | 重跑 `prep_aishell3.py --sr 22050` |
 | DataLoader worker 报错 | config 加 `"num_workers": 4` |
