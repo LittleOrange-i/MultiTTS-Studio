@@ -113,7 +113,7 @@ pin_memory + non_blocking H2D、`num_workers=8` + `persistent_workers` + `prefet
 | 优化点 | 旧实现代价 | 现状 |
 |---|---|---|
 | `commons.clip_grad_value_` 逐参数 `.item()` | 每步 ~800 次 CPU-GPU 强制同步 | foreach 批量范数，零逐参数同步 |
-| `monotonic_align.maximum_path` 整张 mask D2H | 每步几十 MB pageable 拷贝 | 有效长度 GPU 上先算（几百字节），neg 走 pinned DMA + 单次同步；path 缓冲复用**写入前清零**（不清零会让 padded 区残留污染 attn→时长监督 w→dp，见 2026-11-28 崩溃实录） |
+| `monotonic_align.maximum_path` 整张 mask D2H | 每步几十 MB pageable 拷贝 | 有效长度 GPU 上先算（几百字节），neg 走 pinned DMA + 单次同步；path 缓冲复用**写入前清零**（不清零会让 padded 区残留污染 attn→时长监督 w→dp，见 2026-11-28 崩溃实录）。⚠️ 2026-11-30 补充：两个有效长度张量 `t_t_max`/`t_s_max` 形状都是 `[b]`，**不能各自进缓冲池**（同键返回别名，后写覆盖前写，DP 拿到的音频帧数变成 token 数→对齐塌缩成对角线→dp 学成每 token 一帧、样本 <1s，11.5 万步底模训练全废的根因）；已改为共用一块 `(2, b)` 缓冲的两行 |
 | `losses.discriminator_loss` 逐判别器 `.item()` | 每步 12 次同步 | 保持 tensor（列表从不被读取） |
 | `WN` 传 CPU `IntTensor` 进 jit 函数 | 每步 ~80 次隐式同步 | 直接传 Python int |
 | `commons.slice_segments` 逐样本循环 | 每步 ~192 次小拷贝调度 | 一次 gather 批量完成 |

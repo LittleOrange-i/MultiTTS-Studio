@@ -63,20 +63,25 @@ def _prepare(neg_cent, mask):
     有效长度在 GPU 上对 mask 求和成 [b] 小张量（语义与旧版
     `m.sum(1)[:, 0]` / `m.sum(2)[:, 0]` 逐值一致），再随 neg 一起拷回。
     返回 (neg_np_fp32, t_t_max_np_int32, t_s_max_np_int32)。
+
+    ⚠️ 两个长度必须共用一块 (2, b) 缓冲的两行，不能各自调
+    `_pinned_buffer((b,), int32)`——键相同会返回同一块缓冲的别名，
+    后写的 t_s_max 覆盖 t_t_max，DP 拿到的音频帧数变成 token 数，
+    对齐塌缩成对角线、dp 被教成「每 token 一帧」（2026-11-30 底模
+    训练 11.5 万步全废的根因）。
     """
     t_t_max = mask.sum(1)[:, 0].to(torch.int32)   # 每条样本的音频帧有效长度
     t_s_max = mask.sum(2)[:, 0].to(torch.int32)   # 每条样本的文本 token 有效长度
     if neg_cent.is_cuda:
         neg_pin = _pinned_buffer(neg_cent.shape, torch.float32)
-        tt_pin = _pinned_buffer(t_t_max.shape, torch.int32)
-        ts_pin = _pinned_buffer(t_s_max.shape, torch.int32)
+        len_pin = _pinned_buffer((2, t_t_max.shape[0]), torch.int32)
         # neg_cent 可能是 autocast 下的 fp16：copy_ 跨 dtype 自动转换到 fp32
         neg_pin.copy_(neg_cent.detach(), non_blocking=True)
-        tt_pin.copy_(t_t_max, non_blocking=True)
-        ts_pin.copy_(t_s_max, non_blocking=True)
+        len_pin[0].copy_(t_t_max, non_blocking=True)
+        len_pin[1].copy_(t_s_max, non_blocking=True)
         # 单次同步：三块拷贝都在默认流上排队，等齐后 CPU 才能读
         torch.cuda.synchronize(neg_cent.device)
-        return neg_pin.numpy(), tt_pin.numpy(), ts_pin.numpy()
+        return (neg_pin.numpy(), len_pin[0].numpy(), len_pin[1].numpy())
     return (neg_cent.detach().cpu().numpy().astype(np.float32),
             t_t_max.cpu().numpy(), t_s_max.cpu().numpy())
 

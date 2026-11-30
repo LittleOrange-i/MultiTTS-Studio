@@ -129,7 +129,8 @@ def main():
         n_tok = len(text.split())
         cache_f = wav_path.replace(".wav", ".spec.pt")
         audio, sr = sf.read(wav_path, dtype="float32")
-        audio = audio.mean(axis=1)
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
         real_frames = 1 + int(len(audio)) // HOP
         if os.path.exists(cache_f):
             cached = torch.load(cache_f, map_location="cpu").float()
