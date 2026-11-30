@@ -459,7 +459,11 @@ def evaluate(hps, generator, eval_loader, writer_eval, device):
         pred_frames = int(mask.sum([1, 2])[0])
         ratio = pred_frames / max(real_frames, 1)
         global _dur_fail_streak
-        if ratio < 0.6:
+        if global_step == 0:
+            # 第 0 步 dp 未训练，预测 ≈ 每 token 一帧，比值偏低是正常基线，
+            # 不计入哨兵（真正有意义的观察从第一次 eval_interval 起）
+            _dur_fail_streak = 0
+        elif ratio < 0.6:
             _dur_fail_streak += 1
             print(f"\n[时长哨兵] ⚠️ 第 {global_step} 步试听样时长仅达真实句子的 "
                   f"{ratio:.0%}（预测 {pred_frames} 帧 / 真实 {real_frames} 帧），"

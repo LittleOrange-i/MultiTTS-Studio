@@ -29,6 +29,20 @@ def _load_spec_cached(spec_filename):
     return torch.load(spec_filename)
 
 
+def _save_spec_atomic(path, spec):
+    """写谱图缓存：先写临时名再原子替换，多 worker 并发写同一文件不会
+    留下半截文件（半截 .pt 会在下个 epoch torch.load 时炸掉训练）。"""
+    tmp = path + ".tmp"
+    try:
+        torch.save(spec, tmp)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
 class TextAudioLoader(torch.utils.data.Dataset):
     """
         1) loads audio, text pairs
@@ -264,27 +278,33 @@ class TextAudioSpeakerLoader(torch.utils.data.Dataset):
                 sampling_rate, self.sampling_rate))
         audio_norm = audio / self.max_wav_value
         audio_norm = audio_norm.unsqueeze(0)
-        spec_filename = filename.replace(".wav", ".spec.pt")
-        # 谱图缓存（训练包相对上游的补丁）：默认开启（MTTS_SPEC_CACHE 缺省即 1）。
-        # 实测魔搭 A10 实例的数据供给是训练瓶颈（CPU 实时 STFT 赶不上 GPU 消费），
-        # 开启后首个 epoch 慢（计算+写盘，fp16 缓存 ~25GB），第二个 epoch 起
-        # 直接读缓存，数据供给能力翻 3~5 倍，GPU 利用率从数据饥饿恢复到满负荷。
-        # 缓存默认 fp16 存储（2026-11-28）：线性谱幅值 ≤512，fp16 相对精度 ~1e-3，
-        # 误差远小于 int16 音频量化与 fp16 混精训练本身的舍入，训练无感；
-        # 体积减半（fp32 旧值 ~50GB → ~25GB），是 100G 免费实例磁盘的主要减压项。
-        # 磁盘充足时务必开启；回退 fp32：export MTTS_SPEC_DTYPE=fp32；
-        # 确需关闭：export MTTS_SPEC_CACHE=0。
         _spec_cache = os.environ.get("MTTS_SPEC_CACHE", "1") == "1"
         _spec_fp16 = os.environ.get("MTTS_SPEC_DTYPE", "fp16") != "fp32"
-        if _spec_cache and os.path.exists(spec_filename):
+        # 本地盘缓存层（MTTS_SPEC_CACHE_DIR，2026-11-30）：/mnt/workspace 是
+        # NAS 时，每 batch 从 NAS 读 64 个 .spec.pt ≈ 23MB，30MB/s 封顶，GPU
+        # 利用率因此 10%~99% 震荡。把缓存放实例本地盘（如 /root/spec_cache）
+        # 后读取走本地盘，NAS 只在首次遇到某句时被读一次并顺手搬进本地。
+        # ⚠️ 缓存文件名不含谱参数——换 sr/filter_length 等配置时必须清空。
+        spec_filename = filename.replace(".wav", ".spec.pt")
+        local_dir = os.environ.get("MTTS_SPEC_CACHE_DIR", "")
+        local_filename = (os.path.join(local_dir, os.path.basename(spec_filename))
+                          if local_dir else "")
+        if local_filename:
+            os.makedirs(local_dir, exist_ok=True)
+        if _spec_cache and local_filename and os.path.exists(local_filename):
+            spec = _load_spec_cached(local_filename)
+        elif _spec_cache and os.path.exists(spec_filename):
             spec = _load_spec_cached(spec_filename)
+            if local_filename:
+                _save_spec_atomic(local_filename, spec)
         else:
             spec = spectrogram_torch(audio_norm, self.filter_length,
                 self.sampling_rate, self.hop_length, self.win_length,
                 center=False)
             spec = torch.squeeze(spec, 0)
             if _spec_cache:
-                torch.save(spec.half() if _spec_fp16 else spec, spec_filename)
+                _save_spec_atomic(local_filename or spec_filename,
+                                  spec.half() if _spec_fp16 else spec)
         return spec.float(), audio_norm
 
     def get_text(self, text):

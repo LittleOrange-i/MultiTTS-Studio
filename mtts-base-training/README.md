@@ -84,7 +84,10 @@ python train_ms.py -c configs/aishell3_22050.json -m aishell3_22050 \
 - 断点续训：中断后重跑同一条命令，自动从最新 checkpoint 恢复
 - 每 5000 步在 `<产物目录>/sample_*.wav` 落试听样
 - 每 10000 步存 checkpoint（只保留最近 3 份）
-- 谱图缓存默认开启（**fp16，~25GB**）：第 1 epoch 慢（边算边写缓存），第 2 epoch 起快 3~5 倍
+- 谱图缓存默认开启（**fp16，~25GB**）：第 1 epoch 慢（边算边写缓存），第 2 epoch 起快 3~5 倍。
+  NAS 数据盘上 GPU 吃不饱（利用率震荡）时，加 `export MTTS_SPEC_CACHE_DIR=<本地盘目录>`
+  （需 ≥26GB 本地空间）把缓存搬到实例本地盘——读取走本地，NAS 每句只读一次并自动搬迁，
+  提速实测显著；换谱参数/采样率时须清空该目录
 
 ### 磁盘预算（100G 数据盘）
 

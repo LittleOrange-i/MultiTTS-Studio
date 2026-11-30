@@ -32,8 +32,13 @@ setup(
     name="monotonic_align",
     ext_modules=cythonize(
         # 显式扩展名 "core"：inplace 产物 = 本目录/core.cpython-*.so，
-        # 不要改回字符串形式（"core.pyx"）——会被自动加包名前缀导致落盘路径错位
-        [Extension("core", ["core.pyx"], include_dirs=[numpy.get_include()])],
+        # 不要改回字符串形式（"core.pyx"）——会被自动加包名前缀导致落盘路径错位。
+        # -fopenmp：core.pyx 的 prange 必须带它才并行——2026-11-30 发现没开，
+        # maximum_path_c 单线程跑在主进程（top 里 python 钉死单核 100%）。
+        # OpenMP 是纯 CPU 编译特性，NVIDIA/AMD 主机的 gcc 都支持。
+        [Extension("core", ["core.pyx"], include_dirs=[numpy.get_include()],
+                   extra_compile_args=["-fopenmp"],
+                   extra_link_args=["-fopenmp"])],
         language_level=2,
     ),
 )
