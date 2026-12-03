@@ -43,6 +43,20 @@ for _noisy in ("numba", "numba.core", "librosa", "matplotlib", "filelock",
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 logging.getLogger().setLevel(logging.INFO)  # root 兜底（train.log 的 DEBUG 由 get_logger 自设）
 
+# ── AMD/ROCm 启动优化（NVIDIA 环境完全无影响：根本没加载 MIOpen）──
+# MIOPEN_FIND_MODE=FAST：卷积选算法只走内置启发式/缓存库，不做现场全量
+# benchmark。默认模式下 ConvTranspose1d 首次调用实测 25s（MI300X/ROCm7.2），
+# decoder+判别器几十种 conv shape 累积会把第一个 batch 拖成十几分钟——
+# 这正是 AMD 上 "Epoch x: 0%" 长卡的主因（2026-12-03 探针实测）。
+# find 结果会落盘；想让重启续训也跳过搜索，建议启动前把缓存指到持久盘：
+#   export MIOPEN_USER_DB_PATH=/mnt/workspace/.miopen
+os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
+# MIOPEN_LOG_LEVEL=1：只保留 ERROR。1.x/2.x 默认级别会把每种 conv 的
+# solver 回退警告（IsEnoughWorkspace，torch nightly 与 MIOpen 7.2 的
+# workspace 大小计算差几个百分点导致）每步刷屏，纯噪音不影响数值；
+# 想看回退细节时启动前 export MIOPEN_LOG_LEVEL=2 即可恢复。
+os.environ.setdefault("MIOPEN_LOG_LEVEL", "1")
+
 import torch
 import torch.multiprocessing as mp
 import torch.distributed as dist
@@ -66,11 +80,23 @@ from losses import generator_loss, discriminator_loss, feature_loss, kl_loss
 from mel_processing import mel_spectrogram_torch, spec_to_mel_torch
 from text.symbols import symbols
 
-torch.backends.cudnn.benchmark = True
-# TF32（Ampere 及以上 GPU 免费加速：matmul/cudnn 用 TF32 替代 FP32，
-# 精度损失可忽略但吞吐接近翻倍；fp16 已开的情况下 TF32 是额外免费加速）
-torch.backends.cuda.matmul.allow_tf32 = True
-torch.backends.cudnn.allow_tf32 = True
+# ── 后端自动识别：NVIDIA(CUDA) / AMD(ROCm)，无需手工开关 ──
+# torch.version.hip 非 None 即 ROCm 构建；NVIDIA 构建下为 None。
+_IS_ROCM = getattr(torch.version, "hip", None) is not None
+
+# cudnn.benchmark：NVIDIA 下让 cuDNN 对每种 conv shape 现场测速选最快算法
+# （首次几秒，之后走缓存）。ROCm 下等价开关是 MIOpen 的 exhaustive 算法
+# 搜索：decoder/判别器有几十种 conv shape，每种都要把候选解全跑一遍，
+# 表现为 GPU 100% busy、进度条停在 "Epoch x: 0%" 几十分钟且不报错
+# （2026-12-03 AMD 实例实测）。ROCm 关闭，走 MIOpen 默认启发式，
+# NVIDIA 行为不变。
+torch.backends.cudnn.benchmark = not _IS_ROCM
+if not _IS_ROCM:
+    # TF32（Ampere 及以上 NVIDIA GPU 免费加速：matmul/cudnn 用 TF32 替代
+    # FP32，精度损失可忽略但吞吐接近翻倍；fp16 已开时是额外免费加速）。
+    # ROCm 无此概念，跳过以免误导。
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
 global_step = 0
 
 # ── AMP 兼容层：torch≥2.3 用 torch.amp 新签名，旧版回退 torch.cuda.amp ──
@@ -126,9 +152,22 @@ def _make_adamw(params, lr, betas, eps, fused=False):
 
 def _compile_enabled(hps):
     """torch.compile 开关：config train.use_compile（默认 true）
-    与环境变量 MTTS_COMPILE=0 任一可关。"""
-    return os.environ.get("MTTS_COMPILE", "1") == "1" \
-        and bool(getattr(hps.train, "use_compile", True))
+    与环境变量 MTTS_COMPILE=0 任一可关。
+
+    AMD/ROCm 下默认关闭（2026-12-03 AMD 实例实测）：ROCm 的 inductor
+    后端首次编译 decoder + 判别器要逐 kernel 现场编 HIP/Triton 代码并
+    autotune，第一个 batch 会卡几十分钟且不报错；NVIDIA 上仅 1~2 分钟。
+    config 仍写 use_compile=true 也不影响——ROCm 跳过即可，想试验强制
+    开启：export MTTS_COMPILE=1。
+    """
+    _env = os.environ.get("MTTS_COMPILE", "")
+    if _env == "0":
+        return False
+    if _env == "1":  # 显式强制（含 ROCm 想要试验 compile 的场景）
+        return True
+    if _IS_ROCM:
+        return False
+    return bool(getattr(hps.train, "use_compile", True))
 
 
 def _startup_sanity_check(rank):
@@ -261,6 +300,9 @@ def run(rank, n_gpus, hps):
     # 双保险。
     # 必须放在 load_checkpoint 之后（compile 前加载，key 才不带 _orig_mod
     # 前缀；保存/加载时 utils 会剥离该前缀，两种历史 checkpoint 都兼容）。
+    if rank == 0 and _IS_ROCM:
+        logger.info("检测到 AMD/ROCm：已自动关闭 MIOpen benchmark 与 torch.compile"
+                    "（NVIDIA 路径行为不变；如需试验编译：export MTTS_COMPILE=1）")
     if _compile_enabled(hps) and not use_ddp and hasattr(torch, "compile"):
         try:
             import torch._dynamo as _dynamo
