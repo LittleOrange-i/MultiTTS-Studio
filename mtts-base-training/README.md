@@ -163,9 +163,18 @@ pin_memory + non_blocking H2D、`num_workers=8` + `persistent_workers` + `prefet
 
 ### NVIDIA / AMD 差异
 
-命令完全相同。仅：
-- AMD 192G 显存可试 batch_size 更大
-- AMD 遇 ROCm 算子报错 → config `fp16_run: false` 续训
+命令完全相同，`train_ms.py` 启动时自动识别后端并补齐缓存（无需手 export）：
+
+| 项 | 自动行为 |
+|---|---|
+| 后端 | `torch.version.hip` 自动判定 ROCm / CUDA，启动打印 `backend=` |
+| MIOpen 选解 | ROCm 自动 `MIOPEN_FIND_MODE=FAST`；首次运行自动为判别器反向跑一次 NORMAL 全量找解并写入 FindDb（之后 FAST 直接命中，全 fp16 不崩；构建失败自动退回 D fp32） |
+| MIOpen 缓存 | FindDb（`MIOPEN_USER_DB_PATH`）与编译 kernel（`MIOPEN_CACHE_DIR`）自动落到 `/mnt/workspace/.miopen*`，实例 8 小时释放后不丢，第二次开训不再冷编译 |
+| 谱图缓存 | 数据在 `/mnt/workspace`（NAS）时自动启用本地盘缓存（`/root/spec_cache`），每个谱图 NAS 只读一次 |
+| 显存 | AMD 192G 可把 `batch_size` 提到 128（step 时间约翻倍，samples/s 更高） |
+| 兜底 | 个别 ROCm 算子异常 → config `fp16_run: false` 续训；D 反向仍有问题可 `MTTS_D_FP32=1` |
+
+以上每一项都尊重用户显式 `export` 的值（不会覆盖手工配置）。
 
 ## 6. 导出
 

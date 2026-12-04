@@ -68,6 +68,10 @@ def _probe_d_backward(dev):
     except Exception as _e:  # noqa: BLE001
         print(f"[skip] 无法导入 models（{_e}），跳过判别器反向复现", flush=True)
         return
+    # D 的卷积问题由 batch × segment 决定；train_ms.py 自动预热时会传当前
+    # config 的值（MTTS_PROBE_BATCH / MTTS_PROBE_SEGMENT），保证 FindDb 命中。
+    _probe_batch = int(os.environ.get("MTTS_PROBE_BATCH", "128"))
+    _probe_seg = int(os.environ.get("MTTS_PROBE_SEGMENT", "8192"))
     _net_d = MultiPeriodDiscriminator(use_spectral_norm=False).to(dev)
     # 可选：载入真实 D 权重（随机权重不复现时用）：
     #   MTTS_PROBE_D_CKPT=/mnt/workspace/runs/aishell3_22050/D_195000.pth
@@ -90,8 +94,8 @@ def _probe_d_backward(dev):
                                  f"g={_m.groups} k={_m.kernel_size} "
                                  f"s={_m.stride}"))
 
-    x_real = torch.randn(128, 1, 8192, device=dev)          # y_seg：fp32
-    x_fake = torch.randn(128, 1, 8192, device=dev,          # y_hat：fp16
+    x_real = torch.randn(_probe_batch, 1, _probe_seg, device=dev)      # y_seg：fp32
+    x_fake = torch.randn(_probe_batch, 1, _probe_seg, device=dev,      # y_hat：fp16
                          dtype=torch.float16)
 
     for tag, use_fp16 in (("fp32", False), ("fp16", True)):

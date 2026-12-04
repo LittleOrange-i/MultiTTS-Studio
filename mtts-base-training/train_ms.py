@@ -32,6 +32,9 @@ import faulthandler
 import glob
 import logging
 import os
+import shutil
+import subprocess
+import sys
 import time
 
 # ── 日志静音：必须放在 import 训练模块之前 ──
@@ -56,8 +59,8 @@ faulthandler.enable(all_threads=True)
 # benchmark。默认模式下 ConvTranspose1d 首次调用实测 25s（MI300X/ROCm7.2），
 # decoder+判别器几十种 conv shape 累积会把第一个 batch 拖成十几分钟——
 # 这正是 AMD 上 "Epoch x: 0%" 长卡的主因（2026-12-03 探针实测）。
-# find 结果会落盘；想让重启续训也跳过搜索，建议启动前把缓存指到持久盘：
-#   export MIOPEN_USER_DB_PATH=/mnt/workspace/.miopen
+# 缓存目录（FindDb / 编译 kernel / 谱图）由下方 _setup_cache_env() 自动
+# 选到持久盘/本地盘，不需要再手动 export。
 os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
 # MIOPEN_LOG_LEVEL=1：只保留 ERROR。1.x/2.x 默认级别会把每种 conv 的
 # solver 回退警告（IsEnoughWorkspace，torch nightly 与 MIOpen 7.2 的
@@ -91,6 +94,63 @@ from text.symbols import symbols
 # ── 后端自动识别：NVIDIA(CUDA) / AMD(ROCm)，无需手工开关 ──
 # torch.version.hip 非 None 即 ROCm 构建；NVIDIA 构建下为 None。
 _IS_ROCM = getattr(torch.version, "hip", None) is not None
+
+
+def _ensure_writable_dir(path):
+    """创建目录并做一次写测试；不可写返回 False（自动缓存布局用）。"""
+    try:
+        os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, ".write_probe")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("")
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+
+def _setup_cache_env():
+    """自动缓存布局：只补未显式 export 的项，最终路径启动时打印。
+
+    - ROCm：MIOpen FindDb（MIOPEN_USER_DB_PATH）与编译后 kernel 缓存
+      （MIOPEN_CACHE_DIR）放 /mnt/workspace（DSW 持久盘，实例 8 小时
+      自动释放后不丢），第二次开训不再冷编译、也不会因 FAST 选错解崩溃；
+    - 数据在 /mnt/workspace（NAS）时，谱图缓存放实例本地盘
+      （/root/spec_cache 或 /tmp），NAS 每个文件只读一次。
+    用户显式 export 的值优先，不会被覆盖。
+    """
+    if _IS_ROCM:
+        base = ("/mnt/workspace" if os.path.isdir("/mnt/workspace")
+                else os.path.expanduser("~"))
+        for var, sub in (("MIOPEN_USER_DB_PATH", ".miopen"),
+                         ("MIOPEN_CACHE_DIR", ".miopen_cache")):
+            if not os.environ.get(var):
+                p = os.path.join(base, sub)
+                if _ensure_writable_dir(p):
+                    os.environ[var] = p
+        print("[env ] ROCm 缓存: " + " | ".join(
+            f"{k}={os.environ.get(k, '(默认)')}" for k in
+            ("MIOPEN_FIND_MODE", "MIOPEN_USER_DB_PATH", "MIOPEN_CACHE_DIR")),
+            flush=True)
+    if not os.environ.get("MTTS_SPEC_CACHE_DIR") and os.path.isdir("/mnt/workspace"):
+        for p in ("/root/spec_cache", "/tmp/mtts_spec_cache"):
+            if not _ensure_writable_dir(p):
+                continue
+            try:
+                free_gb = shutil.disk_usage(p).free / 2**30
+            except OSError:
+                free_gb = 0
+            # AISHELL-3 全量谱图缓存约 25G；本地盘不够就宁可慢，别把盘写满
+            if free_gb < 30:
+                print(f"[env ] 谱图缓存跳过：{p} 仅剩 {free_gb:.0f}G（需 ≥30G）",
+                      flush=True)
+                continue
+            os.environ["MTTS_SPEC_CACHE_DIR"] = p
+            print(f"[env ] 谱图缓存: {p}（本地盘，NAS 只读一次）", flush=True)
+            break
+
+
+_setup_cache_env()
 
 # cudnn.benchmark：NVIDIA 下让 cuDNN 对每种 conv shape 现场测速选最快算法
 # （首次几秒，之后走缓存）。ROCm 下等价开关是 MIOpen 的 exhaustive 算法
@@ -241,6 +301,76 @@ def _startup_sanity_check(rank):
 _dur_fail_streak = 0
 
 
+def _ensure_d_probe(hps):
+    """ROCm：确保判别器 fp16 反向的 solver 已进 FindDb；缺了就自动补一次。
+
+    2026-12-04 实测：D 的 fp16 卷积反向（分组 Conv1d / 窄宽 Conv2d）在
+    MIOPEN_FIND_MODE=FAST 的 immediate 回退下可能选到会 SIGSEGV 的解；
+    而 D 的输入 shape 是固定的（batch_size + segment_size 来自 config），
+    用 NORMAL 全量找解一次并持久化到 MIOPEN_USER_DB_PATH 后，训练用 FAST
+    即可直接命中、全 fp16 不崩。
+    只在新机器/新缓存（目录为空）时跑一次；构建失败会自动退回 D fp32，
+    不需要手工加 MTTS_D_FP32=1。想重试构建：删掉 .miopen 目录即可。
+    """
+    global _D_FP32
+    if not _IS_ROCM or _D_FP32 or not getattr(hps.train, "fp16_run", True):
+        return
+    db_dir = os.environ.get("MIOPEN_USER_DB_PATH", "")
+    if not db_dir:
+        return
+    batch = int(getattr(hps.train, "batch_size", 128))
+    seg = int(getattr(hps.train, "segment_size", 8192))
+    ok = os.path.join(db_dir, f".d_probe_ok_b{batch}_s{seg}")
+    bad = os.path.join(db_dir, f".d_probe_failed_b{batch}_s{seg}")
+    if os.path.exists(bad):
+        os.environ["MTTS_D_FP32"] = "1"
+        _D_FP32 = True
+        print("[setup] D 的 FindDb 之前构建失败过 → 本次自动用 D fp32", flush=True)
+        return
+    if os.path.exists(ok):
+        return
+    # 目录里已有 FindDb（例如手工跑过 probe）→ 直接沿用并打标记
+    try:
+        if any(os.scandir(db_dir)):
+            open(ok, "w", encoding="utf-8").close()
+            print("[setup] 检测到已有 MIOpen FindDb，跳过 D 预热", flush=True)
+            return
+    except OSError:
+        pass
+
+    print("[setup] AMD 首次运行：自动构建判别器反向的 MIOpen FindDb"
+          "（NORMAL 全量找解，仅一次，约几分钟）", flush=True)
+    here = os.path.dirname(os.path.abspath(__file__))
+    env = dict(os.environ)
+    env.update({
+        "MIOPEN_FIND_MODE": "NORMAL",
+        "MTTS_PROBE_ONLY_D": "1",
+        "MTTS_PROBE_BATCH": str(batch),
+        "MTTS_PROBE_SEGMENT": str(seg),
+    })
+    try:
+        rc = subprocess.run(
+            [sys.executable, os.path.join(here, "probe_amd_perf.py")],
+            cwd=here, env=env).returncode
+    except OSError as e:  # noqa: BLE001
+        rc = -1
+        print(f"[setup] 无法启动 probe：{e}", flush=True)
+    if rc == 0:
+        try:
+            open(ok, "w", encoding="utf-8").close()
+        except OSError:
+            pass
+        print("[setup] D FindDb 已就绪，训练使用 FAST + 全 fp16", flush=True)
+    else:
+        try:
+            open(bad, "w", encoding="utf-8").close()
+        except OSError:
+            pass
+        os.environ["MTTS_D_FP32"] = "1"
+        _D_FP32 = True
+        print("[setup] D FindDb 构建失败 → 本次自动改用 D fp32，训练继续", flush=True)
+
+
 def main():
     assert torch.cuda.is_available(), (
         "未检测到可用 GPU。AMD/ROCm 环境请检查是否选了 AMD GPU 实例（"
@@ -248,9 +378,11 @@ def main():
     n_gpus = torch.cuda.device_count()
     print(f"[gpu] {torch.cuda.get_device_name(0)} x {n_gpus}")
     print(f"[torch] {torch.__version__} | hip={getattr(torch.version, 'hip', None)} | "
-          f"MIOPEN_FIND_MODE={os.environ.get('MIOPEN_FIND_MODE', '(默认)')} | "
+          f"backend={'ROCm' if _IS_ROCM else 'CUDA'} | "
+          f"find_mode={os.environ.get('MIOPEN_FIND_MODE', '(默认)')} | "
           f"MTTS_TRACE_STEP={os.environ.get('MTTS_TRACE_STEP', '0')}")
     hps = utils.get_hparams()
+    _ensure_d_probe(hps)
     if n_gpus > 1:
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = "80000"
@@ -346,12 +478,11 @@ def run(rank, n_gpus, hps):
     # 必须放在 load_checkpoint 之后（compile 前加载，key 才不带 _orig_mod
     # 前缀；保存/加载时 utils 会剥离该前缀，两种历史 checkpoint 都兼容）。
     if rank == 0 and _IS_ROCM:
-        logger.info(f"检测到 AMD/ROCm：MIOpen find_mode="
+        logger.info(f"AMD/ROCm 自动配置：find_mode="
                     f"{os.environ.get('MIOPEN_FIND_MODE', '(默认)')}，"
-                    f"torch.compile={'开' if _compile_enabled(hps) else '关'}，"
-                    f"D_fp32={'开' if _D_FP32 else '关'}"
-                    f"（D 的 fp16 反向崩溃时：fp16_run=true + export MTTS_D_FP32=1，"
-                    f"比全 fp32 快；其它原生崩溃：export MTTS_TRACE_STEP=1 抓阶段）")
+                    f"D_fp32={'开' if _D_FP32 else '关'}，"
+                    f"FindDb={os.environ.get('MIOPEN_USER_DB_PATH', '(默认)')}，"
+                    f"kernel_cache={os.environ.get('MIOPEN_CACHE_DIR', '(默认)')}")
     if _compile_enabled(hps) and not use_ddp and hasattr(torch, "compile"):
         try:
             import torch._dynamo as _dynamo
