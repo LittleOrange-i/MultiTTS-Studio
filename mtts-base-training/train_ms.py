@@ -28,6 +28,7 @@ G_*.pth 恢复（optimizer/scheduler 状态一并恢复），无需任何额外�
 - 每 eval_interval 步在 logs/<m>/sample_<step>.wav 落一份试听样
   （含说话人 sid，下载即可听，不必装 tensorboard）。
 """
+import faulthandler
 import glob
 import logging
 import os
@@ -42,6 +43,13 @@ for _noisy in ("numba", "numba.core", "librosa", "matplotlib", "filelock",
                "torch._dynamo", "torch._inductor"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 logging.getLogger().setLevel(logging.INFO)  # root 兜底（train.log 的 DEBUG 由 get_logger 自设）
+
+# ── 原生崩溃取证：ROCm 上的 SIGSEGV 不走 Python 异常链 ──
+# 不注册信号处理器时进程只会打印一行 "Segmentation fault"，崩在哪个算子、
+# 哪个 Python 调用点完全不可见（2026-12-04 AMD 首个训练 step 段错误实况）。
+# faulthandler 在信号发生时立即打印所有线程的 Python 栈，栈顶就是崩溃点；
+# 开销仅为安装信号处理器，常开无影响。
+faulthandler.enable(all_threads=True)
 
 # ── AMD/ROCm 启动优化（NVIDIA 环境完全无影响：根本没加载 MIOpen）──
 # MIOPEN_FIND_MODE=FAST：卷积选算法只走内置启发式/缓存库，不做现场全量
@@ -98,6 +106,32 @@ if not _IS_ROCM:
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 global_step = 0
+
+# ── 段错误逐段定位（默认关闭，export MTTS_TRACE_STEP=1 开启）──
+# ROCm 原生崩溃只会让进程直接消失，日志停在 "Epoch x: 0%"。开启后每个阶段
+# 结束都 synchronize 并打印 [trace]，崩溃时最后一行就是命中的阶段/子模块；
+# 同时 synchronize 会把异步的 HIP 错误归位到真正出错的调用点。
+_TRACE_STEP = os.environ.get("MTTS_TRACE_STEP", "0") == "1"
+
+
+def _trace(tag):
+    if _TRACE_STEP:
+        torch.cuda.synchronize()
+        print(f"[trace] {tag}", flush=True)
+
+
+def _install_forward_trace(model, tag, max_depth=2):
+    """给一、二级子模块挂 forward 完成钩子（仅 MTTS_TRACE_STEP=1 时调用）。"""
+    for name, child in model.named_modules():
+        if not name or name.count(".") >= max_depth:
+            continue
+
+        def _hook(module, inputs, output, _n=f"{tag}.{name}"):
+            torch.cuda.synchronize()
+            print(f"[trace] fwd done {_n}", flush=True)
+
+        child.register_forward_hook(_hook)
+
 
 # ── AMP 兼容层：torch≥2.3 用 torch.amp 新签名，旧版回退 torch.cuda.amp ──
 try:
@@ -205,6 +239,9 @@ def main():
         "ROCm 下 torch.cuda.is_available() 同样应为 True）；CPU 实例不能训练。")
     n_gpus = torch.cuda.device_count()
     print(f"[gpu] {torch.cuda.get_device_name(0)} x {n_gpus}")
+    print(f"[torch] {torch.__version__} | hip={getattr(torch.version, 'hip', None)} | "
+          f"MIOPEN_FIND_MODE={os.environ.get('MIOPEN_FIND_MODE', '(默认)')} | "
+          f"MTTS_TRACE_STEP={os.environ.get('MTTS_TRACE_STEP', '0')}")
     hps = utils.get_hparams()
     if n_gpus > 1:
         os.environ["MASTER_ADDR"] = "localhost"
@@ -301,8 +338,11 @@ def run(rank, n_gpus, hps):
     # 必须放在 load_checkpoint 之后（compile 前加载，key 才不带 _orig_mod
     # 前缀；保存/加载时 utils 会剥离该前缀，两种历史 checkpoint 都兼容）。
     if rank == 0 and _IS_ROCM:
-        logger.info("检测到 AMD/ROCm：已自动关闭 MIOpen benchmark 与 torch.compile"
-                    "（NVIDIA 路径行为不变；如需试验编译：export MTTS_COMPILE=1）")
+        logger.info(f"检测到 AMD/ROCm：MIOpen find_mode="
+                    f"{os.environ.get('MIOPEN_FIND_MODE', '(默认)')}，"
+                    f"torch.compile={'开' if _compile_enabled(hps) else '关'}"
+                    f"（如遇原生崩溃/SIGSEGV：export MTTS_TRACE_STEP=1 抓最后阶段；"
+                    f"再试 MIOPEN_FIND_MODE=NORMAL 与 TORCH_BLAS_PREFER_HIPBLASLT=0）")
     if _compile_enabled(hps) and not use_ddp and hasattr(torch, "compile"):
         try:
             import torch._dynamo as _dynamo
@@ -315,6 +355,13 @@ def run(rank, n_gpus, hps):
                         "config train.use_compile=false 或 export MTTS_COMPILE=0")
         except Exception as _e:  # noqa: BLE001
             logger.info(f"torch.compile 不可用（{_e}），继续 eager 训练")
+
+    # ── 段错误定位：挂子模块 forward 钩子（仅 MTTS_TRACE_STEP=1）──
+    if _TRACE_STEP:
+        _install_forward_trace(_unwrap(net_g), "G")
+        _install_forward_trace(_unwrap(net_d), "D")
+        if rank == 0:
+            print("[trace] 已启用逐段追踪（MTTS_TRACE_STEP=1）", flush=True)
 
     scheduler_g = torch.optim.lr_scheduler.ExponentialLR(
         optim_g, gamma=hps.train.lr_decay, last_epoch=epoch_str - 2)
@@ -368,11 +415,14 @@ def train_and_evaluate(rank, epoch, hps, nets, optims, schedulers, scaler,
         y = y.cuda(rank, non_blocking=True)
         y_lengths = y_lengths.cuda(rank, non_blocking=True)
         speakers = speakers.cuda(rank, non_blocking=True)
+        _trace(f"batch {batch_idx} H2D 完成 x={tuple(x.shape)} "
+               f"spec={tuple(spec.shape)} y={tuple(y.shape)}")
 
         with _autocast(enabled=hps.train.fp16_run):
             y_hat, l_length, attn, ids_slice, x_mask, y_mask, \
                 (z, z_p, m_p, logs_p, m_q, logs_q) = net_g(
                     x, x_lengths, spec, spec_lengths, sid=speakers)
+            _trace("net_g forward + monotonic_align 完成")
             mel = spec_to_mel_torch(
                 spec, hps.data.filter_length, hps.data.n_mel_channels,
                 hps.data.sampling_rate, hps.data.mel_fmin, hps.data.mel_fmax)
@@ -384,22 +434,28 @@ def train_and_evaluate(rank, epoch, hps, nets, optims, schedulers, scaler,
                 hps.data.mel_fmin, hps.data.mel_fmax)
             y_seg = commons.slice_segments(
                 y, ids_slice * hps.data.hop_length, hps.train.segment_size)
+            _trace("mel(stft) 与切片完成")
 
             # ── 判别器 ──
             y_d_hat_r, y_d_hat_g, _, _ = net_d(y_seg, y_hat.detach())
+            _trace("net_d 判别器 forward 完成（真实/生成）")
             with _autocast(enabled=False):
                 loss_disc, losses_disc_r, losses_disc_g = discriminator_loss(
                     y_d_hat_r, y_d_hat_g)
                 loss_disc_all = loss_disc
         optim_d.zero_grad(set_to_none=True)
         scaler.scale(loss_disc_all).backward()
+        _trace("判别器 backward 完成")
         scaler.unscale_(optim_d)
         grad_norm_d = commons.clip_grad_value_(net_d.parameters(), None)
+        _trace("判别器 unscale + 梯度范数完成")
         scaler.step(optim_d)
+        _trace("判别器 optimizer.step 完成")
 
         with _autocast(enabled=hps.train.fp16_run):
             # ── 生成器 ──
             y_d_hat_r, y_d_hat_g, fmap_r, fmap_g = net_d(y_seg, y_hat)
+            _trace("net_d 第二遍 forward（生成器路径）完成")
             with _autocast(enabled=False):
                 loss_dur = torch.sum(l_length.float())
                 loss_mel = F.l1_loss(y_mel, y_hat_mel) * hps.train.c_mel
@@ -407,12 +463,16 @@ def train_and_evaluate(rank, epoch, hps, nets, optims, schedulers, scaler,
                 loss_fm = feature_loss(fmap_r, fmap_g)
                 loss_gen, losses_gen = generator_loss(y_d_hat_g)
                 loss_gen_all = loss_gen + loss_fm + loss_mel + loss_dur + loss_kl
+            _trace("生成器各项 loss 计算完成")
         optim_g.zero_grad(set_to_none=True)
         scaler.scale(loss_gen_all).backward()
+        _trace("生成器 backward 完成")
         scaler.unscale_(optim_g)
         grad_norm_g = commons.clip_grad_value_(net_g.parameters(), None)
+        _trace("生成器 unscale + 梯度范数完成")
         scaler.step(optim_g)
         scaler.update()
+        _trace("生成器 optimizer.step 完成")
 
         # tqdm 进度条：每 50 步才取一次 .item()（每步取会强制 GPU 同步等待，
         # 实测可拖慢训练 ~15%——v7 教训）；普通步只推进度条本身（零开销）

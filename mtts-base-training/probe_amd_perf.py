@@ -14,7 +14,21 @@ shape 构造数据，每项先打印 [run] 再计时——若某项彻底卡死�
 - stft * backward 卡住/数分钟 → rocFFT（mel 反向）
 - convT/conv * backward 卡住  → MIOpen（卷积反向，fp16 常见）
 - 全部秒级完成               → 卡点不在这些算子，回训练看 py-spy --native
+
+2026-12-04 增补（faulthandler 已定位到判别器反向）：
+训练崩在 `train_ms.py:447 scaler.scale(loss_disc_all).backward()`，即
+MultiPeriodDiscriminator 的反向（MIOpen 卷积反向）。本脚本第 0 节用与训练
+相同的输入组合（y_seg fp32 / y_hat fp16）跑完整判别器 forward+backward，
+并给每层卷积挂 backward 钩子：最后一行 [trace] 之后崩掉的就是那层。
+先 fp32 再 fp16——fp32 全过、fp16 崩 → 改 config `fp16_run: false` 即可续训。
+其余节补测模型真实用到、但基础探针没覆盖的形状：深度可分离（groups=channels，
+dilation=9）、分组 Conv1d（判别器 S）、Conv2d（判别器 P）、decoder 真实 T=32
+的 ConvTranspose1d、batched matmul（neg_cent/attention/mel）。
+这些形状在 MIOpen / hipBLASLt 里走不同 solver，任何一项崩掉即锁定问题库：
+- 崩在本文件某个 [run ] 之后 → 该行就是罪魁（配合 MIOPEN_LOG_LEVEL=3 看解）
+- 全过 → 用 train_ms.py 的 MTTS_TRACE_STEP=1 在真实数据上定位
 """
+import os
 import time
 
 import torch
@@ -37,8 +51,65 @@ def run(name, fn, n=5):
 
 def main():
     print(f"torch {torch.__version__} | hip {torch.version.hip} | "
-          f"{torch.cuda.get_device_name(0)}", flush=True)
+          f"{torch.cuda.get_device_name(0)} | "
+          f"MIOPEN_FIND_MODE={os.environ.get('MIOPEN_FIND_MODE', '(默认)')}",
+          flush=True)
     dev = "cuda"
+
+    # ── 0) 已定位崩溃点复现：MultiPeriodDiscriminator backward ──
+    # 2026-12-04 训练日志（faulthandler）：主线程死在 train_ms.py:447
+    #   scaler.scale(loss_disc_all).backward()
+    # → 判别器反向。D = DiscriminatorS（分组 Conv1d groups=4~256）+ 5 个
+    # DiscriminatorP（Conv2d k(5,1) s(3,1)，宽只有 2~11），反向全是 MIOpen
+    # 卷积反向。这里用与训练相同的输入组合（y_seg fp32 / y_hat fp16）复现，
+    # 并给每层卷积挂 backward 钩子：
+    # - 最后一行 [trace] 之后崩溃 → 就是那层的反向；
+    # - 先 fp32 后 fp16：若 fp32 全过、fp16 崩 → config fp16_run=false 可续训。
+    try:
+        from models import MultiPeriodDiscriminator
+    except Exception as _e:  # noqa: BLE001
+        print(f"[skip] 无法导入 models（{_e}），跳过判别器反向复现", flush=True)
+    else:
+        _net_d = MultiPeriodDiscriminator(use_spectral_norm=False).to(dev)
+        # 可选：载入真实 D 权重（随机权重不复现时用）：
+        #   MTTS_PROBE_D_CKPT=/mnt/workspace/runs/aishell3_22050/D_195000.pth
+        _ckpt = os.environ.get("MTTS_PROBE_D_CKPT", "")
+        if _ckpt:
+            _net_d.load_state_dict(torch.load(_ckpt, map_location="cpu")["model"])
+            print(f"[load] 已载入真实 D 权重：{_ckpt}", flush=True)
+
+        def _mk_bwd_hook(tag):
+            def _hook(module, grad_in, grad_out):
+                torch.cuda.synchronize()
+                print(f"[trace] bwd done {tag}", flush=True)
+            return _hook
+
+        for _i, _d in enumerate(_net_d.discriminators):
+            for _n, _m in _d.named_modules():
+                if isinstance(_m, (torch.nn.Conv1d, torch.nn.Conv2d)):
+                    _m.register_full_backward_hook(
+                        _mk_bwd_hook(f"D{_i}.{_n} {type(_m).__name__} "
+                                     f"g={_m.groups} k={_m.kernel_size} "
+                                     f"s={_m.stride}"))
+
+        x_real = torch.randn(128, 1, 8192, device=dev)          # y_seg：fp32
+        x_fake = torch.randn(128, 1, 8192, device=dev,          # y_hat：fp16
+                             dtype=torch.float16)
+
+        for tag, use_fp16 in (("fp32", False), ("fp16", True)):
+            print(f"[run ] Discriminator 全层 forward+backward（{tag}）", flush=True)
+            for _i, _d in enumerate(_net_d.discriminators):
+                xr = x_real
+                xg = x_fake if use_fp16 else x_fake.float()
+                with torch.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
+                    yr, _ = _d(xr)
+                    yg, _ = _d(xg)
+                loss = yr.float().square().mean() + yg.float().square().mean()
+                loss.backward()
+                torch.cuda.synchronize()
+                print(f"[ok  ] Discriminator[{_i}] {tag} backward 通过", flush=True)
+                del yr, yg, loss
+        del _net_d
 
     # ── 1) mel 链路：torch.stft 前向/反向（真实训练 batch=128，1.5s 音频）──
     n_fft, hop, win, b = 1024, 256, 1024, 128
@@ -89,8 +160,106 @@ def main():
     run("conv1d fp32 backward",
         lambda: q32.backward(torch.ones_like(q32), retain_graph=True))
 
-    print("[all ] 探针全部通过，卡点不在上述算子；回到训练进程看 "
-          "py-spy dump --native --pid <PID>", flush=True)
+    # ── 4) 模型真实用到但上面没覆盖的卷积形状（2026-12-04 段错误专项）──
+    # 4a. 深度可分离 Conv1d：DDSConv（duration predictor），dilation=9
+    dw = torch.nn.Conv1d(192, 192, 3, groups=192, dilation=9, padding=9).to(dev).half()
+    x_dw = torch.randn(128, 192, 190, device=dev, dtype=torch.float16,
+                       requires_grad=True)
+    run("depthwise conv1d fp16 forward (g=192 d=9)", lambda: dw(x_dw))
+    o_dw = dw(x_dw)
+    run("depthwise conv1d fp16 backward",
+        lambda: o_dw.backward(torch.ones_like(o_dw), retain_graph=True))
+
+    # 4b. 分组 Conv1d：DiscriminatorS 第 2 层（groups=4, k41 s4）
+    grp = torch.nn.Conv1d(16, 64, 41, stride=4, groups=4, padding=20).to(dev).half()
+    x_grp = torch.randn(128, 16, 8192, device=dev, dtype=torch.float16,
+                        requires_grad=True)
+    run("grouped conv1d fp16 forward (g=4 k41 s4)", lambda: grp(x_grp))
+    o_grp = grp(x_grp)
+    run("grouped conv1d fp16 backward",
+        lambda: o_grp.backward(torch.ones_like(o_grp), retain_graph=True))
+
+    # 4c. 判别器 P 的 Conv2d：period=2 → [b,1,4096,2]，kernel (5,1) stride (3,1)
+    c2d = torch.nn.Conv2d(1, 32, (5, 1), (3, 1), padding=(2, 0)).to(dev).half()
+    x2d = torch.randn(128, 1, 4096, 2, device=dev, dtype=torch.float16,
+                      requires_grad=True)
+    run("discriminator conv2d fp16 forward", lambda: c2d(x2d))
+    o2d = c2d(x2d)
+    run("discriminator conv2d fp16 backward",
+        lambda: o2d.backward(torch.ones_like(o2d), retain_graph=True))
+
+    # 4d. decoder 其余三层 ConvTranspose1d（第 1 层上面已测）
+    for name, (ci, co, k, s, p, t_in) in {
+        "up1 256->128 k16 s8": (256, 128, 16, 8, 4, 256),
+        "up2 128->64 k4 s2": (128, 64, 4, 2, 1, 2048),
+        "up3 64->32 k4 s2": (64, 32, 4, 2, 1, 4096),
+    }.items():
+        ct = torch.nn.ConvTranspose1d(ci, co, k, s, p).to(dev).half()
+        xi = torch.randn(128, ci, t_in, device=dev, dtype=torch.float16,
+                         requires_grad=True)
+        run(f"convT fp16 forward ({name})", lambda m=ct, x=xi: m(x))
+        oi = ct(xi)
+        run(f"convT fp16 backward ({name})",
+            lambda o=oi: o.backward(torch.ones_like(o), retain_graph=True))
+
+    # 4e. decoder 首层：真实训练里 z_slice 只有 32 帧（上面 4) 用的是 256 帧，
+    # 是**不同**的卷积问题，MIOpen 会选不同的解——必须单独测。
+    pre = torch.nn.Conv1d(192, 512, 7, padding=3).to(dev).half()
+    x_pre = torch.randn(128, 192, 32, device=dev, dtype=torch.float16,
+                        requires_grad=True)
+    run("decoder conv_pre fp16 forward (T=32)", lambda: pre(x_pre))
+    o_pre = pre(x_pre)
+    run("decoder conv_pre fp16 backward",
+        lambda: o_pre.backward(torch.ones_like(o_pre), retain_graph=True))
+
+    ct0 = torch.nn.ConvTranspose1d(512, 256, 16, 8, 4).to(dev).half()
+    x0 = torch.randn(128, 512, 32, device=dev, dtype=torch.float16,
+                     requires_grad=True)
+    run("decoder up0 convT fp16 forward (T=32)", lambda: ct0(x0))
+    o0 = ct0(x0)
+    run("decoder up0 convT fp16 backward",
+        lambda: o0.backward(torch.ones_like(o0), retain_graph=True))
+
+    # 4f. posterior encoder 首层 1x1 Conv1d：[b,513,T] → [b,192,T]
+    p1 = torch.nn.Conv1d(513, 192, 1).to(dev).half()
+    x_p1 = torch.randn(128, 513, 800, device=dev, dtype=torch.float16,
+                       requires_grad=True)
+    run("posterior conv1x1 fp16 forward (513->192)", lambda: p1(x_p1))
+    o_p1 = p1(x_p1)
+    run("posterior conv1x1 fp16 backward",
+        lambda: o_p1.backward(torch.ones_like(o_p1), retain_graph=True))
+
+    # ── 5) batched matmul：neg_cent / attention / mel ──
+    # 5a. neg_cent2/3：[b,t_y,d] x [b,d,t_x]
+    bm1 = torch.randn(128, 800, 192, device=dev, dtype=torch.float16,
+                      requires_grad=True)
+    bm2 = torch.randn(128, 192, 100, device=dev, dtype=torch.float16)
+    run("bmm fp16 forward [128,800,192]x[128,192,100]",
+        lambda: torch.matmul(bm1, bm2))
+    bo1 = torch.matmul(bm1, bm2)
+    run("bmm fp16 backward", lambda: bo1.backward(torch.ones_like(bo1),
+                                                  retain_graph=True))
+
+    # 5b. attention：[b,n_h,t,k] x [b,n_h,k,t]（n_heads=2, head=96）
+    aq = torch.randn(128, 2, 190, 96, device=dev, dtype=torch.float16,
+                     requires_grad=True)
+    ak = torch.randn(128, 2, 96, 190, device=dev, dtype=torch.float16)
+    run("attention matmul fp16 forward", lambda: torch.matmul(aq, ak))
+    ao = torch.matmul(aq, ak)
+    run("attention matmul fp16 backward",
+        lambda: ao.backward(torch.ones_like(ao), retain_graph=True))
+
+    # 5c. mel 滤波器组广播乘：[80,513] x [b,513,t]
+    mm1 = torch.randn(80, 513, device=dev, dtype=torch.float16)
+    mm2 = torch.randn(128, 513, 800, device=dev, dtype=torch.float16,
+                      requires_grad=True)
+    run("mel matmul fp16 forward", lambda: torch.matmul(mm1, mm2))
+    mmo = torch.matmul(mm1, mm2)
+    run("mel matmul fp16 backward",
+        lambda: mmo.backward(torch.ones_like(mmo), retain_graph=True))
+
+    print("[all ] 探针全部通过，卡点不在上述算子；用 train_ms.py 的 "
+          "MTTS_TRACE_STEP=1 在真实数据上定位", flush=True)
 
 
 if __name__ == "__main__":
