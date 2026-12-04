@@ -209,6 +209,6 @@ python export_base_onnx.py \
 | `SR doesn't match` | 重跑 `prep_aishell3.py --sr 22050` |
 | DataLoader worker 报错 | config 加 `"num_workers": 4` |
 | AMD 算子报错 | `fp16_run: false` 续训 |
-| **AMD 上原生崩溃 `Segmentation fault`（无 Python 栈）** | 先 `export MTTS_TRACE_STEP=1 MIOPEN_LOG_LEVEL=3` 复现，最后一行 `[trace]` 即崩溃阶段（faulthandler 会打印 Python 栈）；再逐项对照：`TORCH_BLAS_PREFER_HIPBLASLT=0`（批矩阵乘）、`MIOPEN_FIND_MODE=NORMAL` + `MIOPEN_USER_DB_PATH=/mnt/workspace/.miopen`（卷积解选择，首 batch 会慢一次）、`fp16_run: false`（ROCm 半精度算子）。核心转储定位：`ulimit -c unlimited` 重跑后 `gdb -batch -ex "thread apply all bt" $(which python) core` |
+| **AMD 上原生崩溃 `Segmentation fault`（无 Python 栈）** | 先 `export MTTS_TRACE_STEP=1 MIOPEN_LOG_LEVEL=3` 复现，最后一行 `[trace]` 即崩溃阶段（faulthandler 会打印 Python 栈）；再逐项对照：`TORCH_BLAS_PREFER_HIPBLASLT=0`（批矩阵乘）、`MIOPEN_FIND_MODE=NORMAL` + `MIOPEN_USER_DB_PATH=/mnt/workspace/.miopen`（卷积解选择，首 batch 会慢一次）、`fp16_run: false`（ROCm 半精度算子）。若已定位到**判别器反向**：`fp16_run: true` + `export MTTS_D_FP32=1`（只 D 走 fp32，保住 G 的 fp16 速度，比全 fp32 快约一倍）。核心转储定位：`ulimit -c unlimited` 重跑后 `gdb -batch -ex "thread apply all bt" $(which python) core` |
 | 磁盘写满 | `rm -rf /mnt/workspace/AISHELL-3`（zip+解压共 ~44G，只删 zip 不够）；缓存已默认 fp16（~25G）；`df -h /mnt/workspace` 排查大头 |
 | `emb_g 行数 ≠ n_speakers` | 用 `logs/<m>/config.json` 导出 |

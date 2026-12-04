@@ -17,10 +17,14 @@ shape 构造数据，每项先打印 [run] 再计时——若某项彻底卡死�
 
 2026-12-04 增补（faulthandler 已定位到判别器反向）：
 训练崩在 `train_ms.py:447 scaler.scale(loss_disc_all).backward()`，即
-MultiPeriodDiscriminator 的反向（MIOpen 卷积反向）。本脚本第 0 节用与训练
-相同的输入组合（y_seg fp32 / y_hat fp16）跑完整判别器 forward+backward，
+MultiPeriodDiscriminator 的反向（MIOpen 卷积反向）。本脚本第 6 节（最后）用
+与训练相同的输入组合（y_seg fp32 / y_hat fp16）跑完整判别器 forward+backward，
 并给每层卷积挂 backward 钩子：最后一行 [trace] 之后崩掉的就是那层。
-先 fp32 再 fp16——fp32 全过、fp16 崩 → 改 config `fp16_run: false` 即可续训。
+D 的输入永远固定 [128,1,8192]，所以这一段还能顺便给 D 建 MIOpen FindDb：
+    MIOPEN_FIND_MODE=NORMAL MIOPEN_USER_DB_PATH=/mnt/workspace/.miopen \
+    MTTS_PROBE_ONLY_D=1 python probe_amd_perf.py
+建好后训练用 FAST + 同一 DB，D 的 fp16 反向直接命中验证过的解，既不崩
+又保持全 fp16 速度。若 NORMAL 下 fp16 仍崩，则用 MTTS_D_FP32=1（只 D fp32）。
 其余节补测模型真实用到、但基础探针没覆盖的形状：深度可分离（groups=channels，
 dilation=9）、分组 Conv1d（判别器 S）、Conv2d（判别器 P）、decoder 真实 T=32
 的 ConvTranspose1d、batched matmul（neg_cent/attention/mel）。
@@ -49,6 +53,63 @@ def run(name, fn, n=5):
         print(f"    #{i + 1}: {time.time() - t0:.3f}s", flush=True)
 
 
+def _probe_d_backward(dev):
+    """真实判别器全层 forward+backward（fp32 先、fp16 后），每层卷积挂钩子。
+
+    2026-12-04：训练 faulthandler 定位到 train_ms.py:447（D 反向）。D 的输入
+    永远是固定 [128,1,8192]，卷积问题与数据无关，所以这一段也用来在 NORMAL
+    模式下给 D 的 fp16 反向建 MIOpen FindDb（建到持久盘，之后 FAST 直接命中）：
+        MIOPEN_FIND_MODE=NORMAL MIOPEN_USER_DB_PATH=/mnt/workspace/.miopen \
+        MTTS_PROBE_ONLY_D=1 python probe_amd_perf.py
+    建好后训练用 FAST + 同一 DB，即可全 fp16 而不崩、且速度接近全量找解。
+    """
+    try:
+        from models import MultiPeriodDiscriminator
+    except Exception as _e:  # noqa: BLE001
+        print(f"[skip] 无法导入 models（{_e}），跳过判别器反向复现", flush=True)
+        return
+    _net_d = MultiPeriodDiscriminator(use_spectral_norm=False).to(dev)
+    # 可选：载入真实 D 权重（随机权重不复现时用）：
+    #   MTTS_PROBE_D_CKPT=/mnt/workspace/runs/aishell3_22050/D_195000.pth
+    _ckpt = os.environ.get("MTTS_PROBE_D_CKPT", "")
+    if _ckpt:
+        _net_d.load_state_dict(torch.load(_ckpt, map_location="cpu")["model"])
+        print(f"[load] 已载入真实 D 权重：{_ckpt}", flush=True)
+
+    def _mk_bwd_hook(tag):
+        def _hook(module, grad_in, grad_out):
+            torch.cuda.synchronize()
+            print(f"[trace] bwd done {tag}", flush=True)
+        return _hook
+
+    for _i, _d in enumerate(_net_d.discriminators):
+        for _n, _m in _d.named_modules():
+            if isinstance(_m, (torch.nn.Conv1d, torch.nn.Conv2d)):
+                _m.register_full_backward_hook(
+                    _mk_bwd_hook(f"D{_i}.{_n} {type(_m).__name__} "
+                                 f"g={_m.groups} k={_m.kernel_size} "
+                                 f"s={_m.stride}"))
+
+    x_real = torch.randn(128, 1, 8192, device=dev)          # y_seg：fp32
+    x_fake = torch.randn(128, 1, 8192, device=dev,          # y_hat：fp16
+                         dtype=torch.float16)
+
+    for tag, use_fp16 in (("fp32", False), ("fp16", True)):
+        print(f"[run ] Discriminator 全层 forward+backward（{tag}）", flush=True)
+        for _i, _d in enumerate(_net_d.discriminators):
+            xr = x_real
+            xg = x_fake if use_fp16 else x_fake.float()
+            with torch.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
+                yr, _ = _d(xr)
+                yg, _ = _d(xg)
+            loss = yr.float().square().mean() + yg.float().square().mean()
+            loss.backward()
+            torch.cuda.synchronize()
+            print(f"[ok  ] Discriminator[{_i}] {tag} backward 通过", flush=True)
+            del yr, yg, loss
+    del _net_d
+
+
 def main():
     print(f"torch {torch.__version__} | hip {torch.version.hip} | "
           f"{torch.cuda.get_device_name(0)} | "
@@ -56,60 +117,11 @@ def main():
           flush=True)
     dev = "cuda"
 
-    # ── 0) 已定位崩溃点复现：MultiPeriodDiscriminator backward ──
-    # 2026-12-04 训练日志（faulthandler）：主线程死在 train_ms.py:447
-    #   scaler.scale(loss_disc_all).backward()
-    # → 判别器反向。D = DiscriminatorS（分组 Conv1d groups=4~256）+ 5 个
-    # DiscriminatorP（Conv2d k(5,1) s(3,1)，宽只有 2~11），反向全是 MIOpen
-    # 卷积反向。这里用与训练相同的输入组合（y_seg fp32 / y_hat fp16）复现，
-    # 并给每层卷积挂 backward 钩子：
-    # - 最后一行 [trace] 之后崩溃 → 就是那层的反向；
-    # - 先 fp32 后 fp16：若 fp32 全过、fp16 崩 → config fp16_run=false 可续训。
-    try:
-        from models import MultiPeriodDiscriminator
-    except Exception as _e:  # noqa: BLE001
-        print(f"[skip] 无法导入 models（{_e}），跳过判别器反向复现", flush=True)
-    else:
-        _net_d = MultiPeriodDiscriminator(use_spectral_norm=False).to(dev)
-        # 可选：载入真实 D 权重（随机权重不复现时用）：
-        #   MTTS_PROBE_D_CKPT=/mnt/workspace/runs/aishell3_22050/D_195000.pth
-        _ckpt = os.environ.get("MTTS_PROBE_D_CKPT", "")
-        if _ckpt:
-            _net_d.load_state_dict(torch.load(_ckpt, map_location="cpu")["model"])
-            print(f"[load] 已载入真实 D 权重：{_ckpt}", flush=True)
-
-        def _mk_bwd_hook(tag):
-            def _hook(module, grad_in, grad_out):
-                torch.cuda.synchronize()
-                print(f"[trace] bwd done {tag}", flush=True)
-            return _hook
-
-        for _i, _d in enumerate(_net_d.discriminators):
-            for _n, _m in _d.named_modules():
-                if isinstance(_m, (torch.nn.Conv1d, torch.nn.Conv2d)):
-                    _m.register_full_backward_hook(
-                        _mk_bwd_hook(f"D{_i}.{_n} {type(_m).__name__} "
-                                     f"g={_m.groups} k={_m.kernel_size} "
-                                     f"s={_m.stride}"))
-
-        x_real = torch.randn(128, 1, 8192, device=dev)          # y_seg：fp32
-        x_fake = torch.randn(128, 1, 8192, device=dev,          # y_hat：fp16
-                             dtype=torch.float16)
-
-        for tag, use_fp16 in (("fp32", False), ("fp16", True)):
-            print(f"[run ] Discriminator 全层 forward+backward（{tag}）", flush=True)
-            for _i, _d in enumerate(_net_d.discriminators):
-                xr = x_real
-                xg = x_fake if use_fp16 else x_fake.float()
-                with torch.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
-                    yr, _ = _d(xr)
-                    yg, _ = _d(xg)
-                loss = yr.float().square().mean() + yg.float().square().mean()
-                loss.backward()
-                torch.cuda.synchronize()
-                print(f"[ok  ] Discriminator[{_i}] {tag} backward 通过", flush=True)
-                del yr, yg, loss
-        del _net_d
+    # MTTS_PROBE_ONLY_D=1：只跑判别器反向（建 D 的 MIOpen FindDb 时用，跳过
+    # 前面 G 的通用算子，省下全量找解时间）
+    if os.environ.get("MTTS_PROBE_ONLY_D", "0") == "1":
+        _probe_d_backward(dev)
+        return
 
     # ── 1) mel 链路：torch.stft 前向/反向（真实训练 batch=128，1.5s 音频）──
     n_fft, hop, win, b = 1024, 256, 1024, 128
@@ -258,8 +270,13 @@ def main():
     run("mel matmul fp16 backward",
         lambda: mmo.backward(torch.ones_like(mmo), retain_graph=True))
 
-    print("[all ] 探针全部通过，卡点不在上述算子；用 train_ms.py 的 "
-          "MTTS_TRACE_STEP=1 在真实数据上定位", flush=True)
+    # ── 6) 已定位崩溃点复现：MultiPeriodDiscriminator backward（放最后）──
+    # D 输入固定 [128,1,8192]，所以这一段也可以用来给 D 的 fp16 反向建
+    # MIOpen FindDb（见函数 docstring）：建好后训练 FAST 直接命中，全 fp16 不崩。
+    _probe_d_backward(dev)
+
+    print("[all ] 探针全部通过。若第 6 节 fp16 崩而 fp32 过：训练用 "
+          "fp16_run=true + export MTTS_D_FP32=1", flush=True)
 
 
 if __name__ == "__main__":

@@ -113,6 +113,14 @@ global_step = 0
 # 同时 synchronize 会把异步的 HIP 错误归位到真正出错的调用点。
 _TRACE_STEP = os.environ.get("MTTS_TRACE_STEP", "0") == "1"
 
+# ── 判别器单独走 fp32（export MTTS_D_FP32=1）──
+# 2026-12-04 AMD 实测：D 的 fp16 卷积反向（分组 Conv1d / 窄宽 Conv2d）在
+# ROCm 7.2 + MIOpen 下会 SIGSEGV；而 D 只占单步算力的小头，G（decoder/
+# encoder/flow）才是大头。fp16_run 全开时用本开关只把两个 net_d 调用切到
+# fp32：既绕开崩溃，又保住 G 的 fp16 速度（相比全 fp32 通常快 2 倍以上）。
+# 梯度经 y_hat.float() 正常回传到 fp16 的 G 图上，训练语义不变。
+_D_FP32 = os.environ.get("MTTS_D_FP32", "0") == "1"
+
 
 def _trace(tag):
     if _TRACE_STEP:
@@ -340,9 +348,10 @@ def run(rank, n_gpus, hps):
     if rank == 0 and _IS_ROCM:
         logger.info(f"检测到 AMD/ROCm：MIOpen find_mode="
                     f"{os.environ.get('MIOPEN_FIND_MODE', '(默认)')}，"
-                    f"torch.compile={'开' if _compile_enabled(hps) else '关'}"
-                    f"（如遇原生崩溃/SIGSEGV：export MTTS_TRACE_STEP=1 抓最后阶段；"
-                    f"再试 MIOPEN_FIND_MODE=NORMAL 与 TORCH_BLAS_PREFER_HIPBLASLT=0）")
+                    f"torch.compile={'开' if _compile_enabled(hps) else '关'}，"
+                    f"D_fp32={'开' if _D_FP32 else '关'}"
+                    f"（D 的 fp16 反向崩溃时：fp16_run=true + export MTTS_D_FP32=1，"
+                    f"比全 fp32 快；其它原生崩溃：export MTTS_TRACE_STEP=1 抓阶段）")
     if _compile_enabled(hps) and not use_ddp and hasattr(torch, "compile"):
         try:
             import torch._dynamo as _dynamo
@@ -437,7 +446,13 @@ def train_and_evaluate(rank, epoch, hps, nets, optims, schedulers, scaler,
             _trace("mel(stft) 与切片完成")
 
             # ── 判别器 ──
-            y_d_hat_r, y_d_hat_g, _, _ = net_d(y_seg, y_hat.detach())
+            if _D_FP32:
+                # 定点绕过 AMD fp16 卷积反向崩溃：D 整段 fp32，G 保持 fp16
+                with _autocast(enabled=False):
+                    y_d_hat_r, y_d_hat_g, _, _ = net_d(
+                        y_seg.float(), y_hat.detach().float())
+            else:
+                y_d_hat_r, y_d_hat_g, _, _ = net_d(y_seg, y_hat.detach())
             _trace("net_d 判别器 forward 完成（真实/生成）")
             with _autocast(enabled=False):
                 loss_disc, losses_disc_r, losses_disc_g = discriminator_loss(
@@ -454,7 +469,12 @@ def train_and_evaluate(rank, epoch, hps, nets, optims, schedulers, scaler,
 
         with _autocast(enabled=hps.train.fp16_run):
             # ── 生成器 ──
-            y_d_hat_r, y_d_hat_g, fmap_r, fmap_g = net_d(y_seg, y_hat)
+            if _D_FP32:
+                with _autocast(enabled=False):
+                    y_d_hat_r, y_d_hat_g, fmap_r, fmap_g = net_d(
+                        y_seg.float(), y_hat.float())
+            else:
+                y_d_hat_r, y_d_hat_g, fmap_r, fmap_g = net_d(y_seg, y_hat)
             _trace("net_d 第二遍 forward（生成器路径）完成")
             with _autocast(enabled=False):
                 loss_dur = torch.sum(l_length.float())
