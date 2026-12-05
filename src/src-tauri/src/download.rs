@@ -16,7 +16,7 @@
 
 use crate::assets::WEIGHTS_COMPLETE_MARKER;
 use crate::settings::{self, DownloadMirror};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;
@@ -131,6 +131,173 @@ fn resolve_repo(engine_id: &str, mirror: DownloadMirror) -> Result<&'static str,
 }
 
 // ============================================================
+// 辅助模型（推理代码按需加载，不在主权重仓库里）
+// ============================================================
+
+/// 某引擎推理时依赖的辅助模型：一个远端仓库里的一组文件，落到权重目录下的固定子目录。
+struct AuxRepo {
+    /// 人话名称（进度与报错用）
+    label: &'static str,
+    /// 魔搭社区仓库（未收录为 None）
+    modelscope: Option<&'static str>,
+    /// HuggingFace 仓库（hf-mirror 同构复用）
+    huggingface: Option<&'static str>,
+    /// 落盘子目录（相对引擎权重目录）
+    dest: &'static str,
+    /// 推理**实际加载**的文件：(仓库内路径, 发布时的字节数)。
+    /// 字节数只用于廉价判缺（元数据比对，不必整文件算哈希）；
+    /// 下载是否正确仍以镜像清单的大小/哈希校验为准。
+    files: &'static [(&'static str, u64)],
+}
+
+/// IndexTTS-2.5 构造 `IndexTTS2` 时加载的三个辅助模型，全部落在 `models/index-2.5/hf_cache/`。
+///
+/// ## 为什么要由应用来下（2026-12-05 用户实测）
+/// 官方 `infer_v2_5.py` 只判断目录/文件是否存在，缺了才在**合成进程里**调
+/// `ensure_models_available` 联网下载：整仓 `snapshot_download` 约 4.7GB
+/// （其中 `conformer_shaw.pt` 2.3GB 推理根本不引用），界面上只有一条停在
+/// 67% 的进度、没有任何说明 —— 用户看到的就是「试听卡住」而点取消。
+/// 更糟的是取消后目录已存在，下一次构造直接跳过下载、按 `local_files_only=True`
+/// 加载缺文件的目录而报错，**永远不会再自己补齐**。
+/// 这里只下推理真正加载的文件（约 2.8GB），走应用自己的下载器
+/// （分片并发 / 断点续传 / 哈希校验 / 取消），并入权重下载流程与合成前预检。
+///
+/// 魔搭仓库均为官方仓库的字节级副本（2026-12-05 核对：w2v-bert `model.safetensors`
+/// 与 BigVGAN `bigvgan_generator.pt` 的 SHA-256 两边一致）；BigVGAN 官方组织在
+/// 魔搭没有仓库，用 NVIDIA 社区号 `nv-community` 的镜像。
+const INDEX_AUX_REPOS: &[AuxRepo] = &[
+    AuxRepo {
+        label: "w2v-bert-2.0（语义特征提取）",
+        modelscope: Some("AI-ModelScope/w2v-bert-2.0"),
+        huggingface: Some("facebook/w2v-bert-2.0"),
+        dest: "hf_cache/w2v-bert-2.0",
+        files: &[
+            ("config.json", 1_874),
+            ("model.safetensors", 2_322_063_736),
+            ("preprocessor_config.json", 275),
+        ],
+    },
+    AuxRepo {
+        label: "CAMPPlus（说话人音色编码）",
+        modelscope: Some("iic/speech_campplus_sv_zh-cn_16k-common"),
+        huggingface: Some("funasr/campplus"),
+        dest: "hf_cache",
+        files: &[("campplus_cn_common.bin", 28_036_335)],
+    },
+    AuxRepo {
+        label: "BigVGAN（声码器）",
+        modelscope: Some("nv-community/bigvgan_v2_22khz_80band_256x"),
+        huggingface: Some("nvidia/bigvgan_v2_22khz_80band_256x"),
+        dest: "hf_cache/bigvgan",
+        files: &[
+            ("config.json", 1_405),
+            ("bigvgan_generator.pt", 449_228_171),
+        ],
+    },
+];
+
+/// 某引擎的辅助模型清单（没有辅助模型的引擎返回空表）
+fn aux_repos(engine_id: &str) -> &'static [AuxRepo] {
+    match engine_id {
+        "index" => INDEX_AUX_REPOS,
+        _ => &[],
+    }
+}
+
+/// 解析某辅助模型在当前镜像下的仓库；该镜像未收录时给出可读错误
+fn resolve_aux_repo(aux: &AuxRepo, mirror: DownloadMirror) -> Result<&'static str, String> {
+    let repo = match mirror {
+        DownloadMirror::Modelscope => aux.modelscope,
+        DownloadMirror::Huggingface | DownloadMirror::HfMirror => aux.huggingface,
+    };
+    repo.ok_or_else(|| {
+        format!(
+            "{} 在{}未收录，请在设置中切换下载镜像",
+            aux.label,
+            mirror_label(mirror)
+        )
+    })
+}
+
+/// 辅助模型的某个文件是否**已就位**：存在、是普通文件、且大小与发布时一致。
+///
+/// 比大小而不只看存在：手工拷贝/磁盘写满留下的截断文件若被当成有效缓存，
+/// 推理进程会在加载 safetensors 时才报错，且同样不会触发官方的补下载。
+fn aux_file_present(weights_dir: &Path, dest: &str, file: &str, expect_bytes: u64) -> bool {
+    match std::fs::metadata(weights_dir.join(dest).join(file)) {
+        Ok(meta) => meta.is_file() && meta.len() == expect_bytes,
+        Err(_) => false,
+    }
+}
+
+/// 列出缺失（不存在或大小不符）的辅助模型文件，形如 `w2v-bert-2.0/model.safetensors`。
+/// 空表 = 辅助模型齐备。只做本地元数据比对，不联网。
+pub fn aux_models_missing(engine_id: &str, weights_dir: &Path) -> Vec<String> {
+    aux_missing_in(aux_repos(engine_id), weights_dir)
+}
+
+/// 缺失的辅助模型文件合计多少字节（按发布大小估算，用于下载前的提示文案）
+pub fn aux_missing_bytes(engine_id: &str, weights_dir: &Path) -> u64 {
+    aux_repos(engine_id)
+        .iter()
+        .flat_map(|aux| aux.files.iter().map(move |f| (aux, f)))
+        .filter(|(aux, (file, bytes))| !aux_file_present(weights_dir, aux.dest, file, *bytes))
+        .map(|(_, (_, bytes))| *bytes)
+        .sum()
+}
+
+/// [`aux_models_missing`] 的表驱动版本（测试用小表，不必真写 GB 级文件）
+fn aux_missing_in(repos: &[AuxRepo], weights_dir: &Path) -> Vec<String> {
+    let mut missing = Vec::new();
+    for aux in repos {
+        // 展示名取落盘子目录的最后一级：`hf_cache/w2v-bert-2.0` → `w2v-bert-2.0`，
+        // 直接落在 `hf_cache` 根下的文件（CAMPPlus）则只显示文件名
+        let folder = aux.dest.rsplit('/').next().unwrap_or(aux.dest);
+        for (file, bytes) in aux.files {
+            if !aux_file_present(weights_dir, aux.dest, file, *bytes) {
+                if folder == "hf_cache" {
+                    missing.push((*file).to_string());
+                } else {
+                    missing.push(format!("{folder}/{file}"));
+                }
+            }
+        }
+    }
+    missing
+}
+
+/// 清掉 huggingface_hub 留下的下载半成品（`*.incomplete`）与锁文件（`*.lock`），
+/// 返回释放的字节数。
+///
+/// 来源：辅助模型齐备之前，官方推理代码曾在合成进程里用 `snapshot_download`
+/// 下载过一部分。应用自己的下载器不认这种断点格式，留着只会白占几个 GB。
+/// 只在辅助模型确认齐备之后调用；文件被别的进程占用时删除会失败，忽略即可。
+pub(crate) fn cleanup_hub_partials(weights_dir: &Path) -> u64 {
+    fn walk(dir: &Path, freed: &mut u64) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, freed);
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".incomplete") || name.ends_with(".lock") {
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if std::fs::remove_file(&path).is_ok() {
+                    *freed += size;
+                }
+            }
+        }
+    }
+    let mut freed = 0u64;
+    walk(&weights_dir.join("hf_cache"), &mut freed);
+    freed
+}
+
+// ============================================================
 // 对外结构（供 IPC / 前端）
 // ============================================================
 
@@ -148,8 +315,9 @@ pub struct DownloadCatalogItem {
     pub note: String,
 }
 
-/// 下载进度事件（Channel 推送，字段名即前端 TS 字段名）
-#[derive(Debug, Clone, Serialize)]
+/// 下载进度事件（Channel 推送，字段名即前端 TS 字段名）。
+/// `Deserialize` 供合成前补齐辅助模型时把下载事件桥接成试听事件（见 `runtime::synthesize`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DownloadEvent {
     /// 已解析清单，开始下载
@@ -239,6 +407,14 @@ struct DlCtx {
     files_done: Arc<AtomicU32>,
     files_total: u32,
     bytes_total: u64,
+    /// 本会话已计入 `bytes_done` 的分片登记表：`分片路径 → 计入字节数`。
+    ///
+    /// 两个用途：
+    /// 1. **resumed 判重**：文件级重试会重新扫描已完成分片，不判重会把
+    ///    同一分片的字节重复累加，`bytes_done` 越过 `bytes_total`；
+    /// 2. **失败回退**：分片下载整体失败时按表回退并清登记，
+    ///    保证下一次尝试从零精确计数（进度条不再"卡住不动却越走越超"）。
+    accounted: Arc<Mutex<HashMap<PathBuf, u64>>>,
     on_event: Channel<DownloadEvent>,
 }
 
@@ -482,6 +658,43 @@ fn emit_progress(ctx: &DlCtx) {
     });
 }
 
+/// 登记一个分片计入的字节数；返回 `false` 表示本会话已登记过（调用方不得再累加）。
+///
+/// 锁中毒时直接取回内部数据继续工作：登记表只影响进度准确度，
+/// 不值得为它让整个下载任务 panic。
+fn account_chunk(ctx: &DlCtx, path: &Path, bytes: u64) -> bool {
+    let mut guard = match ctx.accounted.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.contains_key(path) {
+        return false;
+    }
+    guard.insert(path.to_path_buf(), bytes);
+    true
+}
+
+/// 回退单个分片已计入的字节并清登记（分片被判为脏数据删除时调用）
+fn unaccount_chunk(ctx: &DlCtx, path: &Path) {
+    let bytes = {
+        let mut guard = match ctx.accounted.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.remove(path)
+    };
+    if let Some(bytes) = bytes {
+        ctx.bytes_done.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+/// 回退某文件全部分片已计入的字节并清登记（分片下载整体失败时调用）
+fn unaccount_file_chunks(ctx: &DlCtx, dst: &Path, total_chunks: u32) {
+    for index in 0..total_chunks {
+        unaccount_chunk(ctx, &chunk_path(dst, index));
+    }
+}
+
 /// 把远端清单里的相对路径规范化为安全的本地相对路径。
 ///
 /// 拒绝绝对路径、盘符前缀与 `..`，防止被投毒的镜像仓把文件写到模型目录之外。
@@ -640,7 +853,45 @@ async fn probe_range(ctx: &DlCtx, url: &str) -> Result<Option<u64>, String> {
     Ok(Some(total))
 }
 
+/// 已计入全局字节数的自动回退守卫。
+///
+/// 接收期间每收到一块数据就累加 `bytes_done`（进度平滑），守卫记录累计量；
+/// 成功落盘后调用 [`BytesGuard::disarm`] 解除武装。其余一切退出路径——
+/// 返回 `Err`、分片级重试、乃至任务被并发组 `shutdown()` 掐掉飞行中的
+/// future——都会在 Drop 时把累计量回退，保证重试不重复计数、
+/// `bytes_done` 永不越过 `bytes_total`。
+struct BytesGuard<'a> {
+    ctx: &'a DlCtx,
+    written: u64,
+    armed: bool,
+}
+
+impl BytesGuard<'_> {
+    /// 记一笔接收到的字节：本地累计 + 全局进度同步累加
+    fn account(&mut self, len: u64) {
+        self.written += len;
+        self.ctx.bytes_done.fetch_add(len, Ordering::Relaxed);
+    }
+
+    /// 成功落盘，解除回退武装
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BytesGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.written > 0 {
+            self.ctx.bytes_done.fetch_sub(self.written, Ordering::Relaxed);
+        }
+    }
+}
+
 /// 下载单个分片：先写 `.tmp`，完整后改名为正式分片文件（保证"存在即完整"）
+///
+/// 字节计数通过 [`BytesGuard`] 精确记账：接收期间逐块累加（进度平滑），
+/// 失败时（含分片级重试、并发组 shutdown 掐掉飞行中的任务）自动回退，
+/// 成功落盘后登记进 [`DlCtx::accounted`] 供续传判重。
 async fn download_chunk_to(
     ctx: &DlCtx,
     url: &str,
@@ -676,10 +927,15 @@ async fn download_chunk_to(
         .await
         .map_err(|e| format!("创建分片临时文件失败：{e}"))?;
 
-    let mut written = 0u64;
+    let mut guard = BytesGuard {
+        ctx,
+        written: 0,
+        armed: true,
+    };
     let mut blocks = 0u64;
     loop {
         if ctx.control.is_cancelled() {
+            // 任何 Err 出口都由守卫 Drop 回退本次已计入的字节
             return Err("已取消".into());
         }
         let chunk = resp
@@ -690,8 +946,7 @@ async fn download_chunk_to(
         file.write_all(&data)
             .await
             .map_err(|e| format!("分片 {index} 写入失败：{e}"))?;
-        written += data.len() as u64;
-        ctx.bytes_done.fetch_add(data.len() as u64, Ordering::Relaxed);
+        guard.account(data.len() as u64);
         blocks += 1;
         if blocks % PROGRESS_EMIT_CHUNKS == 0 {
             emit_progress(ctx);
@@ -700,14 +955,23 @@ async fn download_chunk_to(
     file.flush().await.map_err(|e| format!("分片 {index} 刷盘失败：{e}"))?;
     drop(file);
 
-    if written != expect {
+    if guard.written != expect {
         let _ = std::fs::remove_file(tmp);
-        return Err(format!("分片 {index} 数据不完整（{written}/{expect} 字节）"));
+        return Err(format!(
+            "分片 {index} 数据不完整（{}/{} 字节）",
+            guard.written, expect
+        ));
     }
 
     tokio::fs::rename(tmp, final_path)
         .await
         .map_err(|e| format!("分片 {index} 落盘失败：{e}"))?;
+    // 分片落盘即登记；登记冲突说明该分片本会话已被计过（理论上不会发生，
+    // 防御性回退本次接收量，保证计数不虚增）
+    if !account_chunk(ctx, final_path, expect) {
+        ctx.bytes_done.fetch_sub(guard.written, Ordering::Relaxed);
+    }
+    guard.disarm();
     emit_progress(ctx);
     Ok(())
 }
@@ -725,9 +989,17 @@ async fn download_chunked(ctx: &DlCtx, url: &str, file: &RemoteFile, size: u64) 
         let path = chunk_path(&dst, index);
         let expect = chunk_len(size, chunk_size, index);
         match std::fs::metadata(&path) {
-            Ok(meta) if meta.len() == expect => resumed += expect,
+            Ok(meta) if meta.len() == expect => {
+                // 判重计入：文件级重试会再次扫到已完成分片，
+                // 未登记过的才累加，避免 bytes_done 越过 bytes_total
+                if account_chunk(ctx, &path, expect) {
+                    resumed += expect;
+                }
+            }
             _ => {
-                let _ = std::fs::remove_file(&path); // 长度不符视为脏数据
+                // 长度不符视为脏数据；若本会话曾计入过，先回退再删除
+                unaccount_chunk(ctx, &path);
+                let _ = std::fs::remove_file(&path);
                 missing.push(index);
             }
         }
@@ -735,6 +1007,8 @@ async fn download_chunked(ctx: &DlCtx, url: &str, file: &RemoteFile, size: u64) 
         let _ = std::fs::remove_file(chunk_tmp_path(&dst, index));
     }
     if resumed > 0 {
+        // 只对「首次登记」的分片累加：文件级重试时旧分片已在表内，
+        // 不会再进这个加法，计数不会越界
         ctx.bytes_done.fetch_add(resumed, Ordering::Relaxed);
         emit_progress(ctx);
     }
@@ -778,10 +1052,14 @@ async fn download_chunked(ctx: &DlCtx, url: &str, file: &RemoteFile, size: u64) 
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     set.shutdown().await;
+                    // 整体失败：回退本会话已计入的分片字节并清登记，
+                    // 让下一次文件级重试从零精确计数
+                    unaccount_file_chunks(ctx, &dst, total_chunks);
                     return Err(e);
                 }
                 Err(e) => {
                     set.shutdown().await;
+                    unaccount_file_chunks(ctx, &dst, total_chunks);
                     return Err(format!("分片任务异常：{e}"));
                 }
             }
@@ -789,7 +1067,15 @@ async fn download_chunked(ctx: &DlCtx, url: &str, file: &RemoteFile, size: u64) 
     }
 
     // 3) 顺序合并 + 顺带流式校验（省一次完整读盘）
-    merge_and_verify(ctx, &dst, file, total_chunks).await
+    match merge_and_verify(ctx, &dst, file, total_chunks).await {
+        Ok(()) => Ok(()),
+        // 合并/校验失败会删掉全部分片（见 merge_and_verify），
+        // 已计入的分片字节同样要回退，否则重试会重复累加
+        Err(e) => {
+            unaccount_file_chunks(ctx, &dst, total_chunks);
+            Err(e)
+        }
+    }
 }
 
 /// 顺序合并分片到 `.part`，合并过程中同步计算 SHA-256，再改名到目标文件
@@ -860,8 +1146,11 @@ async fn merge_and_verify(
     Ok(())
 }
 
-/// 单连接流式下载（小文件或镜像不支持分片时使用）
-async fn download_stream(ctx: &DlCtx, url: &str, part: &Path) -> Result<(), String> {
+/// 单连接流式下载（小文件或镜像不支持分片时使用）。
+///
+/// 返回实际计入全局进度的字节数：调用方在随后的校验/落盘失败时据此回退，
+/// 避免文件级重试重复累加；接收/写入自身的失败由守卫 Drop 自动回退。
+async fn download_stream(ctx: &DlCtx, url: &str, part: &Path) -> Result<u64, String> {
     let _permit = ctx
         .permits
         .acquire()
@@ -881,10 +1170,15 @@ async fn download_stream(ctx: &DlCtx, url: &str, part: &Path) -> Result<(), Stri
     let mut out = tokio::fs::File::create(part)
         .await
         .map_err(|e| format!("创建临时文件失败：{e}"))?;
+    let mut guard = BytesGuard {
+        ctx,
+        written: 0,
+        armed: true,
+    };
     let mut blocks = 0u64;
     loop {
         if ctx.control.is_cancelled() {
-            // 保留 .part：下次可覆盖续传，不丢已下数据
+            // 保留 .part：下次可覆盖续传，不丢已下数据；已计字节由守卫回退
             return Err("已取消".into());
         }
         let chunk = resp.chunk().await.map_err(|e| format!("传输中断：{e}"))?;
@@ -892,15 +1186,17 @@ async fn download_stream(ctx: &DlCtx, url: &str, part: &Path) -> Result<(), Stri
         out.write_all(&data)
             .await
             .map_err(|e| format!("写入失败：{e}"))?;
-        ctx.bytes_done.fetch_add(data.len() as u64, Ordering::Relaxed);
+        guard.account(data.len() as u64);
         blocks += 1;
         if blocks % PROGRESS_EMIT_CHUNKS == 0 {
             emit_progress(ctx);
         }
     }
     out.flush().await.map_err(|e| format!("刷盘失败：{e}"))?;
+    let written = guard.written;
+    guard.disarm();
     emit_progress(ctx);
-    Ok(())
+    Ok(written)
 }
 
 /// 校验单连接下载的临时文件（先比大小，有哈希再算 SHA-256）
@@ -979,11 +1275,20 @@ async fn download_file(ctx: &DlCtx, file: &RemoteFile, index: u32) -> Result<boo
         }
     }
     if !done {
-        download_stream(ctx, &url, &part).await?;
-        verify_part(&part, file).await?;
-        tokio::fs::rename(&part, &dst)
-            .await
-            .map_err(|e| format!("落盘失败 {}：{e}", dst.display()))?;
+        let written = download_stream(ctx, &url, &part).await?;
+        // 流式下载完成后，校验/改名失败都要回退已计入的字节：
+        // 文件级重试会从零重新下载，不回退会让 bytes_done 虚增
+        let outcome = async {
+            verify_part(&part, file).await?;
+            tokio::fs::rename(&part, &dst)
+                .await
+                .map_err(|e| format!("落盘失败 {}：{e}", dst.display()))
+        }
+        .await;
+        if outcome.is_err() {
+            ctx.bytes_done.fetch_sub(written, Ordering::Relaxed);
+        }
+        outcome?;
     }
 
     // 清理该文件遗留的临时产物（含旧版本留下的 .part / .part.meta.json）
@@ -1060,6 +1365,146 @@ async fn download_all(ctx: &DlCtx, files: &[RemoteFile]) -> Result<(), String> {
     Ok(())
 }
 
+/// 顺序下载的一组文件：同一仓库、同一落盘根目录。
+/// 主权重是一组；每个辅助模型仓库（见 [`INDEX_AUX_REPOS`]）各是一组。
+struct DlGroup {
+    /// 仓库名（拼下载 URL 与报错用）
+    repo: String,
+    /// 本组落盘根目录
+    root: PathBuf,
+    files: Vec<RemoteFile>,
+}
+
+/// 多组顺序下载期间共享的进度计数：组间切换时进度条不归零、总量不变。
+#[derive(Clone)]
+struct DlShared {
+    client: reqwest::Client,
+    mirror: DownloadMirror,
+    permits: Arc<Semaphore>,
+    bytes_done: Arc<AtomicU64>,
+    files_done: Arc<AtomicU32>,
+    /// 全部组合计的文件数 / 字节数（进度分母）
+    files_total: u32,
+    bytes_total: u64,
+    accounted: Arc<Mutex<HashMap<PathBuf, u64>>>,
+}
+
+impl DlShared {
+    /// 按合计的文件数 / 字节数新建一组计数器
+    fn new(client: reqwest::Client, mirror: DownloadMirror, files_total: u32, bytes_total: u64) -> Self {
+        DlShared {
+            client,
+            mirror,
+            permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            bytes_done: Arc::new(AtomicU64::new(0)),
+            files_done: Arc::new(AtomicU32::new(0)),
+            files_total,
+            bytes_total,
+            accounted: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+/// 依次下载各组文件（组内策略见 [`download_all`]）。
+///
+/// 每组各建一个 `DlCtx`（仓库与落盘根目录不同），但字节/文件计数、并发闸门与
+/// 分片登记表用同一份 —— 一个进度条从主权重一路走到最后一个辅助模型文件。
+/// 任一组失败即整体失败：按取消策略清理临时分片，并推送 Error 事件。
+async fn download_groups(
+    groups: &[DlGroup],
+    shared: &DlShared,
+    control: &Arc<DownloadControl>,
+    on_event: &Channel<DownloadEvent>,
+    // 取消且选择「删除已下载」时的清理根目录（各组的根目录都在它之下）
+    partial_root: &Path,
+) -> Result<(), String> {
+    for group in groups {
+        let ctx = DlCtx {
+            client: shared.client.clone(),
+            mirror: shared.mirror,
+            repo: group.repo.clone(),
+            root: group.root.clone(),
+            control: control.clone(),
+            permits: shared.permits.clone(),
+            bytes_done: shared.bytes_done.clone(),
+            files_done: shared.files_done.clone(),
+            files_total: shared.files_total,
+            bytes_total: shared.bytes_total,
+            accounted: shared.accounted.clone(),
+            on_event: on_event.clone(),
+        };
+        if let Err(e) = download_all(&ctx, &group.files).await {
+            if control.is_cancelled() && !control.keep_partial() {
+                cleanup_engine_partials(partial_root);
+            }
+            let _ = on_event.send(DownloadEvent::Error {
+                message: e.clone(),
+            });
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// 解析辅助模型的下载分组（见 [`aux_repos`]）。
+///
+/// `only_missing = true` 只收**缺失**的文件（合成前补齐用：已在位的文件不必再整文件
+/// 算一遍哈希）；`false` 收全部（随主权重首次下载用，已在位的由下载器校验后跳过）。
+/// 清单里找不到所需文件时直接报错并点名镜像 —— 不静默跳过，否则要到合成时才炸。
+async fn list_aux_groups(
+    client: &reqwest::Client,
+    mirror: DownloadMirror,
+    engine_id: &str,
+    weights_dir: &Path,
+    only_missing: bool,
+) -> Result<Vec<DlGroup>, String> {
+    let mut groups = Vec::new();
+    for aux in aux_repos(engine_id) {
+        let wanted: Vec<&(&str, u64)> = aux
+            .files
+            .iter()
+            .filter(|(file, bytes)| {
+                !only_missing || !aux_file_present(weights_dir, aux.dest, file, *bytes)
+            })
+            .collect();
+        if wanted.is_empty() {
+            continue;
+        }
+        let repo = resolve_aux_repo(aux, mirror)?;
+        let listed = list_files(client, mirror, repo)
+            .await
+            .map_err(|e| format!("获取{}的文件清单失败：{e}", aux.label))?;
+        let mut files = Vec::with_capacity(wanted.len());
+        for (file, _) in wanted {
+            let found = listed
+                .iter()
+                .find(|f| f.path == *file)
+                .ok_or_else(|| {
+                    format!(
+                        "{}在{}的仓库 {repo} 缺少文件 {file}，请切换下载镜像后重试",
+                        aux.label,
+                        mirror_label(mirror)
+                    )
+                })?;
+            files.push(found.clone());
+        }
+        groups.push(DlGroup {
+            repo: repo.to_string(),
+            root: weights_dir.join(aux_dest(aux)),
+            files,
+        });
+    }
+    Ok(groups)
+}
+
+/// 辅助模型的落盘子目录（把 `/` 分隔的常量规整成当前平台的路径分隔符）
+fn aux_dest(aux: &AuxRepo) -> PathBuf {
+    aux.dest
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
 // ============================================================
 // 对外入口
 // ============================================================
@@ -1068,6 +1513,9 @@ async fn download_all(ctx: &DlCtx, files: &[RemoteFile]) -> Result<(), String> {
 ///
 /// 全部文件下载并通过校验后才写完成标记；中断/取消时按 [`DownloadControl`] 的策略
 /// 决定保留（可续传）或删除已下载分片。
+///
+/// 有辅助模型的引擎（见 [`aux_repos`]）在同一轮里把辅助模型一并下完：
+/// 完成标记存在 = 推理所需文件齐备，合成进程不必再联网。
 pub async fn download_weights(
     engine_id: &str,
     control: Arc<DownloadControl>,
@@ -1088,8 +1536,29 @@ pub async fn download_weights(
         return Err(msg);
     }
 
-    let bytes_total: u64 = files.iter().map(|f| f.size).sum();
-    let max_file = files.iter().map(|f| f.size).max().unwrap_or(0);
+    // 主权重一组 + 每个辅助模型仓库一组。清单解析失败直接返回：
+    // 此时尚未撤销上一次的完成标记，已下好的权重不受影响
+    let aux_groups = list_aux_groups(&client, mirror, engine_id, &root, false).await?;
+    let mut groups = Vec::with_capacity(1 + aux_groups.len());
+    groups.push(DlGroup {
+        repo: repo.to_string(),
+        root: root.clone(),
+        files,
+    });
+    groups.extend(aux_groups);
+
+    let files_total: u32 = groups.iter().map(|g| g.files.len() as u32).sum();
+    let bytes_total: u64 = groups
+        .iter()
+        .flat_map(|g| g.files.iter())
+        .map(|f| f.size)
+        .sum();
+    let max_file = groups
+        .iter()
+        .flat_map(|g| g.files.iter())
+        .map(|f| f.size)
+        .max()
+        .unwrap_or(0);
     ensure_disk_space(&root, bytes_total, max_file)?;
 
     // 重新开始下载即视为"未完成"，先撤销上一次的完成标记
@@ -1098,42 +1567,20 @@ pub async fn download_weights(
 
     let _ = on_event.send(DownloadEvent::Started {
         engine_id: engine_id.to_string(),
-        files_total: files.len() as u32,
+        files_total,
         bytes_total,
     });
 
-    let ctx = DlCtx {
-        client,
-        mirror,
-        repo: repo.to_string(),
-        root: root.clone(),
-        control: control.clone(),
-        permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
-        bytes_done: Arc::new(AtomicU64::new(0)),
-        files_done: Arc::new(AtomicU32::new(0)),
-        files_total: files.len() as u32,
-        bytes_total,
-        on_event: on_event.clone(),
-    };
-
-    if let Err(e) = download_all(&ctx, &files).await {
-        // 取消且用户选择"删除已下载"→ 清掉该引擎目录下所有临时分片
-        if control.is_cancelled() && !control.keep_partial() {
-            cleanup_engine_partials(&root);
-        }
-        let _ = on_event.send(DownloadEvent::Error {
-            message: e.clone(),
-        });
-        return Err(e);
-    }
+    let shared = DlShared::new(client, mirror, files_total, bytes_total);
+    download_groups(&groups, &shared, &control, &on_event, &root).await?;
 
     // 写完成标记：唯一判据（半包不会被判为已下载）
     let marker_json = serde_json::json!({
         "engine_id": engine_id,
         "mirror": mirror.as_str(),
         "repo": repo,
-        "files": ctx.files_total,
-        "bytes": ctx.bytes_done.load(Ordering::Relaxed),
+        "files": files_total,
+        "bytes": shared.bytes_done.load(Ordering::Relaxed),
         "finished_at": crate::assets::now_rfc3339(),
     });
     std::fs::write(
@@ -1146,6 +1593,59 @@ pub async fn download_weights(
         engine_id: engine_id.to_string(),
     });
     Ok(())
+}
+
+/// 合成前补齐某引擎的辅助模型：只下**缺失**的文件（判据见 [`aux_models_missing`]）。
+///
+/// 返回本次实际下载清单的字节数；已齐备时不联网、返回 0，并顺手清掉官方下载
+/// 路径留下的半成品（见 [`cleanup_hub_partials`]）。
+/// 进度事件与权重下载同构（复用 [`DownloadEvent`]），调用方可桥接给自己的事件流。
+///
+/// `weights_dir` 按值传入：调用方通常把整个调用丢进异步任务，借用参数活不过任务边界。
+pub async fn download_aux_models(
+    engine_id: &str,
+    weights_dir: PathBuf,
+    control: Arc<DownloadControl>,
+    on_event: Channel<DownloadEvent>,
+) -> Result<u64, String> {
+    if aux_models_missing(engine_id, &weights_dir).is_empty() {
+        cleanup_hub_partials(&weights_dir);
+        return Ok(0);
+    }
+    let mirror = settings::settings_snapshot().download_mirror;
+    let client = http_client()?;
+    let groups = list_aux_groups(&client, mirror, engine_id, &weights_dir, true).await?;
+
+    let files_total: u32 = groups.iter().map(|g| g.files.len() as u32).sum();
+    let bytes_total: u64 = groups
+        .iter()
+        .flat_map(|g| g.files.iter())
+        .map(|f| f.size)
+        .sum();
+    let max_file = groups
+        .iter()
+        .flat_map(|g| g.files.iter())
+        .map(|f| f.size)
+        .max()
+        .unwrap_or(0);
+    ensure_disk_space(&weights_dir, bytes_total, max_file)?;
+
+    let _ = on_event.send(DownloadEvent::Started {
+        engine_id: engine_id.to_string(),
+        files_total,
+        bytes_total,
+    });
+
+    let shared = DlShared::new(client, mirror, files_total, bytes_total);
+    download_groups(&groups, &shared, &control, &on_event, &weights_dir).await?;
+
+    // 全部就位之后再清：失败/取消时那些半成品与本次下载无关，不碰
+    cleanup_hub_partials(&weights_dir);
+
+    let _ = on_event.send(DownloadEvent::Finished {
+        engine_id: engine_id.to_string(),
+    });
+    Ok(bytes_total)
 }
 
 /// 只补齐「离线微调训练权重」`G_AISHELL.pth`（约 477MB），落到 `models/offline/`。
@@ -1213,6 +1713,7 @@ pub async fn download_offline_training_weight(
         files_done: Arc::new(AtomicU32::new(0)),
         files_total: files.len() as u32,
         bytes_total,
+        accounted: Arc::new(Mutex::new(HashMap::new())),
         on_event: on_event.clone(),
     };
 
@@ -1382,6 +1883,76 @@ mod tests {
         assert_eq!(encode_path("目录/模型.onnx"), "%E7%9B%AE%E5%BD%95/%E6%A8%A1%E5%9E%8B.onnx");
     }
 
+    /// 进度计数回归：`bytes_done` 不得越过 `bytes_total`。
+    ///
+    /// 复现历史缺陷——分片失败重试与文件级重试把同一批字节重复累加，
+    /// UI 出现「0/N 文件 · 280MB / 233MB」。本测试纯内存验证三层防线：
+    /// 守卫 Drop 回退、登记判重、整体失败按表回退。
+    #[test]
+    fn progress_accounting_never_exceeds_total() {
+        let ctx = DlCtx {
+            client: reqwest::Client::new(),
+            mirror: DownloadMirror::HfMirror,
+            repo: "test/repo".into(),
+            root: std::env::temp_dir().join("multitts-account-test"),
+            control: Arc::new(DownloadControl::new(true)),
+            permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            bytes_done: Arc::new(AtomicU64::new(0)),
+            files_done: Arc::new(AtomicU32::new(0)),
+            files_total: 1,
+            bytes_total: 16,
+            accounted: Arc::new(Mutex::new(HashMap::new())),
+            on_event: Channel::new(|_| Ok(())),
+        };
+        let dst = ctx.root.join("model.bin");
+        let c0 = chunk_path(&dst, 0);
+
+        // 1) 分片成功落盘：计入 8 字节并登记
+        assert!(account_chunk(&ctx, &c0, 8));
+        ctx.bytes_done.fetch_add(8, Ordering::Relaxed);
+        assert_eq!(ctx.bytes_done.load(Ordering::Relaxed), 8);
+
+        // 2) 文件级重试再次扫到该分片：判重拒绝，不重复计入
+        assert!(!account_chunk(&ctx, &c0, 8));
+        assert_eq!(ctx.bytes_done.load(Ordering::Relaxed), 8);
+
+        // 3) 接收守卫：模拟分片重试中收到 5 字节后失败 → Drop 回退 5 字节
+        {
+            let mut guard = BytesGuard {
+                ctx: &ctx,
+                written: 0,
+                armed: true,
+            };
+            guard.account(5);
+            assert_eq!(ctx.bytes_done.load(Ordering::Relaxed), 13);
+            // 作用域结束触发 Drop（armed）→ 回退
+        }
+        assert_eq!(ctx.bytes_done.load(Ordering::Relaxed), 8);
+
+        // 4) 守卫 disarm 后不回退（成功落盘路径）
+        {
+            let mut guard = BytesGuard {
+                ctx: &ctx,
+                written: 0,
+                armed: true,
+            };
+            guard.account(8);
+            guard.disarm();
+        }
+        assert_eq!(ctx.bytes_done.load(Ordering::Relaxed), 16);
+
+        // 5) 脏分片：unaccount_chunk 回退登记字节并清登记，
+        //    清登记后同一分片可重新计入（新一轮尝试）
+        unaccount_chunk(&ctx, &c0);
+        assert_eq!(ctx.bytes_done.load(Ordering::Relaxed), 8);
+        assert!(account_chunk(&ctx, &c0, 8));
+
+        // 6) 整体失败：unaccount_file_chunks 按表回退全部分片并清登记
+        unaccount_file_chunks(&ctx, &dst, 2);
+        assert_eq!(ctx.bytes_done.load(Ordering::Relaxed), 0);
+        assert!(account_chunk(&ctx, &c0, 8), "整体回退后应可重新计入");
+    }
+
     /// 联网端到端：从 hf-mirror 真实分片下载一个 >8MB 文件，校验完整性，
     /// 并模拟"取消 → 续传"确认已完成分片会被复用。
     /// 默认跳过，手动执行：`cargo test --lib -- --ignored --nocapture`
@@ -1417,6 +1988,7 @@ mod tests {
             files_done: Arc::new(AtomicU32::new(0)),
             files_total: 1,
             bytes_total: target.size,
+            accounted: Arc::new(Mutex::new(HashMap::new())),
             on_event: Channel::new(|_| Ok(())),
         };
 
@@ -1470,5 +2042,238 @@ mod tests {
         }
 
         println!("分片下载与校验通过：{}", dst.display());
+    }
+
+    // ══════════════ 辅助模型（2026-12-05：试听卡在静默下载上）══════════════
+
+    /// 独立的临时目录（调用方负责清理；名字带 pid 避免并行测试互撞）
+    fn aux_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("multitts-aux-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 测试用小表：两个仓库、共三个文件，字节数随便编（判缺只做元数据比对）
+    fn tiny_aux_table() -> [AuxRepo; 2] {
+        [
+            AuxRepo {
+                label: "测试仓库甲",
+                modelscope: Some("ns/a"),
+                huggingface: Some("ns/a"),
+                dest: "hf_cache/a",
+                files: &[("config.json", 10), ("model.bin", 1000)],
+            },
+            AuxRepo {
+                label: "测试仓库乙",
+                modelscope: None,
+                huggingface: Some("ns/b"),
+                dest: "hf_cache",
+                files: &[("b.bin", 20)],
+            },
+        ]
+    }
+
+    /// 只有 IndexTTS 配了辅助模型：其他引擎判缺恒为空，合成前不会误触发补下载
+    #[test]
+    fn aux_models_only_defined_for_index() {
+        assert!(!aux_repos("index").is_empty());
+        for id in ["offline", "gsv", "breeze", "asr", "unknown"] {
+            assert!(aux_repos(id).is_empty(), "{id} 不应有辅助模型");
+            assert!(aux_models_missing(id, Path::new("X:/definitely-missing")).is_empty());
+        }
+    }
+
+    /// 判缺口径：不存在 / 是目录 / 大小不符（截断、半包）都算缺；大小一致才算就位
+    #[test]
+    fn aux_missing_reports_absent_truncated_and_wrong_kind() {
+        let table = tiny_aux_table();
+        let root = aux_test_dir("missing");
+
+        // 空目录：三个文件全部缺失；展示名 = 子目录最后一级 + 文件名，
+        // 直接落在 hf_cache 根下的文件只显示文件名
+        let missing = aux_missing_in(&table, &root);
+        assert_eq!(
+            missing,
+            ["a/config.json", "a/model.bin", "b.bin"]
+                .map(String::from)
+                .to_vec()
+        );
+
+        // 只补一个 → 只剩两个
+        let a = root.join("hf_cache").join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join("config.json"), vec![0u8; 10]).unwrap();
+        let rest = aux_missing_in(&table, &root);
+        assert_eq!(rest, ["a/model.bin", "b.bin"].map(String::from).to_vec());
+
+        // 大小不符（截断 / 多写）都算缺：手工拷贝或磁盘写满留下的文件不能当有效缓存
+        std::fs::write(a.join("model.bin"), vec![0u8; 999]).unwrap();
+        assert!(aux_missing_in(&table, &root).contains(&"a/model.bin".to_string()));
+        std::fs::write(a.join("model.bin"), vec![0u8; 1001]).unwrap();
+        assert!(aux_missing_in(&table, &root).contains(&"a/model.bin".to_string()));
+
+        // 同名目录不算文件
+        std::fs::remove_file(a.join("model.bin")).unwrap();
+        std::fs::create_dir(a.join("model.bin")).unwrap();
+        assert!(aux_missing_in(&table, &root).contains(&"a/model.bin".to_string()));
+        std::fs::remove_dir(a.join("model.bin")).unwrap();
+
+        // 全部按发布大小写入 → 齐备
+        std::fs::write(a.join("model.bin"), vec![0u8; 1000]).unwrap();
+        std::fs::write(root.join("hf_cache").join("b.bin"), vec![0u8; 20]).unwrap();
+        assert!(aux_missing_in(&table, &root).is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 只清 huggingface_hub 的半成品与锁文件；正式文件与元数据不碰，目录不存在不报错
+    #[test]
+    fn cleanup_hub_partials_removes_only_incomplete_and_lock() {
+        let root = aux_test_dir("hub-cleanup");
+        let dl = root
+            .join("hf_cache")
+            .join("w2v-bert-2.0")
+            .join(".cache")
+            .join("huggingface")
+            .join("download");
+        std::fs::create_dir_all(&dl).unwrap();
+        std::fs::write(dl.join("abc.def.incomplete"), vec![7u8; 1024]).unwrap();
+        std::fs::write(dl.join("conformer_shaw.pt.lock"), b"").unwrap();
+        std::fs::write(dl.join("model.safetensors.metadata"), b"abc").unwrap();
+        let model = root.join("hf_cache").join("w2v-bert-2.0").join("model.safetensors");
+        std::fs::write(&model, vec![1u8; 2048]).unwrap();
+
+        assert_eq!(cleanup_hub_partials(&root), 1024);
+        assert!(!dl.join("abc.def.incomplete").exists());
+        assert!(!dl.join("conformer_shaw.pt.lock").exists());
+        assert!(dl.join("model.safetensors.metadata").exists());
+        assert!(model.exists());
+        // 重复执行是空操作；目录不存在也不报错
+        assert_eq!(cleanup_hub_partials(&root), 0);
+        assert_eq!(cleanup_hub_partials(&root.join("nope")), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 合成前补齐要把下载事件桥接成试听事件，依赖事件的 JSON 往返（tag = kind）
+    #[test]
+    fn download_event_round_trips_through_json() {
+        let ev = DownloadEvent::Progress {
+            bytes_done: 10,
+            bytes_total: 100,
+            files_done: 1,
+            files_total: 3,
+            percent: 10.0,
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains("\"kind\":\"progress\""), "{json}");
+        let back: DownloadEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, DownloadEvent::Progress { percent, files_total: 3, .. } if percent == 10.0));
+
+        let started = r#"{"kind":"started","engine_id":"index","files_total":6,"bytes_total":42}"#;
+        assert!(matches!(
+            serde_json::from_str::<DownloadEvent>(started).unwrap(),
+            DownloadEvent::Started { bytes_total: 42, .. }
+        ));
+    }
+
+    /// 联网：三个辅助模型仓库在各镜像的清单必须覆盖表内文件，且实际大小与判缺用的
+    /// 「发布字节数」一致（上游重新发布文件时这里先红，提醒同步更新 [`INDEX_AUX_REPOS`]）。
+    /// 默认跳过，手动执行：`cargo test --lib aux_listings -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "联网测试：需手动执行"]
+    async fn aux_listings_match_pinned_table_on_every_mirror() {
+        let client = http_client().unwrap();
+        let root = aux_test_dir("listing"); // 空目录 → 全部判缺 → 收全量
+        let mirrors = [
+            DownloadMirror::Modelscope,
+            DownloadMirror::Huggingface,
+            DownloadMirror::HfMirror,
+        ];
+        let mut reachable = 0;
+        for mirror in mirrors {
+            let groups = match list_aux_groups(&client, mirror, "index", &root, true).await {
+                Ok(groups) => groups,
+                Err(e) => {
+                    println!("[{mirror:?}] 清单获取失败（该镜像在当前网络不可达时属预期）：{e}");
+                    continue;
+                }
+            };
+            reachable += 1;
+            assert_eq!(groups.len(), INDEX_AUX_REPOS.len(), "{mirror:?}");
+            for (group, aux) in groups.iter().zip(INDEX_AUX_REPOS) {
+                assert_eq!(group.files.len(), aux.files.len(), "{mirror:?} {}", aux.label);
+                assert_eq!(group.root, root.join(aux_dest(aux)));
+                for (file, (name, pinned)) in group.files.iter().zip(aux.files) {
+                    println!(
+                        "[{mirror:?}] {} {}: {} 字节 sha256={:?}",
+                        group.repo, name, file.size, file.sha256
+                    );
+                    assert_eq!(file.path, *name);
+                    assert_eq!(
+                        file.size, *pinned,
+                        "{mirror:?} {name} 的实际大小与 INDEX_AUX_REPOS 的发布字节数不一致"
+                    );
+                }
+            }
+        }
+        assert!(reachable > 0, "三个镜像一个都连不上，无法验证（检查网络后重跑）");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 联网：辅助模型分组下载端到端（只取各仓库 <1MB 的小文件，共几百 KB）——
+    /// 验证 URL 拼接、落点布局、跨组共享进度计数，以及闭包式 Channel 的事件投递。
+    /// 默认跳过，手动执行：`cargo test --lib aux_groups_download -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "联网测试：需手动执行"]
+    async fn aux_groups_download_small_files_to_expected_layout() {
+        let client = http_client().unwrap();
+        let mirror = settings::settings_snapshot().download_mirror;
+        let root = aux_test_dir("small-dl");
+        let mut groups = list_aux_groups(&client, mirror, "index", &root, true)
+            .await
+            .unwrap();
+        for group in &mut groups {
+            group.files.retain(|f| f.size > 0 && f.size < 1_000_000);
+        }
+        let files_total: u32 = groups.iter().map(|g| g.files.len() as u32).sum();
+        let bytes_total: u64 = groups.iter().flat_map(|g| g.files.iter()).map(|f| f.size).sum();
+        assert!(files_total >= 3, "应至少保留 w2v-bert 两个配置 + BigVGAN 配置");
+        println!("镜像 {mirror:?}：{files_total} 个小文件，共 {bytes_total} 字节");
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = events.clone();
+        let channel: Channel<DownloadEvent> = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                sink.lock().unwrap().push(json);
+            }
+            Ok(())
+        });
+
+        let shared = DlShared::new(client, mirror, files_total, bytes_total);
+        let control = Arc::new(DownloadControl::new(false));
+        download_groups(&groups, &shared, &control, &channel, &root)
+            .await
+            .unwrap();
+
+        // 落点：与官方推理代码的读取路径一致（infer_v2_5.py 读 hf_cache/<…>）
+        assert!(root.join("hf_cache").join("w2v-bert-2.0").join("config.json").is_file());
+        assert!(root.join("hf_cache").join("w2v-bert-2.0").join("preprocessor_config.json").is_file());
+        assert!(root.join("hf_cache").join("bigvgan").join("config.json").is_file());
+
+        // 跨组共享计数：三组走完恰好等于合计（没有归零、没有重复累加）
+        assert_eq!(shared.bytes_done.load(Ordering::Relaxed), bytes_total);
+        assert_eq!(shared.files_done.load(Ordering::Relaxed), files_total);
+
+        let events = events.lock().unwrap().clone();
+        let done = events
+            .iter()
+            .filter(|e| e.contains("\"kind\":\"file_done\""))
+            .count();
+        assert_eq!(done as u32, files_total, "每个文件应推送一次 file_done：{events:?}");
+        assert!(events.iter().any(|e| e.contains("\"kind\":\"progress\"")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

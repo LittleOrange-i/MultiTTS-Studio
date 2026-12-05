@@ -464,9 +464,21 @@ export const useAppStore = defineStore("app", () => {
   /** 当前已接入运行环境的引擎（其余引擎尚未接入推理链路） */
   const WIRED_ENGINE: Platform = "index";
 
-  /** 刷新某引擎的环境状态 */
+  /**
+   * 刷新某引擎的环境状态。
+   *
+   * **同时写入两个槽**：`engineEnvStatus`（设置页读，只装 index）与
+   * `envStatusByEngine[engineId]`（各页面按引擎读，向导试听预览用的正是它）。
+   * 两份数据源相同（`runtime::status`），不同步就会漂移——曾实测：设置页
+   * 装完环境显示"引擎已就绪"，向导（KeepAlive 缓存、读旧快照）却显示
+   * "试听环境未就绪"，同一事实两个矛盾结论。
+   */
   async function loadEngineEnv(engineId: Platform = WIRED_ENGINE) {
-    engineEnvStatus.value = await fetchEngineEnvStatus(engineId);
+    const st = await fetchEngineEnvStatus(engineId);
+    if (engineId === WIRED_ENGINE) {
+      engineEnvStatus.value = st;
+    }
+    envStatusByEngine.value = { ...envStatusByEngine.value, [engineId]: st };
   }
 
   /**
@@ -527,7 +539,7 @@ export const useAppStore = defineStore("app", () => {
     runtimeSucceeded.value = true;
 
     try {
-      const next = await installEngineEnv(engineId, (e) => {
+      await installEngineEnv(engineId, (e) => {
         if (e.kind === "stage") {
           runtimeStage.value = e.message;
         } else if (e.kind === "progress") {
@@ -548,7 +560,9 @@ export const useAppStore = defineStore("app", () => {
           runtimeStage.value = e.message;
         }
       });
-      if (next) engineEnvStatus.value = next;
+      // 统一走 loadEngineEnv 刷新：它会同时写入 engineEnvStatus 与
+      // envStatusByEngine，向导（KeepAlive 缓存）读的槽也拿到安装后的新状态
+      await loadEngineEnv(engineId);
       await Promise.all([loadEngines(), loadEngineEnvs()]);
       return null;
     } catch (err) {

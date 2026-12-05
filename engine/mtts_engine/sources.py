@@ -96,7 +96,7 @@ CORPUS_TEXTS = [
 # 一次性批量合成脚本：模型只加载一次，避免逐句启动（IndexTTS 冷启动 >30s）
 INDEX_BATCH_SCRIPT = r'''# -*- coding: utf-8 -*-
 """由 mtts_engine.sources 生成：批量把同一音色的文本合成成语料 wav。"""
-import argparse, importlib.util, json, os, sys, traceback
+import argparse, hashlib, importlib.util, json, os, shutil, subprocess, sys, traceback
 from pathlib import Path
 
 
@@ -147,6 +147,156 @@ def load_timbre_module(engine_dir, src_dir=None):
         except Exception as e:  # noqa: BLE001
             print("[mt] timbre module unavailable at %s: %s" % (p, e))
     return None
+
+
+# IndexTTS-2.5 构造模型时加载的辅助模型（相对 <model-dir>/hf_cache）。
+# 与应用 Rust 侧 download.rs 的 INDEX_AUX_REPOS 是同一份清单：应用下载权重时会一并下好，
+# 试听入口也会在合成前补齐；这里只做最后一道确认 —— 官方 infer_v2_5.py 发现文件缺失时
+# 会在**本进程里**静默联网下载（约 4.7GB，构建日志里没有任何说明），
+# 2026-12-05 用户在试听路径上实测即「卡住」。宁可在这里给出可操作的提示。
+# ⚠️ 以下 check_aux_models / find_ffmpeg / ensure_readable_ref 与试听入口脚本
+# （src/src-tauri/src/runtime.rs 的 INDEX_ENTRY_SCRIPT）是同一段实现的两份拷贝，
+# 两边脚本都刻意自包含（不 import mtts_engine 包）；改其中一份必须同步另一份。
+AUX_MODEL_FILES = (
+    "w2v-bert-2.0/config.json",
+    "w2v-bert-2.0/model.safetensors",
+    "w2v-bert-2.0/preprocessor_config.json",
+    "campplus_cn_common.bin",
+    "bigvgan/config.json",
+    "bigvgan/bigvgan_generator.pt",
+)
+
+
+def check_aux_models(model_dir):
+    """确认辅助模型齐备；缺失时打印清单并抛错，绝不触发联网下载。"""
+    cache = Path(model_dir) / "hf_cache"
+    missing = []
+    for rel in AUX_MODEL_FILES:
+        p = cache / rel
+        try:
+            ok = p.is_file() and p.stat().st_size > 0
+        except OSError:
+            ok = False
+        if not ok:
+            missing.append(rel)
+    if missing:
+        print("[mt] 辅助模型不完整，缺少：" + "、".join(missing), flush=True)
+        print("[mt] 请在向导里对 IndexTTS 点一次「合成试听」（应用会自动补齐后再合成），"
+              "或在设置页重新下载 IndexTTS-2.5 权重，然后重新构建", flush=True)
+        raise RuntimeError(f"辅助模型不完整（缺 {len(missing)} 个文件），详见上方日志")
+
+
+# libsndfile（soundfile）读不了的格式要靠 ffmpeg 解码。候选顺序与 util.py::find_ffmpeg 一致：
+# 显式环境变量 → PATH → 常见分发目录（Windows 上这些桌面软件会随包分发 ffmpeg）。
+FFMPEG_TIMEOUT_S = 1800  # 单次解码上限：异常文件不能把构建永久挂住
+
+
+def find_ffmpeg():
+    """定位 ffmpeg；找不到返回 None（由调用方给出人话提示，不在这里抛错）。"""
+    exe = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    explicit = os.environ.get("MTTS_FFMPEG", "").strip()
+    if explicit and Path(explicit).is_file():
+        return explicit
+    hit = shutil.which("ffmpeg")
+    if hit:
+        return hit
+    candidates = [
+        # B 站客户端按用户目录展开，不写死用户名
+        os.path.join(os.environ.get("APPDATA") or "", "bilibili", "ffmpeg", exe),
+        "C:/Users/LY/Desktop/LosslessCut-win-x64/resources/" + exe,
+        "C:/Users/LY/Desktop/Topaz Video AI/App/Topaz Video AI/" + exe,
+    ]
+    # ffprobe 同目录：LosslessCut 这类分发把 ffmpeg / ffprobe 放在一起
+    for probe in (os.environ.get("MTTS_FFPROBE", "").strip(), shutil.which("ffprobe") or ""):
+        if probe:
+            candidates.append(str(Path(probe).with_name(exe)))
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def _remove_quietly(path):
+    """删临时文件；不存在或被占用都忽略。"""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def ensure_readable_ref(path, cache_dir):
+    """参考音频准入第 0 步：确认 libsndfile 能读；读不了就用 ffmpeg 解成 WAV。
+
+    以 soundfile 能否打开为准（而不是看扩展名）：下游降噪、音色门与 IndexTTS 的
+    librosa.load 全部经由 libsndfile —— 这里能读 = 下游都能读。
+    wav / mp3 / flac / ogg 原样返回（零改动）；m4a / aac / wma / mp4 / mkv 等
+    解成 WAV 后返回缓存路径。返回 (路径, 说明文字或 None)。
+
+    解码**只解码，不做任何有损处理**：不加 -ar / -ac（保持原生采样率与声道），
+    输出 32-bit 线性 PCM（整数格式，播放器兼容性与 16-bit WAV 相同）：
+    - m4a 里若本就是无损编码（ALAC 16/24-bit、PCM），解出来与源**逐样本一致**；
+    - 有损编码（AAC / MP3 等）的解码器输出是 32-bit float（24 位尾数），写成 32-bit
+      整数只保留到第 31 位（误差 ≤ 2^-31，约 -186 dBFS），低于 float 自身的分辨率。
+    注意 m4a 常见的 AAC 本身是有损编码：解码不会让它「变无损」，但也不会再引入新损失。
+    """
+    import soundfile as sf
+    src = Path(path)
+    reason = ""
+    try:
+        with sf.SoundFile(str(src)) as f:
+            if f.frames > 0:
+                return str(src), None  # libsndfile 直接可读：原样使用
+        reason = "文件里没有音频帧"
+    except Exception as e:  # noqa: BLE001 - 任何打开失败都走解码
+        # libsndfile 的报错带完整路径与换行，压成一句再进日志
+        reason = " ".join(str(e).split())
+    print(f"[mt] reference: libsndfile 无法直接读取 {src.name}（{reason}），改用 ffmpeg 解码",
+          flush=True)
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise RuntimeError(
+            f"参考音频 {src.name} 的格式需要 ffmpeg 解码（libsndfile 不支持该格式），"
+            "但找不到 ffmpeg。请安装 ffmpeg 到 PATH，或用环境变量 MTTS_FFMPEG "
+            "指向 ffmpeg.exe；也可以先把该文件另存为 wav 再构建。")
+
+    # 按源文件内容哈希缓存：同一个文件再次构建不重复解码，源文件被替换后自动重解
+    digest = hashlib.sha256()
+    with open(src, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    out = Path(cache_dir) / f"{src.stem[:40]}.{digest.hexdigest()[:16]}.wav"
+    if out.is_file() and out.stat().st_size > 44:
+        info = sf.info(str(out))
+        return str(out), (f"命中解码缓存：{info.samplerate} Hz / {info.channels} 声道 / "
+                          f"{info.subtype} / {info.duration:.2f} 秒")
+    Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f"{out.stem}.{os.getpid()}.tmp.wav")
+    # 只解码、不重采样、不混单声道；-map 0:a:0 取第一条音轨（视频文件同样适用）。
+    # pcm_s32le：整数 PCM 里精度最高的常见格式，有损/无损编码的解码结果都原样保留
+    cmd = [ffmpeg, "-v", "error", "-nostdin", "-y", "-i", str(src),
+           "-map", "0:a:0", "-vn", "-sn", "-dn",
+           "-c:a", "pcm_s32le", "-f", "wav", str(tmp)]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, timeout=FFMPEG_TIMEOUT_S,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        _remove_quietly(tmp)
+        raise RuntimeError(f"ffmpeg 解码 {src.name} 超时（{FFMPEG_TIMEOUT_S} 秒），已中止")
+    if proc.returncode != 0 or not tmp.is_file() or tmp.stat().st_size <= 44:
+        _remove_quietly(tmp)
+        err = " ".join(proc.stderr.decode("utf-8", "replace").split())
+        raise RuntimeError(
+            f"ffmpeg 解码 {src.name} 失败（退出码 {proc.returncode}）：{err[-300:]}")
+    info = sf.info(str(tmp))
+    if info.frames <= 0:
+        _remove_quietly(tmp)
+        raise RuntimeError(f"{src.name} 里没有可用的音频轨（解不出任何音频帧）")
+    os.replace(tmp, out)
+    note = (f"已解码为 {info.subtype} WAV：{info.samplerate} Hz / {info.channels} 声道 / "
+            f"{info.duration:.2f} 秒（原生采样率与声道，未重采样）")
+    return str(out), note
 
 
 def _mel_cap(text):
@@ -217,20 +367,40 @@ def main():
     )
     print("[mt] denoise=%s module=%s" % ("on" if denoise_on else "off",
                                          "ok" if dn else "missing"))
-    ref = a.ref
+
+    # ── 参考音频准入第 0 步：格式可读性 ──
+    # m4a / aac / wma / mp4 等先解成 WAV，之后的降噪 / 音色门 / IndexTTS 拿到的都是
+    # libsndfile 可读的路径（此前 m4a 参考会让整批句子全部合成失败且报空错误）。
+    # 解码失败**先记下不抛**：断点续跑扫描可能发现所有句子都已完成（此时参考音频
+    # 根本用不上，必须照常秒退）；确有句子要合成时再在装载模型前抛出明确原因。
+    ref_src, ref_note, ref_decode_error = a.ref, None, None
+    try:
+        ref_src, ref_note = ensure_readable_ref(
+            a.ref, Path(spec["out_wavs"][0]).parent / ".ref_wav")
+    except Exception as e:  # noqa: BLE001 - 见上：延后到确认需要合成时再抛
+        ref_decode_error = e
+        print(f"[mt] reference: 参考音频解码失败：{e}", flush=True)
+    if ref_note:
+        print("[mt] reference: %s -> %s" % (Path(a.ref).name, ref_src))
+        print("[mt] reference: %s" % ref_note)
+
+    ref = ref_src
     clean_ref = None
     emo_alpha = 1.0
-    if denoise_on:
+    # 解码失败时不拿原始文件去降噪（必然失败，只会多一行误导性的报错）：
+    # 这种情况下要么全部句子已完成而直接秒退，要么上面记下的原因马上会被抛出
+    if denoise_on and ref_decode_error is None:
         try:
             clean_ref = str(Path(spec["out_wavs"][0]).parent / ".ref_clean.wav")
-            info = dn.denoise_wav(a.ref, clean_ref, stage="reference")
+            info = dn.denoise_wav(ref_src, clean_ref, stage="reference")
             ref = clean_ref
             emo_alpha = float(info.get("reference", {}).get("emo_alpha", 1.0))
             print("[mt] denoise reference noise_floor %.1f -> %.1f dBFS" % (
                 info["before"]["noise_floor_dbfs"], info["after"]["noise_floor_dbfs"]))
         except Exception as e:  # noqa: BLE001
             print("[mt] denoise reference failed (using raw audio): %s" % e)
-            ref = a.ref
+            # 退回的「原始音频」是 libsndfile 可读的那一份（m4a 已在上一步解码）
+            ref = ref_src
             clean_ref = None
             emo_alpha = 0.5
 
@@ -351,6 +521,12 @@ def main():
             except OSError:
                 pass
         return
+
+    # ── 确有句子要合成：参考音频必须可读、辅助模型必须齐备 ──
+    # 两项都在装载模型之前拦下并给出明确原因，不让 IndexTTS 静默联网下载。
+    if ref_decode_error is not None:
+        raise ref_decode_error
+    check_aux_models(a.model_dir)
 
     # 不指定 device，交给 IndexTTS2 按机器实际能力自动选择（CUDA / XPU / MPS / CPU）；
     # 硬编码 device="cuda" 会在 CPU 版 torch 的环境里一构造就崩。

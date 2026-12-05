@@ -586,6 +586,16 @@ pub fn status(engine_id: &str) -> EngineEnvStatus {
         "引擎已就绪，可以开始合成试听".to_string()
     };
 
+    // 权重已就绪但运行环境没装齐时，文案必须明确权重状态：
+    // 否则用户看到「尚未创建环境」会误以为权重也要重新下载
+    // （回归测试 note_mentions_weights_when_weights_are_ready）。
+    // 「缺权重」自身的分支已说明权重情况，不会命中这里的追加条件。
+    let note = if weights && !(uv && py && venv && deps) {
+        format!("{note}；模型权重已就绪，装好运行环境即可使用")
+    } else {
+        note
+    };
+
     let torch = venv.then(|| detect_torch_build(&env_path)).flatten();
     EngineEnvStatus {
         engine_id: engine_id.to_string(),
@@ -989,10 +999,6 @@ fn install_pytorch(
             // 中间没有任何增量 —— 3.2GB 的 torch 下载期间，完成式统计的进度条永远
             // 停在"已完成项之和"（实测：网速正常，UI 卡在 4.5MiB / 3.2GiB 数十分钟）。
             // 自己下载才能把每个字节的变化如实推给 UI。
-            let _ = on_event.send(RuntimeEvent::Stage {
-                stage: "torch".into(),
-                message: "正在下载 GPU 版 PyTorch（约 3.2GB，实时字节进度，可随时取消）…".into(),
-            });
             let wheels = match download_wheels_for_variant(variant, cancel, on_event) {
                 Ok(w) => w,
                 Err(e) => {
@@ -1312,6 +1318,9 @@ fn torch_wheels_dir() -> PathBuf {
 
 /// 直拉当前设备所需的 torch / torchaudio 轮子（镜像 → 官方源逐个尝试）。
 /// 返回本地 wheel 路径。取消时**保留半成品**，下次从断点续传。
+///
+/// 部分离线导入场景：已导入的轮子（大小与官方规格或导入清单吻合）直接复用，
+/// 只补下缺失的那个 —— 补齐不会重新下载用户已导入的几 GB 大文件。
 fn download_wheels_for_variant(
     variant: TorchVariant,
     cancel: &AtomicBool,
@@ -1320,13 +1329,19 @@ fn download_wheels_for_variant(
     let Some(pair) = variant.pair() else {
         return Err("该设备没有可离线下载的 torch 轮子".into());
     };
-    let files: Vec<&str> = pair.iter().map(|(f, _)| *f).collect();
     let dir = torch_wheels_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建轮子缓存目录失败：{e}"))?;
+    // Stage 文案放在这里而不是 install_pytorch：走到这一步才知道实际要补下
+    // 多少（全部就绪不会进来；部分就绪只补缺的），"正在下载 3.2GB"的说法
+    // 对"只差 4.5MiB torchaudio"的场景是误导
+    let _ = on_event.send(RuntimeEvent::Stage {
+        stage: "torch".into(),
+        message: "正在获取 PyTorch 轮子（已导入/已缓存的自动复用，只补缺失部分；实时字节进度，可随时取消）…".into(),
+    });
     let sources = wheel_sources(variant);
     let mut last_err = String::new();
     for base in sources {
-        match download_wheels_from(base, &files, &dir, cancel, on_event) {
+        match download_wheels_from(base, &pair, &dir, cancel, on_event) {
             Ok(paths) => return Ok(paths),
             Err(e) => {
                 if e.contains("已取消") {
@@ -1342,11 +1357,25 @@ fn download_wheels_for_variant(
     Err(last_err)
 }
 
+/// 单个轮子的「本地已就绪」判据（与 [`locally_ready_wheels`] 口径一致）：
+/// 文件存在、非空，且大小等于官方规格值 **或** 导入清单记录值。
+///
+/// 刻意**不**用远端 HEAD 大小做跳过判据 —— 用户从官方源 / 别的渠道导入的
+/// 轮子与镜像字节数若有出入，按 HEAD 对比会把已导入的几 GB 重新下载一遍。
+fn wheel_locally_ready(dir: &Path, file: &str, official: u64, manifest: &std::collections::BTreeMap<String, u64>) -> Option<u64> {
+    let len = std::fs::metadata(dir.join(file)).map(|m| m.len()).ok()?;
+    if len > 0 && (len == official || manifest.get(file) == Some(&len)) {
+        Some(len)
+    } else {
+        None
+    }
+}
+
 /// 从单个源拉齐全部轮子。总量来自 HEAD 探测，探测不到时回退目录实测值；
 /// 两者都拿不到才退化为不确定态（仍是真实下载，只是 UI 无法给确定百分比）。
 fn download_wheels_from(
     base: &str,
-    files: &[&str],
+    pair: &[(&str, u64)],
     dir: &Path,
     cancel: &AtomicBool,
     on_event: &Channel<RuntimeEvent>,
@@ -1355,38 +1384,56 @@ fn download_wheels_from(
     tauri::async_runtime::block_on(async {
         let client = http_client()?;
         let manifest = read_imported_manifest(dir);
-        let mut sizes: Vec<Option<u64>> = Vec::with_capacity(files.len());
-        for file in files {
-            let head = head_content_length(&client, &wheel_url(base, file)).await;
-            sizes.push(
-                head.or_else(|| wheel_catalog_size(file))
-                    .or_else(|| manifest.get(*file).copied()),
-            );
+        // 期望大小：本地已就绪 → 本地实测值（进度分母与实际传输一致）；
+        // 待下载 → 远端 HEAD / 内置目录 / 清单记录兜底
+        let mut sizes: Vec<Option<u64>> = Vec::with_capacity(pair.len());
+        for (file, official) in pair {
+            if let Some(len) = wheel_locally_ready(dir, file, *official, &manifest) {
+                sizes.push(Some(len));
+            } else {
+                let head = head_content_length(&client, &wheel_url(base, file)).await;
+                sizes.push(
+                    head.or_else(|| wheel_catalog_size(file))
+                        .or_else(|| manifest.get(*file).copied()),
+                );
+            }
         }
         let total: u64 = sizes.iter().flatten().sum();
         let total_known = sizes.iter().all(|s| s.is_some()) && total > 0;
 
         let mut done_before: u64 = 0;
-        let mut paths = Vec::with_capacity(files.len());
-        for (idx, file) in files.iter().enumerate() {
+        let mut paths = Vec::with_capacity(pair.len());
+        let mut idx = 0usize;
+        while idx < pair.len() {
+            let (file, official) = pair[idx];
             let url = wheel_url(base, file);
             let dest = dir.join(file);
-            let expected = sizes[idx];
             let pkg = file.split('-').next().unwrap_or(file).to_string();
-            // 已缓存且大小吻合 → 秒过（重装/重试场景）
-            if let Some(expect) = expected {
-                if let Ok(meta) = std::fs::metadata(&dest) {
-                    if meta.len() == expect {
-                        done_before += expect;
-                        emit_wheel_progress(on_event, done_before, total, total_known);
-                        let _ = on_event.send(RuntimeEvent::Log {
-                            line: format!(" Downloaded {pkg}"),
-                        });
-                        paths.push(dest);
-                        continue;
+            // 离线导入进行中 → 等它结束（轮询，响应取消）：
+            // 导入完成的轮子会在下方就绪判据里直接复用，不再下载
+            if WHEELS_IMPORTING.load(Ordering::SeqCst) {
+                let _ = on_event.send(RuntimeEvent::Log {
+                    line: "检测到离线导入进行中，轮子下载暂停，导入完成后复用导入结果…".into(),
+                });
+                while WHEELS_IMPORTING.load(Ordering::SeqCst) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("已取消".into());
                     }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
             }
+            // 已导入/已缓存且大小吻合 → 秒过（补齐场景：导入过的部分不再下载）
+            if let Some(len) = wheel_locally_ready(dir, file, official, &manifest) {
+                done_before += len;
+                emit_wheel_progress(on_event, done_before, total, total_known);
+                let _ = on_event.send(RuntimeEvent::Log {
+                    line: format!(" Downloaded {pkg}"),
+                });
+                paths.push(dest);
+                idx += 1;
+                continue;
+            }
+            let expected = sizes[idx];
             let size_text = expected
                 .map(human_size)
                 .unwrap_or_else(|| "体积未知".to_string());
@@ -1395,24 +1442,57 @@ fn download_wheels_from(
             let _ = on_event.send(RuntimeEvent::Log {
                 line: format!("Downloading {pkg} ({size_text})"),
             });
-            let written = download_wheel_resume(
-                &client,
-                &url,
-                &dest,
-                expected,
-                done_before,
-                total,
-                total_known,
-                cancel,
-                on_event,
-            )
-            .await
+            // 单文件下载；用户在下载中途发起离线导入时让路重来
+            let written = loop {
+                // 登记"正在写这个文件"：导入器截断写同名文件前等它让出
+                if let Ok(mut slot) = WHEELS_DOWNLOADING.lock() {
+                    *slot = Some(file.to_string());
+                }
+                let r = download_wheel_resume(
+                    &client,
+                    &url,
+                    &dest,
+                    expected,
+                    done_before,
+                    total,
+                    total_known,
+                    cancel,
+                    on_event,
+                )
+                .await;
+                if let Ok(mut slot) = WHEELS_DOWNLOADING.lock() {
+                    *slot = None;
+                }
+                match r {
+                    // 给导入让路：等导入结束，重读清单后重查就绪
+                    Err(e) if e == WHEELS_YIELD_TO_IMPORT => {
+                        let _ = on_event.send(RuntimeEvent::Log {
+                            line: "离线导入已接管轮子写入，下载暂停等待导入完成…".into(),
+                        });
+                        while WHEELS_IMPORTING.load(Ordering::SeqCst) {
+                            if cancel.load(Ordering::Relaxed) {
+                                return Err("已取消".into());
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        }
+                        // 导入器刚更新过清单，重读后再判就绪
+                        let manifest = read_imported_manifest(dir);
+                        if let Some(len) = wheel_locally_ready(dir, file, official, &manifest) {
+                            break Ok(len);
+                        }
+                        // 导入没成（校验失败/构建不符）：继续补下这一个文件
+                        continue;
+                    }
+                    other => break other,
+                }
+            }
             .map_err(|e| format!("{pkg}：{e}"))?;
             done_before += written;
             let _ = on_event.send(RuntimeEvent::Log {
                 line: format!(" Downloaded {pkg}"),
             });
             paths.push(dest);
+            idx += 1;
         }
         Ok(paths)
     })
@@ -1430,6 +1510,58 @@ async fn head_content_length(client: &reqwest::Client, url: &str) -> Option<u64>
 // ============================================================
 // torch 轮子离线导入（第三方渠道下载一次 → 多设备复用）
 // ============================================================
+
+/// torch 轮子「离线导入进行中」标志。
+///
+/// 导入与轮子补齐下载都会写 `torch-wheels/` 下的**同名文件**，并行写会互相
+/// 破坏。导入器在导入全程置位（Drop guard 保证任何退出路径复位）：
+/// - 下载器的写循环检测到它就**停笔让路**（返回 [`WHEELS_YIELD_TO_IMPORT`]）；
+/// - 下载器在文件粒度上检测到它就**先等待**，导入结束后重查本地就绪，
+///   命中则直接复用 —— 用户以导入为准，补齐只补缺的部分，不再显示
+///   「下载中」与导入打架。
+static WHEELS_IMPORTING: AtomicBool = AtomicBool::new(false);
+
+/// 轮子下载器当前正在写的轮子文件名（None = 没有在写）。
+/// 导入器截断写同名文件前等它让出，保证截断发生在下载器停笔之后。
+static WHEELS_DOWNLOADING: Mutex<Option<String>> = Mutex::new(None);
+
+/// 下载器向调用方表达「给离线导入让路」的错误标记
+const WHEELS_YIELD_TO_IMPORT: &str = "TORCH_YIELD_TO_IMPORT";
+
+/// 导入器等待下载器让出同名文件的兜底上限：下载器有 120s 单次读超时，
+/// 10 分钟内必然醒（要么完成要么报错），超过只能如实报错而不是死等
+const WHEELS_YIELD_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// 导入全程的标志复位守卫（panic / 错误返回都不会把标志留在置位态）
+struct WheelsImportGuard;
+impl Drop for WheelsImportGuard {
+    fn drop(&mut self) {
+        WHEELS_IMPORTING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 导入器等待下载器让出 `file` 的写入（下载器看到导入标志会在下一个
+/// 数据块停笔并注销登记）。超时如实报错，不与下载器交错写坏文件。
+fn wait_wheels_downloader_yield(file: &str) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + WHEELS_YIELD_WAIT_TIMEOUT;
+    loop {
+        let current = WHEELS_DOWNLOADING
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(None);
+        match current {
+            Some(f) if f == file => {
+                if std::time::Instant::now() > deadline {
+                    return Err(format!(
+                        "轮子下载正在进行（{f}），请先取消安装再导入，避免两者同时写同一文件"
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            _ => return Ok(()),
+        }
+    }
+}
 
 /// 导入清单：记录"已通过校验导入"的轮子与其大小。
 /// 安装的跳过判据据此放行 —— 没有清单、大小也对不上的陌生文件不会被当作已就绪。
@@ -1466,6 +1598,75 @@ pub struct TorchImportOutcome {
     pub variant: &'static str,
 }
 
+/// 导入过程事件（经 Tauri Channel 推给前端，展示"正在处理哪个轮子、复制到哪了"）。
+/// 没有 Channel 时事件静默丢弃，导入流程不受影响。
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TorchImportEvent {
+    /// 开始处理：先校验文件名规则与 zip 结构
+    Start { file: String, size: u64 },
+    /// 校验通过，开始复制
+    Copying { file: String, total: u64 },
+    /// 复制进度（字节；每约 8MB 一次，不刷爆 IPC）
+    Progress { file: String, copied: u64, total: u64 },
+    /// 该轮子处理完成
+    Done { file: String, skipped: bool },
+}
+
+/// 复制进度事件的推送间隔：3.2GB 的大轮子按 8MB 粒度推约 400 次事件，
+/// 进度平滑且不洪泛 IPC 通道
+const IMPORT_PROGRESS_EMIT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 分块复制轮子并推送进度（`std::fs::copy` 是一次性调用，拿不到中间进度；
+/// 3.2GB 的大轮子必须让 UI 看到复制到了哪）。返回实际复制的字节数。
+fn copy_wheel_with_progress(
+    src: &Path,
+    dest: &Path,
+    file: &str,
+    total: u64,
+    on_event: &Channel<TorchImportEvent>,
+) -> Result<u64, String> {
+    use std::io::{Read, Write};
+    let mut reader =
+        std::fs::File::open(src).map_err(|e| format!("读取源文件失败（{file}）：{e}"))?;
+    let mut writer =
+        std::fs::File::create(dest).map_err(|e| format!("创建目标文件失败（{file}）：{e}"))?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut copied = 0u64;
+    let mut since_emit = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("读取源文件失败（{file}）：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("写入目标文件失败（{file}）：{e}"))?;
+        copied += n as u64;
+        since_emit += n as u64;
+        if since_emit >= IMPORT_PROGRESS_EMIT_BYTES {
+            since_emit = 0;
+            let _ = on_event.send(TorchImportEvent::Progress {
+                file: file.to_string(),
+                copied,
+                total,
+            });
+        }
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("刷盘失败（{file}）：{e}"))?;
+    // 收尾再推一次终值，保证 UI 收到 100%
+    let _ = on_event.send(TorchImportEvent::Progress {
+        file: file.to_string(),
+        copied,
+        total,
+    });
+    Ok(copied)
+}
+
 /// 导入用户通过第三方渠道下载的 torch 轮子：校验 → 复制进缓存目录 → 登记。
 ///
 /// 校验三层（都在导入时做，之后安装只信清单与大小）：
@@ -1475,7 +1676,10 @@ pub struct TorchImportOutcome {
 ///    的问题经由导入渠道复发；
 /// 2. **zip 结构**：wheel 是 zip，须含包体与 dist-info/METADATA（损坏包在此拦下）；
 /// 3. **复制完整性**：复制字节数与源文件一致后才登记清单。
-pub fn import_torch_wheels(files: &[String]) -> Result<TorchImportOutcome, String> {
+pub fn import_torch_wheels(
+    files: &[String],
+    on_event: &Channel<TorchImportEvent>,
+) -> Result<TorchImportOutcome, String> {
     let variant = torch_variant_for_device();
     if variant == TorchVariant::UnsupportedMacIntel {
         return Err(TorchVariant::UnsupportedMacIntel.reason());
@@ -1492,34 +1696,47 @@ pub fn import_torch_wheels(files: &[String]) -> Result<TorchImportOutcome, Strin
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建轮子缓存目录失败：{e}"))?;
     let mut manifest = read_imported_manifest(&dir);
 
+    // 导入全程置位：轮子补齐下载看到它就让路（见 WHEELS_IMPORTING 的说明）
+    let _import_guard = WheelsImportGuard;
+
     let mut imported = Vec::new();
     let mut skipped = Vec::new();
     for raw in files {
         let src = Path::new(raw);
-        let name_str = src
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let pkg = validate_wheel_name(&name_str, variant)?;
-        validate_wheel_zip(src, pkg)?;
         let file_name = src
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        let dest = dir.join(&file_name);
         let src_size = std::fs::metadata(src)
             .map_err(|e| format!("读取源文件失败（{file_name}）：{e}"))?
             .len();
+        // 先告知 UI 开始处理（校验阶段），再逐层校验
+        let _ = on_event.send(TorchImportEvent::Start {
+            file: file_name.clone(),
+            size: src_size,
+        });
+        let pkg = validate_wheel_name(&file_name, variant)?;
+        validate_wheel_zip(src, pkg)?;
+        let dest = dir.join(&file_name);
         if src_size == 0 {
             return Err(format!("{file_name}：源文件是空的"));
         }
         if std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) == src_size {
             skipped.push(file_name.clone());
+            let _ = on_event.send(TorchImportEvent::Done {
+                file: file_name.clone(),
+                skipped: true,
+            });
         } else {
-            let copied =
-                std::fs::copy(src, &dest).map_err(|e| format!("复制轮子失败（{file_name}）：{e}"))?;
+            // 安装（补齐）可能正在下载同名轮子：等它停笔再截断写，
+            // 避免两个写者交错把文件写坏
+            wait_wheels_downloader_yield(&file_name)?;
+            let _ = on_event.send(TorchImportEvent::Copying {
+                file: file_name.clone(),
+                total: src_size,
+            });
+            let copied = copy_wheel_with_progress(src, &dest, &file_name, src_size, on_event)?;
             if copied != src_size {
                 let _ = std::fs::remove_file(&dest);
                 return Err(format!(
@@ -1529,6 +1746,10 @@ pub fn import_torch_wheels(files: &[String]) -> Result<TorchImportOutcome, Strin
                 ));
             }
             imported.push(file_name.clone());
+            let _ = on_event.send(TorchImportEvent::Done {
+                file: file_name.clone(),
+                skipped: false,
+            });
         }
         manifest.insert(file_name, src_size);
     }
@@ -1816,6 +2037,13 @@ async fn download_wheel_resume(
             // **保留半成品**：这是显式缓存目录，下次从断点继续（区别于临时目录）
             file.flush().await.ok();
             return Err("已取消".into());
+        }
+        // 离线导入进行中 → 立即停笔让路：导入是用户主动动作且优先级更高，
+        // 两个写者同时写同一轮子文件会互相破坏。外层等导入结束后会重查
+        // 本地就绪（命中则复用导入的轮子，不再下载）
+        if WHEELS_IMPORTING.load(Ordering::SeqCst) {
+            file.flush().await.ok();
+            return Err(WHEELS_YIELD_TO_IMPORT.into());
         }
         file.write_all(&chunk).await.map_err(|e| format!("写入失败：{e}"))?;
         written += chunk.len() as u64;
@@ -2409,9 +2637,12 @@ const INDEX_ENTRY_SCRIPT: &str = r#"# -*- coding: utf-8 -*-
 import argparse
 import errno
 import gc
+import hashlib
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 import traceback
@@ -2455,6 +2686,159 @@ def is_commit_shortage(exc) -> bool:
             or "页面文件太小" in text  # 中文 Windows 的本地化文案
             or "paging file is too small" in text
             or "Allocator: not enough memory" in text)
+
+
+# IndexTTS-2.5 构造模型时加载的辅助模型（相对 <model-dir>/hf_cache）。
+# 与应用 Rust 侧 download.rs 的 INDEX_AUX_REPOS 是同一份清单：应用会在启动本脚本前
+# 把缺的文件补齐（带进度、可续传），这里只做最后一道确认 —— 官方 infer_v2_5.py
+# 发现文件缺失时会在**本进程里**静默联网下载（约 4.7GB，界面只剩一条不动的进度），
+# 2026-12-05 用户实测即「试听卡住」。宁可在这里给出可操作的提示。
+# ⚠️ 以下 check_aux_models / find_ffmpeg / ensure_readable_ref 与语料批量脚本
+# （engine/mtts_engine/sources.py 的 INDEX_BATCH_SCRIPT）是同一段实现的两份拷贝，
+# 两边脚本都刻意自包含（不 import mtts_engine 包）；改其中一份必须同步另一份。
+AUX_MODEL_FILES = (
+    "w2v-bert-2.0/config.json",
+    "w2v-bert-2.0/model.safetensors",
+    "w2v-bert-2.0/preprocessor_config.json",
+    "campplus_cn_common.bin",
+    "bigvgan/config.json",
+    "bigvgan/bigvgan_generator.pt",
+)
+
+
+def check_aux_models(model_dir):
+    """确认辅助模型齐备；缺失时打印清单并抛错，绝不触发联网下载。"""
+    cache = Path(model_dir) / "hf_cache"
+    missing = []
+    for rel in AUX_MODEL_FILES:
+        p = cache / rel
+        try:
+            ok = p.is_file() and p.stat().st_size > 0
+        except OSError:
+            ok = False
+        if not ok:
+            missing.append(rel)
+    if missing:
+        print("[mt] 辅助模型不完整，缺少：" + "、".join(missing))
+        print("[mt] 请重新点一次「合成试听」（应用会自动补齐后再合成），"
+              "或在设置页重新下载 IndexTTS-2.5 权重")
+        # 最后一行保持精简：Rust 侧取 stderr 最后一行作为失败提示
+        raise RuntimeError(f"辅助模型不完整（缺 {len(missing)} 个文件），详见上方日志")
+
+
+# libsndfile（soundfile）读不了的格式要靠 ffmpeg 解码。候选顺序与
+# engine/mtts_engine/util.py::find_ffmpeg 一致：显式环境变量 → PATH → 常见分发目录
+# （Windows 上这些桌面软件会随包分发 ffmpeg）。
+FFMPEG_TIMEOUT_S = 1800  # 单次解码上限：异常文件不能把试听永久挂住
+
+
+def find_ffmpeg():
+    """定位 ffmpeg；找不到返回 None（由调用方给出人话提示，不在这里抛错）。"""
+    exe = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    explicit = os.environ.get("MTTS_FFMPEG", "").strip()
+    if explicit and Path(explicit).is_file():
+        return explicit
+    hit = shutil.which("ffmpeg")
+    if hit:
+        return hit
+    candidates = [
+        # B 站客户端按用户目录展开，不写死用户名
+        os.path.join(os.environ.get("APPDATA") or "", "bilibili", "ffmpeg", exe),
+        "C:/Users/LY/Desktop/LosslessCut-win-x64/resources/" + exe,
+        "C:/Users/LY/Desktop/Topaz Video AI/App/Topaz Video AI/" + exe,
+    ]
+    # ffprobe 同目录：LosslessCut 这类分发把 ffmpeg / ffprobe 放在一起
+    for probe in (os.environ.get("MTTS_FFPROBE", "").strip(), shutil.which("ffprobe") or ""):
+        if probe:
+            candidates.append(str(Path(probe).with_name(exe)))
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def _remove_quietly(path):
+    """删临时文件；不存在或被占用都忽略。"""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def ensure_readable_ref(path, cache_dir):
+    """参考音频准入第 0 步：确认 libsndfile 能读；读不了就用 ffmpeg 解成 WAV。
+
+    以 soundfile 能否打开为准（而不是看扩展名）：下游降噪、音色对齐与 IndexTTS 的
+    librosa.load 全部经由 libsndfile —— 这里能读 = 下游都能读。
+    wav / mp3 / flac / ogg 原样返回（零改动）；m4a / aac / wma / mp4 / mkv 等
+    解成 WAV 后返回缓存路径。返回 (路径, 说明文字或 None)。
+
+    解码**只解码，不做任何有损处理**：不加 -ar / -ac（保持原生采样率与声道），
+    输出 32-bit 线性 PCM（整数格式，播放器兼容性与 16-bit WAV 相同）：
+    - m4a 里若本就是无损编码（ALAC 16/24-bit、PCM），解出来与源**逐样本一致**；
+    - 有损编码（AAC / MP3 等）的解码器输出是 32-bit float（24 位尾数），写成 32-bit
+      整数只保留到第 31 位（误差 ≤ 2^-31，约 -186 dBFS），低于 float 自身的分辨率。
+    注意 m4a 常见的 AAC 本身是有损编码：解码不会让它「变无损」，但也不会再引入新损失。
+    （2026-12-05 实测：24-bit 输出时 ffmpeg 3.0.1 的 float→int 是截断，误差恰为
+    24-bit 的 1 个 LSB；改 32-bit 后该项误差消失。）
+    """
+    import soundfile as sf
+    src = Path(path)
+    reason = ""
+    try:
+        with sf.SoundFile(str(src)) as f:
+            if f.frames > 0:
+                return str(src), None  # libsndfile 直接可读：原样使用
+        reason = "文件里没有音频帧"
+    except Exception as e:  # noqa: BLE001 - 任何打开失败都走解码
+        # libsndfile 的报错带完整路径与换行，压成一句再进日志
+        reason = " ".join(str(e).split())
+    print(f"[mt] reference: libsndfile 无法直接读取 {src.name}（{reason}），改用 ffmpeg 解码")
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise RuntimeError(
+            f"参考音频 {src.name} 的格式需要 ffmpeg 解码（libsndfile 不支持该格式），"
+            "但找不到 ffmpeg。请安装 ffmpeg 到 PATH，或用环境变量 MTTS_FFMPEG "
+            "指向 ffmpeg.exe；也可以先把该文件另存为 wav 再试听。")
+
+    # 按源文件内容哈希缓存：同一个文件再试听不重复解码，源文件被替换后自动重解
+    digest = hashlib.sha256()
+    with open(src, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    out = Path(cache_dir) / f"{src.stem[:40]}.{digest.hexdigest()[:16]}.wav"
+    if out.is_file() and out.stat().st_size > 44:
+        info = sf.info(str(out))
+        return str(out), (f"命中解码缓存：{info.samplerate} Hz / {info.channels} 声道 / "
+                          f"{info.subtype} / {info.duration:.2f} 秒")
+    Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f"{out.stem}.{os.getpid()}.tmp.wav")
+    # 只解码、不重采样、不混单声道；-map 0:a:0 取第一条音轨（视频文件同样适用）。
+    # pcm_s32le：整数 PCM 里精度最高的常见格式，有损/无损编码的解码结果都原样保留
+    cmd = [ffmpeg, "-v", "error", "-nostdin", "-y", "-i", str(src),
+           "-map", "0:a:0", "-vn", "-sn", "-dn",
+           "-c:a", "pcm_s32le", "-f", "wav", str(tmp)]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, timeout=FFMPEG_TIMEOUT_S,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        _remove_quietly(tmp)
+        raise RuntimeError(f"ffmpeg 解码 {src.name} 超时（{FFMPEG_TIMEOUT_S} 秒），已中止")
+    if proc.returncode != 0 or not tmp.is_file() or tmp.stat().st_size <= 44:
+        _remove_quietly(tmp)
+        err = " ".join(proc.stderr.decode("utf-8", "replace").split())
+        raise RuntimeError(
+            f"ffmpeg 解码 {src.name} 失败（退出码 {proc.returncode}）：{err[-300:]}")
+    info = sf.info(str(tmp))
+    if info.frames <= 0:
+        _remove_quietly(tmp)
+        raise RuntimeError(f"{src.name} 里没有可用的音频轨（解不出任何音频帧）")
+    os.replace(tmp, out)
+    note = (f"已解码为 {info.subtype} WAV：{info.samplerate} Hz / {info.channels} 声道 / "
+            f"{info.duration:.2f} 秒（原生采样率与声道，未重采样）")
+    return str(out), note
 
 
 def load_denoise_module(engine_dir):
@@ -2600,6 +2984,19 @@ def main() -> None:
         else:
             use_accel = device != "cpu" and vram_gb >= 12.0
 
+        # ── 辅助模型完整性确认（缺失即给出明确提示，不让 IndexTTS 静默联网下载）──
+        check_aux_models(args.model_dir)
+
+        # ── 参考音频准入第 0 步：格式可读性 ──
+        # 放在装载模型**之前**：解码失败（例如找不到 ffmpeg）不必白等一分钟、
+        # 白占十几 GB 内存把模型装完才发现。m4a 等格式在这一步解成 WAV，
+        # 之后降噪 / 音色对齐 / IndexTTS 拿到的都是 libsndfile 可读的路径。
+        ref_src, ref_note = ensure_readable_ref(
+            args.ref, Path(args.out).with_name(".ref_wav"))
+        if ref_note:
+            print(f"[mt] reference: {Path(args.ref).name} -> {ref_src}")
+            print(f"[mt] reference: {ref_note}")
+
         # ── 模型装载：对「系统提交内存瞬时耗尽」有界重试 ─────────────
         # 只重试 is_commit_shortage 认定的那类失败，其余异常原样抛出（行为不变）。
         for attempt in range(1, COMMIT_RETRIES + 1):
@@ -2638,7 +3035,7 @@ def main() -> None:
         # denoise_wav(stage="reference") 现在会：统一 22.05 kHz → 压掉笑声 /
         # 掌声等宽带爆发 → 自动裁 3~8 秒最干净的单人语音段 → 谱门净化。
         # 谱门只压稳态背景声，非稳态异常声必须靠这一步拦在音色/情感编码器之外。
-        ref_for_tts = args.ref
+        ref_for_tts = ref_src
         clean_ref = None
         emo_alpha = 1.0      # 官方默认 = 参考同时作情感参考且全强度
         rq = {}
@@ -2646,7 +3043,7 @@ def main() -> None:
             try:
                 clean_ref = str(Path(args.out).with_name(
                     "." + Path(args.out).stem + ".ref_clean.wav"))
-                rinfo = dn.denoise_wav(args.ref, clean_ref, stage="reference")
+                rinfo = dn.denoise_wav(ref_src, clean_ref, stage="reference")
                 ref_for_tts = clean_ref
                 rq = rinfo.get("reference", {})
                 emo_alpha = float(rq.get("emo_alpha", 1.0))
@@ -2659,7 +3056,8 @@ def main() -> None:
                     print("[mt] reference quality: " + json.dumps(rq, ensure_ascii=False))
             except Exception as e:  # noqa: BLE001 - 降噪失败不能让试听整体失败
                 print(f"[mt] denoise reference failed (using raw audio): {e}")
-                ref_for_tts = args.ref
+                # 退回的「原始音频」是 libsndfile 可读的那一份（m4a 已在上一步解码）
+                ref_for_tts = ref_src
                 clean_ref = None
                 emo_alpha = 0.5   # 未经净化的参考：削弱情感通道，但不能归零
         if args.emo_alpha is not None:
@@ -2978,6 +3376,167 @@ fn for_each_line_lossy<R: std::io::BufRead>(mut reader: R, mut f: impl FnMut(Str
     }
 }
 
+/// 字节数 → 人话体积（`2.16 GB` / `28.0 MB` / `1.9 KB`）
+fn bytes_text(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let v = bytes as f64;
+    if v >= KB * KB * KB {
+        format!("{:.2} GB", v / (KB * KB * KB))
+    } else if v >= KB * KB {
+        format!("{:.1} MB", v / (KB * KB))
+    } else if v >= KB {
+        format!("{:.1} KB", v / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// 按**字符边界**截断，保证结果不超过 `max_bytes` 字节（`max_bytes >= 1`）。
+///
+/// 此前失败提示直接 `&last[..200]`：那是按字节切片，stderr 最后一行中英混排时
+/// 第 200 字节很可能落在一个多字节字符中间，切片当场 panic —— 用户看到的会是
+/// 「合成任务异常」而不是真因（2026-12-05 用 rustc 实证）。
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// 合成前补齐推理要用的辅助模型（IndexTTS-2.5 的 w2v-bert / CAMPPlus / BigVGAN）。
+///
+/// ## 为什么必须由应用来做（2026-12-05 用户实测）
+/// 官方推理代码发现辅助模型缺失时，会在**合成进程里**静默联网下载，
+/// 界面上只有一条停在 67% 的进度、没有任何说明 —— 用户以为卡死点了取消；
+/// 而取消后目录已存在，下一次构造直接跳过下载、按本地加载缺文件的目录而报错，
+/// 不会再自己恢复。
+///
+/// 这里改为：先判缺 → 缺了就用应用自己的下载器补齐（分片并发、断点续传、
+/// 哈希校验、可取消，进度与日志推到试听界面）→ 再启动合成进程。
+/// 已齐备时只做一次元数据比对，不联网、不读大文件。
+///
+/// 返回 `Ok(())` 表示辅助模型已齐备（无论是否经过下载；下载耗时写进日志）。
+/// 用户取消返回 `Err("已取消")`（与合成取消同一口径，前端据此不按失败显示）。
+async fn ensure_aux_models(
+    engine_id: &str,
+    model_dir: &Path,
+    on_event: &Channel<SynthEvent>,
+) -> Result<(), String> {
+    let missing = crate::download::aux_models_missing(engine_id, model_dir);
+    if missing.is_empty() {
+        // 已齐备：不联网、不读大文件；顺手清掉官方下载路径可能留下的半成品
+        crate::download::cleanup_hub_partials(model_dir);
+        return Ok(());
+    }
+    let need = crate::download::aux_missing_bytes(engine_id, model_dir);
+    let _ = on_event.send(SynthEvent::Log {
+        line: format!(
+            "[mt] aux download: 首次合成需要下载辅助模型（{}），约 {}，仅此一次；\
+             中途取消会保留已下载分片，再次试听时续传",
+            missing.join("、"),
+            bytes_text(need)
+        ),
+    });
+
+    // 下载事件 → 试听事件：日志行带固定前缀，前端据此前缀把阶段识别为「下载辅助模型」
+    let sink = on_event.clone();
+    let bridge: Channel<crate::download::DownloadEvent> = Channel::new(move |body| {
+        let tauri::ipc::InvokeResponseBody::Json(json) = body else {
+            return Ok(());
+        };
+        // 下载器的事件流与前端无直接关系，解析失败只少一条日志，不影响下载本身
+        let Ok(event) = serde_json::from_str::<crate::download::DownloadEvent>(&json) else {
+            return Ok(());
+        };
+        let line = match &event {
+            crate::download::DownloadEvent::Started {
+                files_total,
+                bytes_total,
+                ..
+            } => Some(format!(
+                "[mt] aux download: 开始下载 {files_total} 个文件，共 {}",
+                bytes_text(*bytes_total)
+            )),
+            crate::download::DownloadEvent::FileStart {
+                path,
+                index,
+                files_total,
+            } => Some(format!(
+                "[mt] aux download: [{}/{}] {path}",
+                index + 1,
+                files_total
+            )),
+            crate::download::DownloadEvent::FileDone { path, skipped: true } => {
+                Some(format!("[mt] aux download: {path} 已在位且校验一致，跳过"))
+            }
+            crate::download::DownloadEvent::FileDone { .. } => None,
+            crate::download::DownloadEvent::Progress { .. } => None,
+            crate::download::DownloadEvent::Finished { .. } => {
+                Some("[mt] aux download: 辅助模型全部就位".to_string())
+            }
+            crate::download::DownloadEvent::Error { message } => {
+                Some(format!("[mt] aux download: 失败：{message}"))
+            }
+        };
+        if let Some(line) = line {
+            let _ = sink.send(SynthEvent::Log { line });
+        }
+        if let crate::download::DownloadEvent::Progress { percent, .. } = event {
+            let _ = sink.send(SynthEvent::Progress { percent });
+        }
+        Ok(())
+    });
+
+    let keep_partial = crate::settings::settings_snapshot().keep_partial_downloads;
+    let control = Arc::new(crate::download::DownloadControl::new(keep_partial));
+    let started = std::time::Instant::now();
+    // 下载丢进异步任务（'static）：引擎名与目录都按值带进去，外层只留取消句柄
+    let engine = engine_id.to_string();
+    let engine_dir_owned = model_dir.to_path_buf();
+    let poll_control = control.clone();
+    let task = tokio::spawn(async move {
+        crate::download::download_aux_models(&engine, engine_dir_owned, control, bridge).await
+    });
+    // 等待下载结束：每 200ms 看一次取消标记（与合成子进程的轮询同口径），
+    // 取消命令只需置位标记，这里负责把它转交给下载器
+    let outcome = loop {
+        if task.is_finished() {
+            break task.await;
+        }
+        if SYNTH_CANCEL.load(Ordering::SeqCst) {
+            poll_control.cancel(None);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    let downloaded = match outcome {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => {
+            return Err(if e.contains("已取消") {
+                "已取消".to_string()
+            } else {
+                format!("辅助模型下载失败：{e}（已下载的分片会保留，稍后重试会续传）")
+            })
+        }
+        Err(e) => return Err(format!("辅助模型下载任务异常：{e}")),
+    };
+    // 取消与下载完成同时发生时以取消为准（用户的意图优先，不继续装模型）
+    if SYNTH_CANCEL.load(Ordering::SeqCst) {
+        return Err("已取消".into());
+    }
+    let _ = on_event.send(SynthEvent::Log {
+        line: format!(
+            "[mt] aux download: 完成，本次下载 {}，用时 {} 秒；开始装载模型",
+            bytes_text(downloaded),
+            started.elapsed().as_secs()
+        ),
+    });
+    Ok(())
+}
+
 pub async fn synthesize(
     engine_id: &str,
     ref_audio: String,
@@ -3027,6 +3586,24 @@ pub async fn synthesize(
     // 音色对齐（默认开启）：多种子候选择优 + 零相位限幅包络 EQ，
     // 抑制零样本克隆的「变薄/变亮/音区漂移」，见 engine/mtts_engine/timbre.py。
     let timbre = crate::settings::timbre_match_enabled();
+
+    // 互斥闸门：拿到位后才进入「辅助模型补齐 + 阻塞合成任务」。
+    // 闸门必须罩住下面的辅助模型补下载 —— 否则连点两次试听会有两个下载
+    // 同时往 hf_cache 写同一个文件。放在所有可能提前返回的检查之后：
+    // 从这里到函数末尾没有 `?` 提前返回，闸门统一在 spawn_blocking 结束后释放
+    // （预检失败那条出口自己释放）。
+    if SYNTH_RUNNING.swap(true, Ordering::SeqCst) {
+        return Err("已有合成任务正在进行（显存只够同时跑一个），请等它完成后再试".into());
+    }
+    // 清掉上一次的取消标记（闸门保证同一时刻只有一个合成任务）
+    SYNTH_CANCEL.store(false, Ordering::SeqCst);
+
+    // ── 辅助模型预检：缺了先补齐（带进度、可取消、可续传），再启动合成进程 ──
+    // 官方推理代码的补下载发生在合成进程里且没有界面反馈，详见 ensure_aux_models。
+    if let Err(e) = ensure_aux_models(engine_id, &model_dir, &on_event).await {
+        SYNTH_RUNNING.store(false, Ordering::SeqCst);
+        return Err(e);
+    }
 
     // 有入口脚本的环境（源码仓库路线）：python <script> --ref …
     // 否则退回 CLI 入口：<cli> synth --ref …
@@ -3084,13 +3661,8 @@ pub async fn synthesize(
         cmd.creation_flags(0x0800_0000);
     }
 
+    // 计时从合成子进程启动前开始：辅助模型补下载的耗时不计入「本次合成耗时」
     let started = std::time::Instant::now();
-    // 互斥闸门：拿到位后才进入阻塞任务；无论成败，await 结束后立刻释放
-    if SYNTH_RUNNING.swap(true, Ordering::SeqCst) {
-        return Err("已有合成任务正在进行（显存只够同时跑一个），请等它完成后再试".into());
-    }
-    // 清掉上一次的取消标记（闸门保证同一时刻只有一个合成任务）
-    SYNTH_CANCEL.store(false, Ordering::SeqCst);
     // 进度事件用克隆副本进阻塞线程，外层保留一份用于最终 Done 事件
     let log_ev = on_event.clone();
     // 完整日志落盘：UI 只能滚动看尾部，且异常退出时最后一段可能没有换行符
@@ -3219,14 +3791,19 @@ pub async fn synthesize(
                 return Ok((elapsed, out_path, String::new()));
             }
             // 失败信息带上 stderr 最后一行 —— 大多数失败（依赖缺失/权重损坏/显存不足）
-            // 的真因就在最后一行；完整栈在同名 .log 里
+            // 的真因就在最后一行；完整栈在同名 .log 里。
+            // 截断必须按字符边界：按字节切进多字节字符会 panic（见 truncate_utf8）
             let last = err_lines
                 .iter()
                 .rev()
                 .find(|l| !l.trim().is_empty())
                 .cloned()
                 .unwrap_or_default();
-            let tail = if last.len() > 200 { format!("{}…", &last[..200]) } else { last };
+            let tail = if last.len() > 200 {
+                format!("{}…", truncate_utf8(&last, 200))
+            } else {
+                last
+            };
             return Err(format!(
                 "合成失败（退出码 {:?}）。最后日志：{}。完整日志：{}",
                 status.code(),
@@ -3280,6 +3857,42 @@ pub fn read_data_file(path: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ══════════════ 失败提示截断（2026-12-05：按字节切进多字节字符会 panic）══════════════
+
+    /// 旧实现 `&last[..200]` 在中英混排长行的第 200 字节切进汉字时直接 panic，
+    /// 用户看到的是「合成任务异常」而不是真因。新实现必须落在字符边界上，
+    /// 结果不超过上限，且是原文的合法前缀。
+    #[test]
+    fn truncate_utf8_stays_on_char_boundaries() {
+        // 纯 ASCII：恰好截到上限
+        let ascii = "a".repeat(300);
+        assert_eq!(truncate_utf8(&ascii, 200).len(), 200);
+        // 不超限：原样返回
+        assert_eq!(truncate_utf8("短行", 200), "短行");
+        // 纯汉字：每字 3 字节，第 200 字节落在第 67 个字中间 → 回退到 198 字节
+        let han = "汉".repeat(100);
+        let cut = truncate_utf8(&han, 200);
+        assert_eq!(cut.len(), 198);
+        assert_eq!(cut.chars().count(), 66);
+        // 混排（英文 + 汉字 + emoji）：不 panic，且是原文前缀
+        let mixed = format!("RuntimeError: {}{}", "错误".repeat(80), "🚨");
+        let cut = truncate_utf8(&mixed, 200);
+        assert!(cut.len() <= 200);
+        assert!(mixed.starts_with(cut));
+        // 上限恰好落在边界上：不多退
+        assert_eq!(truncate_utf8("ab你", 3), "ab");
+        assert_eq!(truncate_utf8("ab你", 5), "ab你");
+    }
+
+    /// 体积文案：GB 两位小数、MB/KB 一位、字节原样（辅助模型下载提示用）
+    #[test]
+    fn bytes_text_picks_a_readable_unit() {
+        assert_eq!(bytes_text(512), "512 B");
+        assert_eq!(bytes_text(1536), "1.5 KB");
+        assert_eq!(bytes_text(28_036_335), "26.7 MB");
+        assert_eq!(bytes_text(2_322_063_736), "2.16 GB");
+    }
 
     // ══════════════ 下载进度累加器（v4.5）══════════════
 

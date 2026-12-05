@@ -9,7 +9,7 @@
  */
 defineOptions({ name: "wizard" });
 
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onActivated, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { toast } from "vue-sonner";
 import {
@@ -198,13 +198,38 @@ function revokeAudioUrl() {
 }
 
 /** 读取参考音频为 Blob URL（原声对比播放用；素材均落盘在数据目录内）。
- *  MIME 按扩展名给出（素材可能是 mp3/wav/m4a），Audio 元素也能自行嗅探。 */
+ *  MIME 按扩展名给出（素材可能是 mp3/wav/m4a），Audio 元素也能自行嗅探。
+ *
+ *  旧实现只判断「有没有 Blob」：切换素材后旧 URL 还在，合成完成后的自动加载
+ *  与手动按钮全被守卫挡掉，播放器一直放上一次素材的原声（用户实测）。
+ *  现在按「URL 对应哪个素材」判断：同素材复用，换了素材就释放旧 URL 重新加载。 */
+let refAudioPendingFor = ""; // 正在加载的素材路径（非响应式：只用于并发判重）
 async function loadRefAudio() {
-  if (refAudioUrl.value || refAudioLoading.value || !refAudio.value) return;
+  const target = refAudio.value;
+  if (!target) {
+    // 素材被清空（重置向导等）：原声播放器一并撤下
+    if (refAudioUrl.value) {
+      URL.revokeObjectURL(refAudioUrl.value);
+      refAudioUrl.value = "";
+    }
+    return;
+  }
+  // 已是当前素材的原声：无需重读
+  if (refAudioUrl.value && refAudioLoadedFor.value === target) return;
+  // 同一素材正在加载中：不重复发起（换了素材则继续往下，让旧请求作废）
+  if (refAudioLoading.value && refAudioPendingFor === target) return;
+  // 换了素材：先释放旧 Blob（播放器随 v-if 消失，加载完成后换新内容）
+  if (refAudioUrl.value) {
+    URL.revokeObjectURL(refAudioUrl.value);
+    refAudioUrl.value = "";
+  }
   refAudioLoading.value = true;
+  refAudioPendingFor = target;
   try {
-    const bytes = await fetchDataFileBytes(refAudio.value);
-    const ext = refAudio.value.split(".").pop()?.toLowerCase() ?? "";
+    const bytes = await fetchDataFileBytes(target);
+    // 读取期间用户又切换了素材：丢弃过期结果（新素材的请求自会写入）
+    if (refAudio.value !== target) return;
+    const ext = target.split(".").pop()?.toLowerCase() ?? "";
     const mime =
       ext === "mp3" ? "audio/mpeg"
       : ext === "m4a" || ext === "aac" ? "audio/aac"
@@ -212,10 +237,11 @@ async function loadRefAudio() {
       : ext === "flac" ? "audio/flac"
       : "audio/wav";
     refAudioUrl.value = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime }));
+    refAudioLoadedFor.value = target;
   } catch (e) {
     toast.error(`读取原声参考失败：${e instanceof Error ? e.message : String(e)}`);
   } finally {
-    refAudioLoading.value = false;
+    if (refAudioPendingFor === target) refAudioLoading.value = false;
   }
 }
 
@@ -310,6 +336,12 @@ onMounted(async () => {
   void store.loadEngineEnvOf("index").catch(() => null);
   void loadVoiceEngine().catch(() => null);
 });
+// KeepAlive 缓存的页面不会重跑 onMounted：从设置页装完环境切回来时，
+// 必须在"恢复可见"这个时机重新拉一次试听环境状态，否则一直显示
+// 挂载时的旧快照（曾实测：设置页"引擎已就绪"，向导却提示"未就绪"）
+onActivated(() => {
+  void store.loadEngineEnvOf("index").catch(() => null);
+});
 onUnmounted(() => {
   unlistenDrop?.();
   revokeAudioUrl();
@@ -335,6 +367,8 @@ const audioUrl = ref("");
 /** 原声参考的 Blob URL（试听完成后自动加载，供"原声 vs 合成"并排对比） */
 const refAudioUrl = ref("");
 const refAudioLoading = ref(false);
+/** 当前 Blob 对应的素材路径：切换素材据此判断要不要重读（loadRefAudio 使用） */
+const refAudioLoadedFor = ref("");
 /** 两个 audio 元素的引用：播放互锁用（2026-11-22 用户建议——
  *  原声与合成同时出声会让 A/B 对比失效） */
 const synthAudioEl = ref<HTMLAudioElement | null>(null);
@@ -345,6 +379,14 @@ function onSynthPlay() {
 function onRefPlay() {
   synthAudioEl.value?.pause();
 }
+
+/** 切换参考素材时自动换原声（对比基准必须跟着素材走）。
+ *  此前只在合成完成后加载一次，且旧 Blob 存在时守卫直接返回，
+ *  切素材后播放器仍放上一次的原声（用户实测）。
+ *  watch 必须在 refAudio 声明之后注册（const 的暂时性死区）。 */
+watch(refAudio, () => {
+  void loadRefAudio();
+});
 
 /** 视频类扩展名：不适合直接做参考音（需要先提音轨） */
 const VIDEO_EXT = ["mp4", "mkv", "mov", "avi", "webm"];
@@ -448,8 +490,23 @@ const synthDevice = ref<{ torch: string; cuda: string | null; device: string } |
 /** 推理步数进度（0-100，来自子进程 tqdm 帧的真实步数；新一段推理开始时归零） */
 const synthProgress = ref(0);
 
-/** 状态行文案：推理段有真实步数时优先展示百分比，否则退回阶段文案 */
+/**
+ * 是否正在补下载辅助模型（仅首次合成会出现一次）。
+ *
+ * 2026-12-05 用户实测：IndexTTS 首次合成时官方代码在推理进程里静默联网下载约 4.7GB，
+ * 界面上只有一条停在 67% 的进度、没有任何说明 —— 看上去就是「试听卡住」。
+ * 现在后端先用自己的下载器补齐再启动合成，日志行带固定前缀 `[mt] aux download:`，
+ * 这里据此前缀切阶段文案，并把下载的真实百分比显示出来。
+ */
+const auxDownloading = ref(false);
+
+/** 状态行文案：下载辅助模型 / 推理段有真实步数时展示百分比，否则退回阶段文案 */
 const synthStatusText = computed(() => {
+  if (auxDownloading.value) {
+    return synthProgress.value > 0
+      ? `下载辅助模型（仅首次）${Math.round(synthProgress.value)}%`
+      : "准备下载辅助模型（仅首次）…";
+  }
   if (synthProgress.value > 0 && synthPhase.value.startsWith("推理中")) {
     return `推理中 ${Math.round(synthProgress.value)}%`;
   }
@@ -484,6 +541,8 @@ async function runSynth() {
   synthDevice.value = null;
   synthElapsed.value = 0;
   synthProgress.value = 0;
+  // 上次若在下载辅助模型途中取消，「完成」行不会到达，这里显式复位阶段
+  auxDownloading.value = false;
   synthFinalText.value = "";
   synthTimer = setInterval(() => {
     synthElapsed.value += 1;
@@ -501,6 +560,19 @@ async function runSynth() {
         }
         // 低显存分块/多段推理会逐段重启进度条：新一段开始时归零
         if (e.line.includes("starting inference")) synthProgress.value = 0;
+        // 辅助模型补下载（仅首次）：按后端日志行的固定前缀切换阶段，进度事件显示为下载百分比
+        if (
+          e.line.includes("[mt] aux download: 首次") ||
+          e.line.includes("[mt] aux download: 开始")
+        ) {
+          auxDownloading.value = true;
+        } else if (
+          e.line.includes("[mt] aux download: 完成，") ||
+          e.line.includes("[mt] aux download: 辅助模型全部就位") ||
+          e.line.includes("[mt] aux download: 失败")
+        ) {
+          auxDownloading.value = false;
+        }
         synthLogs.value.push(e.line);
         if (synthLogs.value.length > 200) synthLogs.value.shift();
       } else if (e.kind === "progress") {

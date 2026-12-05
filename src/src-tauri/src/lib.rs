@@ -363,9 +363,13 @@ fn torch_import_recommendation() -> runtime::TorchImportRecommendation {
 
 /// 导入第三方渠道下载的 torch 轮子（校验名称/平台/构建变体与 zip 结构 →
 /// 复制进缓存目录 → 登记清单）；所需轮子齐备后，安装流程跳过对应下载。
+/// 进度经 Channel 实时回传（正在校验/复制哪个轮子、复制到多少字节）。
 #[tauri::command]
-async fn import_torch_wheels(files: Vec<String>) -> Result<runtime::TorchImportOutcome, String> {
-    tauri::async_runtime::spawn_blocking(move || runtime::import_torch_wheels(&files))
+async fn import_torch_wheels(
+    files: Vec<String>,
+    on_event: Channel<runtime::TorchImportEvent>,
+) -> Result<runtime::TorchImportOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || runtime::import_torch_wheels(&files, &on_event))
         .await
         .map_err(|e| format!("导入任务异常：{e}"))?
 }

@@ -298,6 +298,33 @@ async function removeEnv(env: { id: string; label: string; engines: string[] }) 
 const torchRec = ref<TorchImportRecommendation | null>(null);
 const importingTorch = ref(false);
 
+/** 当前导入细节：正在校验/复制哪个轮子、复制进度（后端 Channel 实时推送） */
+const importDetail = ref<{
+  file: string;
+  phase: "validating" | "copying" | "done";
+  copied: number;
+  total: number;
+} | null>(null);
+
+/** 导入细节文案：校验阶段无确定进度，复制阶段给字节与百分比 */
+const importDetailText = computed(() => {
+  const d = importDetail.value;
+  if (!d) return "";
+  if (d.phase === "validating") return `正在校验 ${d.file}（版本 / 平台 / 包结构）…`;
+  if (d.phase === "copying") {
+    const pct = d.total > 0 ? Math.round((d.copied / d.total) * 100) : 0;
+    return `正在复制 ${d.file}：${formatBytes(d.copied)} / ${formatBytes(d.total)}（${pct}%）`;
+  }
+  return d.file + " 处理完成";
+});
+
+/** 复制进度百分比；null = 不确定态（校验阶段），进度条走 indeterminate */
+const importPercent = computed(() => {
+  const d = importDetail.value;
+  if (!d || d.phase !== "copying" || d.total === 0) return null;
+  return Math.min(100, (d.copied / d.total) * 100);
+});
+
 /** 导入分型的展示名（与 api 的 variant 标识对应） */
 const VARIANT_LABELS: Record<string, string> = {
   "cuda128-windows": "GPU · CUDA 12.8",
@@ -320,19 +347,38 @@ async function importWheels() {
   const files = await pickFiles(["whl"], "选择 torch 轮子（.whl）");
   if (!files.length) return;
   importingTorch.value = true;
+  importDetail.value = null;
   try {
-    const out = await importTorchWheels(files);
+    const out = await importTorchWheels(files, (e) => {
+      // 实时细节：校验阶段走不确定态，复制阶段推字节进度与百分比
+      if (e.kind === "start") {
+        importDetail.value = { file: e.file, phase: "validating", copied: 0, total: e.size ?? 0 };
+      } else if (e.kind === "copying") {
+        importDetail.value = { file: e.file, phase: "copying", copied: 0, total: e.total ?? 0 };
+      } else if (e.kind === "progress" && importDetail.value?.file === e.file) {
+        importDetail.value.copied = e.copied ?? 0;
+        importDetail.value.total = e.total ?? importDetail.value.total;
+      } else if (e.kind === "done") {
+        importDetail.value = {
+          file: e.file,
+          phase: "done",
+          copied: 0,
+          total: 0,
+        };
+      }
+    });
     if (out.imported.length) toast.success(`已导入 ${out.imported.length} 个轮子`);
     if (out.skipped.length) toast.info(`${out.skipped.length} 个轮子已存在，跳过复制`);
     if (out.ready) {
       toast.success("所需轮子已齐备 —— 下次安装将跳过 torch 下载");
     } else if (out.missing.length) {
-      toast.warning(`还缺：${out.missing.join("、")}`);
+      toast.warning(`还缺：${out.missing.join("、")}（补齐安装只会下载缺失部分）`);
     }
   } catch (err) {
     toast.error(err instanceof Error ? err.message : String(err));
   } finally {
     importingTorch.value = false;
+    importDetail.value = null;
     await refreshTorchRec();
     await Promise.all([store.loadEngineEnvs(), store.loadEngineEnv()]);
   }
@@ -839,11 +885,21 @@ function segClass(active: boolean) {
                 @click="importWheels"
               >
                 <PackageOpen class="size-3.5" />
-                {{ importingTorch ? "导入中（复制大文件，请稍候）…" : "选择 .whl 文件导入" }}
+                {{ importingTorch ? "导入中…" : "选择 .whl 文件导入" }}
               </Button>
               <span class="min-w-0 truncate text-2xs text-faint-foreground" :title="torchRec.import_dir">
                 导入目录：{{ torchRec.import_dir }}
               </span>
+            </div>
+            <!-- 导入细节：正在处理哪个轮子、校验/复制到哪了（复制几 GB 的大文件不再是黑盒） -->
+            <div v-if="importingTorch && importDetailText" class="space-y-1">
+              <Progress
+                :model-value="importPercent ?? 0"
+                :indeterminate="importPercent === null"
+                platform="index"
+                status="running"
+              />
+              <div class="truncate text-2xs text-muted-foreground tnum">{{ importDetailText }}</div>
             </div>
           </div>
 
@@ -862,7 +918,7 @@ function segClass(active: boolean) {
             </Button>
             <span class="text-2xs text-faint-foreground">
               安装内容：uv + 自带 Python 3.10 + 官方 IndexTTS 源码与依赖（有 N 卡会装 CUDA 版
-              PyTorch，约 3.2GB，也可在上方离线导入；包缓存共用不重复下载）
+              PyTorch，约 3.2GB，也可在上方离线导入；已导入/已缓存的轮子补齐时不会重新下载）
             </span>
           </div>
         </div>

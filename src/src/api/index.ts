@@ -866,6 +866,21 @@ export interface TorchImportOutcome {
   variant: string;
 }
 
+/** 导入过程事件（与 Rust TorchImportEvent 的 serde tag 对齐） */
+export interface TorchImportEvent {
+  kind: "start" | "copying" | "progress" | "done";
+  /** 正在处理的轮子文件名 */
+  file: string;
+  /** start：源文件字节 */
+  size?: number;
+  /** copying/progress：总字节 */
+  total?: number;
+  /** progress：已复制字节 */
+  copied?: number;
+  /** done：是否命中"已存在同大小文件"跳过复制 */
+  skipped?: boolean;
+}
+
 export const EMPTY_TORCH_RECOMMENDATION: TorchImportRecommendation = {
   variant: "",
   reason: "",
@@ -886,15 +901,18 @@ export async function torchImportRecommendation(): Promise<TorchImportRecommenda
 /**
  * 导入第三方渠道下载的 torch 轮子（.whl）。
  * 校验不通过（版本/平台/构建变体不符、文件损坏）会抛出带原因的错误。
+ * 传入 onEvent 可实时收到"正在校验/复制哪个轮子、复制到多少字节"。
  */
-export async function importTorchWheels(files: string[]): Promise<TorchImportOutcome> {
-  return callStrict<TorchImportOutcome>("import_torch_wheels", { files }, {
-    imported: [],
-    skipped: [],
-    missing: [],
-    ready: false,
-    variant: "",
-  });
+export async function importTorchWheels(
+  files: string[],
+  onEvent?: (e: TorchImportEvent) => void,
+): Promise<TorchImportOutcome> {
+  const channel = await makeChannel<TorchImportEvent>((e) => onEvent?.(e));
+  return callStrict<TorchImportOutcome>(
+    "import_torch_wheels",
+    { files, onEvent: channel },
+    { imported: [], skipped: [], missing: [], ready: false, variant: "" },
+  );
 }
 
 /** 用系统默认浏览器打开外部链接（Tauri webview 不响应 target="_blank"，必须显式交给系统） */
