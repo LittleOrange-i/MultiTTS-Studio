@@ -2407,10 +2407,13 @@ const INDEX_ENTRY_SCRIPT: &str = r#"# -*- coding: utf-8 -*-
 由应用写出，重新安装会被覆盖，请勿手改。
 """
 import argparse
+import errno
+import gc
 import importlib.util
 import json
 import os
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -2421,6 +2424,37 @@ def flush_std() -> None:
             stream.flush()
         except Exception:
             pass
+
+
+# 模型装载撞上「系统提交内存不足」时的总尝试次数，以及每次重试前的等待秒数。
+# Windows 的页面文件是按需扩大的：提交额度（RAM + 页面文件）被占满时系统才开始
+# 扩容，扩容期间所有内存申请一律被拒（os error 1455，系统日志 Application Popup
+# 事件 26 "Virtual Memory Minimum Too Low"）。2026-12-05 实测：装载语义模型时撞上
+# 一次，3 分钟后重跑即正常 —— 与模型/代码无关，等扩容完成再试即可。
+COMMIT_RETRIES = 3
+COMMIT_RETRY_WAIT_S = (10, 30)
+
+
+def is_commit_shortage(exc) -> bool:
+    """判断异常是否为「系统提交内存（RAM + 页面文件）额度耗尽」。
+
+    同一种系统状态有多种表现：safetensors 把 io::Error 转成只带文本的 OSError
+    （"…(os error 1455)"，不带 errno 属性）；Windows API 直出的 OSError
+    （winerror 1455 / errno ENOMEM）；torch 的 CPU 分配器把 bad_alloc 包成
+    RuntimeError（"DefaultCPUAllocator: not enough memory"）。
+    显存不足（CUDA out of memory）不算 —— 那是显存问题，等页面文件扩容无济于事。
+    """
+    if isinstance(exc, MemoryError):
+        return True
+    text = str(exc)
+    if "CUDA out of memory" in text:
+        return False
+    if getattr(exc, "winerror", None) == 1455 or getattr(exc, "errno", None) == errno.ENOMEM:
+        return True
+    return ("os error 1455" in text
+            or "页面文件太小" in text  # 中文 Windows 的本地化文案
+            or "paging file is too small" in text
+            or "Allocator: not enough memory" in text)
 
 
 def load_denoise_module(engine_dir):
@@ -2566,10 +2600,35 @@ def main() -> None:
         else:
             use_accel = device != "cpu" and vram_gb >= 12.0
 
-        tts = IndexTTS2(
-            cfg_path=cfg, model_dir=args.model_dir, use_bf16=use_bf16,
-            device=device, use_accel=use_accel,
-        )
+        # ── 模型装载：对「系统提交内存瞬时耗尽」有界重试 ─────────────
+        # 只重试 is_commit_shortage 认定的那类失败，其余异常原样抛出（行为不变）。
+        for attempt in range(1, COMMIT_RETRIES + 1):
+            try:
+                tts = IndexTTS2(
+                    cfg_path=cfg, model_dir=args.model_dir, use_bf16=use_bf16,
+                    device=device, use_accel=use_accel,
+                )
+                break
+            except Exception as e:  # noqa: BLE001 - 仅提交内存不足重试，其余原样抛
+                if not is_commit_shortage(e):
+                    raise
+                traceback.print_exc()  # 失败点留档：装载到了哪一步
+                print(f"[mt] 模型装载第 {attempt}/{COMMIT_RETRIES} 次失败"
+                      f"（系统提交内存不足）：{e!r}")
+                if attempt == COMMIT_RETRIES:
+                    # 最终失败行保持精简（< 200 字节）：Rust 侧按**字节**截断最后一行
+                    raise RuntimeError(
+                        f"系统提交内存不足（RAM+页面文件额度耗尽），模型装载重试 "
+                        f"{COMMIT_RETRIES} 次仍失败；请关闭占内存的程序，"
+                        "或调大 Windows 页面文件后重试") from None
+                wait_s = COMMIT_RETRY_WAIT_S[min(attempt - 1, len(COMMIT_RETRY_WAIT_S) - 1)]
+            # 走出 except 块后异常栈才被释放（装载到一半的模型随之回收）：
+            # 先把显存/内存全数归还，再等系统扩容
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            print(f"[mt] 等待 {wait_s}s 让系统扩大页面文件后重试…")
+            time.sleep(wait_s)
         # 诊断行：CPU/CUDA/显存/优化配置一眼可见（torch.version.cuda 在 CPU 版为 None）
         print(
             f"[mt] torch={torch.__version__} cuda={torch.version.cuda} device={tts.device} "
