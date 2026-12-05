@@ -3032,8 +3032,11 @@ def main() -> None:
             f"vram={vram_gb:.1f}GB accel={use_accel} beams=1"
         )
         # ── 参考音频准入（克隆前的唯一入口）──────────────────────────
-        # denoise_wav(stage="reference") 现在会：统一 22.05 kHz → 压掉笑声 /
-        # 掌声等宽带爆发 → 自动裁 3~8 秒最干净的单人语音段 → 谱门净化。
+        # denoise_wav(stage="reference") 现在会：统一 22.05 kHz → 压掉比周围响得多
+        # 的爆发（笑声 / 喷麦；词内辅音不碰，压出凹陷会被模型复现成噪声）→ 自动裁
+        # 3~8 秒最干净的单人语音段 → 谱门净化（按素材自适应：只有带连成片的稳态
+        # 底噪时才谱门，干净素材原样保留 —— 强谱门会把齿音 / 气声当噪声削掉，
+        # 模型克隆出来的就不是本人）。
         # 谱门只压稳态背景声，非稳态异常声必须靠这一步拦在音色/情感编码器之外。
         ref_for_tts = ref_src
         clean_ref = None
@@ -3052,6 +3055,20 @@ def main() -> None:
                                          rinfo["after"]["noise_floor_dbfs"]],
                     "snr_db": [rinfo["before"]["snr_db"], rinfo["after"]["snr_db"]],
                 }, ensure_ascii=False))
+                # 谱门判定单独一行：这是「音色像不像本人」的第一决定因素，
+                # 埋在下面的长 JSON 里用户看不到。
+                _g = rq.get("gate", {}) if rq else {}
+                _f = _g.get("floor") or {}
+                if _g.get("mode") == "off":
+                    print("[mt] reference gate: off —— 未检出连成片的稳态底噪"
+                          f"（底噪 {_f.get('level_db', 0.0):.0f} dBFS / "
+                          f"贴底帧 {100 * _f.get('floor_ratio', 0.0):.0f}%），不谱门："
+                          "干净素材上谱门会削掉齿音与气声，让音色偏离本人")
+                elif _g.get("mode") == "on":
+                    print("[mt] reference gate: on —— 带稳态底噪"
+                          f"（底噪 {_f.get('level_db', 0.0):.0f} dBFS / "
+                          f"贴底帧 {100 * _f.get('floor_ratio', 0.0):.0f}%），"
+                          f"轻谱门（倍率 {_g.get('noise_scale', 0.0):.1f}）")
                 if rq:
                     print("[mt] reference quality: " + json.dumps(rq, ensure_ascii=False))
             except Exception as e:  # noqa: BLE001 - 降噪失败不能让试听整体失败
@@ -3068,26 +3085,68 @@ def main() -> None:
         # 必须显式传 emo_audio_prompt，下面这个降级值才会生效。
         print(f"[mt] emo_alpha={emo_alpha:.2f} (reference-quality gated)")
         # 质量门禁（2026-11-22 修正）：判定以**净化后实际喂给模型的参考**为准。
-        # 此前按 raw.grade=='dirty' 一律报「不合格」——但谱门本就能完整移除
+        # 此前按 raw.grade=='dirty' 一律报「不合格」—— 但谱门本就能完整移除
         # 稳态背景声（温柔.wav 实测：噪声底 -56.9 → -88.9 dBFS、SNR 24.3 →
         # 56.5 dB），这种「干净但电平低/带房间声」的正常素材被错误吓退。
         # 只有净化后仍然 dirty（非稳态噪声/爆发，谱门压不掉、会进音色/情感
         # 编码器）才值得警告换素材；其余情况降级为一条净化成效说明。
+        # （2026-12-05：告警不再跟档位走。档位在「最强净化副本」上算，而它的
+        # 「噪声底」其实量到了裁边后的淡入淡出斜坡：几乎没有句间停顿的语音留言
+        # m4a 被判 dirty，于是一边说「素材干净、不谱门」，一边警告「非稳态噪声会
+        # 污染产物」—— 自相矛盾，还把人引去怀疑素材 / 转码。现在只认实际喂给
+        # 模型这份参考里的证据（denoise.reference_warning）：谱门之后仍有背景声、
+        # 或压掉过爆发才告警；档位只留给 emo_alpha。固定谱门（对照模式）与没带
+        # 这份依据的旧版降噪模块沿用旧结论。）
         _raw_q = rq.get("raw", {}) if rq else {}
         _cln_q = rq.get("clean", {}) if rq else {}
-        if _cln_q.get("grade") == "dirty":
-            _r = _cln_q
-            print("[mt] WARNING: 参考音频净化后仍不合格 "
-                  f"(噪声底 {_r['noise_floor_dbfs']:.1f} dBFS / SNR {_r['snr_db']:.1f} dB / "
-                  f"异常爆发帧 {100 * _r['burst_ratio']:.0f}%)：这类非稳态噪声"
-                  "无法靠谱门移除，会进音色/情感编码器污染产物，"
-                  "建议改用 3~10 秒纯净人声素材。")
-        elif _raw_q.get("grade") == "dirty":
-            print("[mt] NOTE: 参考含稳态背景声，已自动净化：噪声底 "
-                  f"{_raw_q.get('noise_floor_dbfs', 0):.1f} → "
-                  f"{_cln_q.get('noise_floor_dbfs', 0):.1f} dBFS、SNR "
-                  f"{_raw_q.get('snr_db', 0):.1f} → {_cln_q.get('snr_db', 0):.1f} dB，"
-                  "产物清晰度不受影响；想进一步贴近音色可换更安静的素材。")
+        _gate_mode = rq.get("gate", {}).get("mode") if rq else None
+        _warn = rq.get("warning") if rq else None
+        if _gate_mode in (None, "fixed"):
+            if _cln_q.get("grade") == "dirty":
+                _r = _cln_q
+                print("[mt] WARNING: 参考音频净化后仍不合格 "
+                      f"(噪声底 {_r['noise_floor_dbfs']:.1f} dBFS / SNR {_r['snr_db']:.1f} dB / "
+                      f"异常爆发帧 {100 * _r['burst_ratio']:.0f}%)：这类非稳态噪声"
+                      "无法靠谱门移除，会进音色/情感编码器污染产物，"
+                      "建议改用 3~10 秒纯净人声素材。")
+            elif _raw_q.get("grade") == "dirty":
+                print("[mt] NOTE: 参考含稳态背景声，已自动净化：噪声底 "
+                      f"{_raw_q.get('noise_floor_dbfs', 0):.1f} → "
+                      f"{_cln_q.get('noise_floor_dbfs', 0):.1f} dBFS、SNR "
+                      f"{_raw_q.get('snr_db', 0):.1f} → {_cln_q.get('snr_db', 0):.1f} dB，"
+                      "产物清晰度不受影响；想进一步贴近音色可换更安静的素材。")
+        else:
+            _wn = (_warn or {}).get("noise")
+            _wb = (_warn or {}).get("bursts")
+            if _wn:
+                print("[mt] WARNING: 参考音频背景声较重（轻谱门之后底噪仍约 "
+                      f"{_wn['level_db']:.0f} dBFS）：下重手会伤音色，残余的背景声"
+                      "仍会进音色/情感编码器，让产物不像本人；"
+                      "请换 3~10 秒安静的人声素材。")
+            elif _wb:
+                _j = _wb.get("max_jump_db")
+                print("[mt] WARNING: 参考音频里有 "
+                      f"{_wb['count']} 处{'比周围响 %.0f dB 的' % _j if _j is not None else '持续较长的'}"
+                      f"爆发（笑声 / 喷麦一类，共 {_wb['suppressed_s']:.2f} 秒），已压低，"
+                      "但谱门压不干净，会进音色/情感编码器；"
+                      "建议改用 3~10 秒纯净人声素材。")
+            elif _gate_mode == "off":
+                print("[mt] NOTE: 参考未做谱门净化（没有连成片的稳态底噪，或底噪只是"
+                      "零星间隙）：干净素材上谱门会削掉齿音与气声，产物反而偏离本人；"
+                      "产物清晰度不受影响。")
+            elif _raw_q.get("grade") == "dirty":
+                # 轻谱门：数字按实际喂给模型的参考写（最强净化只用来定档）
+                _fd = rq.get("fed", {})
+                print("[mt] NOTE: 参考含稳态背景声，已轻度净化（保音色优先）：噪声底 "
+                      f"{_raw_q.get('noise_floor_dbfs', 0):.1f} → "
+                      f"{_fd.get('noise_floor_dbfs', 0):.1f} dBFS、SNR "
+                      f"{_raw_q.get('snr_db', 0):.1f} → {_fd.get('snr_db', 0):.1f} dB；"
+                      "想更干净可换更安静的素材。")
+            _wf = (_warn or {}).get("floor")
+            if _wf:
+                print("[mt] NOTE: 参考的句间底噪偏响（约 "
+                      f"{_wf['level_db']:.0f} dBFS），但只是零星间隙、没有连成片，"
+                      "未谱门（谱门会伤音色）；若产物带着底噪，可换更安静的素材。")
 
         # ── 音色候选择优 ──────────────────────────────────────────
         # GPT 段默认 do_sample=True，同一参考/文本每次合成的 F0 可差 2 半音以上。
@@ -3142,6 +3201,9 @@ def main() -> None:
                                 "level_spread_db": [linfo.get("spread_before_db"),
                                                     linfo.get("spread_after_db")],
                                 "trim": oinfo.get("trim"),
+                                # 产物谱门判定：off 时模型直出已经干净，上下两个噪声底
+                                # 几乎相同是正常的（不是降噪没生效）
+                                "gate": (oinfo.get("gate") or {}).get("mode"),
                             }, ensure_ascii=False))
                     except Exception as e:  # noqa: BLE001 - 保留原始 wav，不丢失合成结果
                         print(f"[mt] denoise output failed (raw wav kept): {e}")

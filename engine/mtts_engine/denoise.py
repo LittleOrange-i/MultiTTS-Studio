@@ -7,7 +7,8 @@
    掌声 / BGM / 多人声这类**非稳态**异常声，它们会被音色与情感编码器一起
    克隆进产物。因此克隆前先按帧级「浊音 / 爆发 / 高频 / 噪声底」打分，
    滑动窗口自动裁出 3~8 秒最干净的单人语音段。见 `prepare_reference_array`；
-1. **降噪**：抑制参考音频/产物里的稳态背景声（谱门）；
+1. **降噪**：抑制参考音频/产物里的稳态背景声（谱门；按素材自适应，干净音频
+   不谱门，见 `denoise_adaptive`）；
 2. **气声抑制**：识别「换气/喘息/娇喘」这类长时非周期气声事件并平滑衰减，
    避免 IndexTTS 把它们当作音色与韵律克隆进试听样例；
 3. **分段响度对齐**：IndexTTS 按标点分段合成后拼接，各段电平能差 10 dB 以上
@@ -32,6 +33,21 @@ wav2vec2-BERT（音色条件）、CAMPPlus（全局 style）、ref_mel 与情感
 只在输出端补救为时已晚 —— 必须**在克隆前先净化参考音频**，
 再对产物做轻量后处理（去直流 / 去低频轰鸣 / 去削波 / 轻度谱门）。
 
+**2026-12-05 修正**：上表的放大主要来自情感通道（官方在未传 `emo_audio_prompt`
+时把参考全强度当情感参考，11-13 已隔离），并不全是「没净化」；表里御姐的
+「噪声底 -40.8」是最安静 10% 帧的 RMS，实际落在首尾静音与句间短间隙上（有声
+区间内约 -36 dBFS、只占 4.8% 帧），并没有连成片的背景声。用 IndexTTS
+自带的说话人编码器重做 A/B 后发现：谱门对**本来干净的音频**是净损失 —— 语音
+留言（m4a）净化后与本人的声纹相似度只剩 0.61~0.72，产物也不像本人；产物阶段
+同理，模型直出已经干净时谱门只让音色更偏。因此谱门改为按素材自适应
+（`denoise_adaptive`）：噪声够响且连成片才开（参考档倍率 1.0），不然不谱门。
+
+同日连带修正两处：一是爆发抑制在干净语音上约每 4 秒误判一处（185 个干净语音
+文件 / 824 秒上旧判据 201 处，全是词内辅音），压出的 30 dB 凹陷会被模型当成本人
+的录音特征复现成噪声（产物噪声底 -68 → -37 dBFS）—— 现在还要求候选区间比两侧
+紧邻的语音都响 ≥ 8 dB、或持续 ≥ 0.18 s（`suppress_bursts`）；二是参考告警不再
+跟档位走，只认实际喂给模型的参考里的证据（`reference_warning`）。
+
 ## 算法（纯 numpy + scipy + soundfile）
 
 1. 去直流、插值修复削波、70 Hz 高通（去掉次声轰鸣与直流漂移）；
@@ -48,7 +64,8 @@ wav2vec2-BERT（音色条件）、CAMPPlus（全局 style）、ref_mel 与情感
 6. ISTFT 后保持原有响度、首尾静音裁剪、峰值限幅，写回 PCM_16 WAV。
 
 `strength` 默认：参考音频 0.90（激进，因为噪声会进入音色条件）、
-输出音频 0.55（保守，避免损伤合成语音的齿音与尾音）。
+输出音频 0.55（保守，避免损伤合成语音的齿音与尾音）。两者都只在该音频
+被判为带稳态噪声时才生效（见 `denoise_adaptive`）。
 
 ## 默认启用方式
 
@@ -57,7 +74,9 @@ wav2vec2-BERT（音色条件）、CAMPPlus（全局 style）、ref_mel 与情感
 开关最终也是写这个值；命令行可单独用 `--no-denoise` 覆盖。
 
 细项可单独关闭（排障用）：`MTTS_BREATH=0` 关气声抑制、
-`MTTS_LEVEL_EVEN=0` 关分段响度对齐。
+`MTTS_LEVEL_EVEN=0` 关分段响度对齐、`MTTS_GATE_ADAPT=0` 关谱门自适应
+（恢复固定谱门）、`MTTS_BURST_GUARD=0` 关爆发抑制的防误判护栏
+（恢复 2026-12-05 之前的判据），后两者都用来做 A/B。
 
 作为脚本直接调用（也可被 `mt_synth.py` / `mt_corpus.py` 按文件路径 import）：
 
@@ -78,6 +97,19 @@ from scipy.ndimage import gaussian_filter
 
 # 未显式关闭即开启（settings.json 的 denoise_enabled 默认 true）
 _DISABLE_VALUES = {"0", "false", "off", "no", "disabled"}
+# 低于此电平的帧视为数字静音（剪辑留下的真零段）：不代表底噪，统计底噪时不计
+DIGITAL_SILENCE_DBFS = -90.0
+# 爆发抑制：爆发帧的电平至少要接近本素材最响的语音（p90）这么多 dB 以内
+BURST_LEVEL_DB = 6.0
+# 爆发抑制的上下文条件（2026-12-05）：候选区间要比两侧紧邻的语音（前后各
+# BURST_CONTEXT_S 窗口内的中位电平）都至少响 BURST_JUMP_DB，或者自己持续
+# 至少 BURST_LONG_S。标定：185 个干净语音文件 / 824 秒（ASR 测试音 + IndexTTS
+# 模型直出 + 历史合成音）上，仅电平条件误检 43 处，加上下文条件后只剩 1 处
+# （前接静音、比后面响 21 dB，像真杂质）；真实素材里唯一的疑似笑声（比前后
+# 响 10.4 dB、持续 0.15 s）仍被检出。
+BURST_JUMP_DB = 8.0
+BURST_LONG_S = 0.18
+BURST_CONTEXT_S = 0.15
 # 参数网格实测（analysis/denoise_grid_20261112.py，2026-11-12，用户样例）：
 # 参考音频用 2.5 倍噪声谱 / 40 分位 / floor 0.03 → 噪声底 -40.8 → -62.0 dBFS
 # （+21 dB），活跃语音段 100~4000Hz 谱形状相关 0.9978；
@@ -101,6 +133,15 @@ def breath_enabled() -> bool:
 def level_even_enabled() -> bool:
     """分段响度对齐开关（默认开启，`MTTS_LEVEL_EVEN=0` 可关）。"""
     return os.environ.get("MTTS_LEVEL_EVEN", "1").strip().lower() not in _DISABLE_VALUES
+
+
+def burst_guard_enabled() -> bool:
+    """爆发抑制的防误判护栏开关（默认开启）。
+
+    `MTTS_BURST_GUARD=0` 关掉「接近最响语音」的电平条件与上下文条件，恢复
+    2026-12-05 之前的判据（做 A/B 用）。
+    """
+    return os.environ.get("MTTS_BURST_GUARD", "1").strip().lower() not in _DISABLE_VALUES
 
 
 def _frame_rms(x: np.ndarray, n: int = 1024, hop: int = 256) -> np.ndarray:
@@ -211,6 +252,14 @@ def _gate_db(ft: dict) -> float:
     """语音活动门限：噪声底 + 12 dB，且不低于峰值 -32 dB。"""
     db = ft["db"]
     nf = float(np.percentile(db, 15))
+    if nf <= DIGITAL_SILENCE_DBFS:
+        # 剪辑留下的数字静音占到 15% 以上时，分位数落在真零上，门限塌到 -240 dB：
+        # 之后所有帧都算「活跃」，噪声帧与齿音被当成爆发 / 气声压掉（2026-12-05
+        # 实测：首尾各 1 秒静音 + 白噪的素材，55% 的活跃帧被误判成爆发）。
+        # 只在这种情况下改按非静音帧统计 —— 分位数本来就是真实电平的素材不受影响。
+        live = db[db > DIGITAL_SILENCE_DBFS]
+        if live.size:
+            nf = float(np.percentile(live, 15))
     peak = float(np.percentile(db, 99))
     return max(nf + 12.0, peak - 32.0)
 
@@ -459,22 +508,27 @@ def denoise_array(x: np.ndarray, sr: int, *, stage: str = "reference",
         x = sig.sosfiltfilt(sos, x)
 
     # 2) STFT + 时变噪声谱 + Wiener 软增益
-    nper = 1024 if sr <= 24000 else 2048
-    hop = nper // 4
-    f, t, Z = sig.stft(x, fs=sr, window="hann", nperseg=nper,
-                       noverlap=nper - hop, boundary="zeros", padded=True)
-    mag = np.abs(Z)
-    noise = _noise_profile(mag, sr, hop, pct=profile_pct) * noise_scale
-    ratio = np.minimum(noise / (mag + 1e-9), 1.5)
-    gain = np.clip(1.0 - strength * ratio ** exponent, floor, 1.0)
-    # 频域 + 时域平滑：抑制谱减的「叮叮」音乐噪声，同时保护共振峰
-    gain = gaussian_filter(gain, sigma=(0.8, 1.0), mode="nearest")
-    Z_clean = Z * gain
-    _, y = sig.istft(Z_clean, fs=sr, window="hann", nperseg=nper,
-                     noverlap=nper - hop, boundary=True)
-    y = y[:len(x)]
-    if len(y) < len(x):
-        y = np.pad(y, (0, len(x) - len(y)))
+    # strength=0 表示「不谱门」（见 denoise_adaptive：素材本来干净时自适应跳过）。
+    # 此时原样通过，不做 STFT/ISTFT 往返 —— 往返本身会改写首尾几毫秒的波形。
+    if strength > 0.0:
+        nper = 1024 if sr <= 24000 else 2048
+        hop = nper // 4
+        f, t, Z = sig.stft(x, fs=sr, window="hann", nperseg=nper,
+                           noverlap=nper - hop, boundary="zeros", padded=True)
+        mag = np.abs(Z)
+        noise = _noise_profile(mag, sr, hop, pct=profile_pct) * noise_scale
+        ratio = np.minimum(noise / (mag + 1e-9), 1.5)
+        gain = np.clip(1.0 - strength * ratio ** exponent, floor, 1.0)
+        # 频域 + 时域平滑：抑制谱减的「叮叮」音乐噪声，同时保护共振峰
+        gain = gaussian_filter(gain, sigma=(0.8, 1.0), mode="nearest")
+        Z_clean = Z * gain
+        _, y = sig.istft(Z_clean, fs=sr, window="hann", nperseg=nper,
+                         noverlap=nper - hop, boundary=True)
+        y = y[:len(x)]
+        if len(y) < len(x):
+            y = np.pad(y, (0, len(x) - len(y)))
+    else:
+        y = x
 
     # 3) 气声抑制：换气/喘息/娇喘会被模型当成音色与韵律克隆，先在源头压掉
     if breath_enabled():
@@ -564,7 +618,8 @@ def post_clean_wav(path: str | Path, *, level: bool = True) -> dict:
 #
 # 因此 `stage="reference"` 默认路径改为：统一采样率 → 质量诊断 → 滑动窗口
 # 选 3~8 秒「浊音占比最高、异常爆发最少、噪声底最低、高频最足」的单人
-# 语音段 → 谱门净化。所有下游（试听 / 语料）调用 `denoise_wav` 自动生效。
+# 语音段 → 谱门净化（按素材自适应，见下方 `denoise_adaptive`）。所有下游
+# （试听 / 语料）调用 `denoise_wav` 自动生效。
 
 REF_TARGET_SR = 22050
 REF_MIN_S = 3.0
@@ -574,6 +629,105 @@ REF_WIN_HOP_S = 0.25
 # 大量音色信息，实测让产物从 5.3 s / -66 dBFS 退化到 3.1 s / -41 dBFS
 # （2026-11-13 A/B）。IndexTTS 自身也会把参考截到 15 秒。
 REF_LONG_S = 12.0
+
+
+# ── 谱门按素材自适应（2026-12-05）────────────────────────────────────────
+# 谱门（维纳软增益）是为「带稳态背景噪声的音频」设计的：素材本来干净时它没有噪声
+# 可压，噪声谱估计（每频点 40 分位 × 倍率）落到语音自己的谱谷与弱成分上，把齿音、
+# 气声、共振峰尾部一并削掉。用 IndexTTS 自带的说话人编码器（CAMPPlus）做逐步消融、
+# 四轮真实合成 A/B 与产物阶段拆解得到的结论：
+#   - 参考侧：净化后参考与原始素材的声纹相似度，强谱门（倍率 2.5）只剩 0.61~0.89，
+#     高通 / 削波修复 / 气声裁剪各步的影响都不超过 0.09。产物与真人的相似度，在
+#     7 种素材条件下（语音留言 m4a、真实带噪 wav、人为叠加白噪 SNR8~15）没有一种
+#     是强谱门最优 —— 干净素材不净化最高（0.82 对 0.56），带噪素材倍率 1.0 最高；
+#   - 产物侧：模型直出本来干净、或只有谱门压不掉的非稳态成分时，谱门不降噪声底，
+#     只让产物更不像本人（困冬实测 -0.11）；只有产物确带连成片的稳态噪声才有收益。
+# 所以两个阶段都只在音频确有「响且连成片」的稳态噪声时才谱门；参考档启用时倍率取 1.0。
+REF_GATE_NOISE_DBFS = -50.0    # 参考：有声区间最安静 10% 帧不高于此电平 → 素材本来安静，不谱门
+REF_GATE_FLOOR_RATIO = 0.14    # 参考：贴着底噪电平 ±2 dB 的帧占比不到它 → 底噪只是零星间隙，不谱门
+REF_GATE_NOISE_SCALE = 1.0     # 参考启用谱门时的噪声谱倍率（2.5 实测明显伤音色）
+OUT_GATE_NOISE_DBFS = -60.0    # 产物：IndexTTS 干净产物的噪声底在 -80 dBFS 以下，高于 -60 才值得谱门
+OUT_GATE_FLOOR_RATIO = 0.10    # 产物：贴底帧占比下限（低于它说明是气声 / 伪影这类非稳态成分，谱门无效）
+OUT_GATE_LOUD_DBFS = -30.0     # 产物：噪声底响到这个程度时不论形状都谱门
+# 参考告警：轻谱门之后最安静 10% 帧仍在这一电平以上 → 密集语音（间隙少，贴底帧
+# 比例上不去）里背景声并没有压下去，要提醒换素材（见 reference_warning）
+REF_WARN_FED_DBFS = -40.0
+
+
+def gate_adapt_enabled() -> bool:
+    """谱门自适应开关（默认开启，`MTTS_GATE_ADAPT=0` 恢复固定谱门，供 A/B）。"""
+    return os.environ.get("MTTS_GATE_ADAPT", "1").strip().lower() not in _DISABLE_VALUES
+
+
+def stationary_floor(x: np.ndarray, sr: int) -> dict:
+    """稳态底噪检测：区分「连成片的背景底噪」与「安静的语音成分」。
+
+    `noise_metrics` 的噪声底取「最安静 10% 帧」，分不清底噪与气声 / 弱音节 /
+    字尾：响而密的气声录音也会读出 -35 dBFS 的「噪声底」（实测御姐.wav），而它
+    并没有背景噪声。真底噪会在帧电平分布的低端堆出一个「底」—— 大量帧贴着
+    同一电平；随语音起伏的弱成分则堆不出来。
+
+    只统计有声区间（首、末个响亮帧之间），避开首尾的数字静音；区间内低于
+    `DIGITAL_SILENCE_DBFS` 的帧同样不计（剪辑留下的真零间隙不代表底噪）。
+    返回 `level_db`（最安静 10% 帧的 RMS 电平）、`floor_ratio`（落在该电平
+    ±2 dB 内的帧占有声帧的比例）与参与统计的帧数。
+    """
+    db = _feats(x, sr)["db"]
+    loud = np.flatnonzero(db >= np.percentile(db, 95) - 35.0)
+    if loud.size == 0:
+        return {"level_db": -240.0, "floor_ratio": 0.0, "frames": 0}
+    q = db[loud[0]:loud[-1] + 1]
+    q = q[q > DIGITAL_SILENCE_DBFS]
+    if q.size == 0:
+        return {"level_db": -240.0, "floor_ratio": 0.0, "frames": 0}
+    k = max(1, int(0.10 * q.size))
+    low = np.sort(q)[:k]
+    level = float(20 * np.log10(np.sqrt(np.mean(10 ** (low / 10))) + 1e-12))
+    return {"level_db": round(level, 1),
+            "floor_ratio": round(float(np.mean(np.abs(q - level) <= 2.0)), 3),
+            "frames": int(q.size)}
+
+
+def gate_needed(stage: str, fl: dict) -> bool:
+    """底噪检测结果 → 这段音频该不该谱门。"""
+    if stage == "output" and fl["level_db"] > OUT_GATE_LOUD_DBFS:
+        return True
+    min_db, min_ratio = ((REF_GATE_NOISE_DBFS, REF_GATE_FLOOR_RATIO) if stage == "reference"
+                         else (OUT_GATE_NOISE_DBFS, OUT_GATE_FLOOR_RATIO))
+    return fl["level_db"] > min_db and fl["floor_ratio"] >= min_ratio
+
+
+def denoise_adaptive(x: np.ndarray, sr: int, stage: str = "reference", *,
+                     strength: float | None = None, noise_scale: float | None = None,
+                     **kw) -> tuple[np.ndarray, dict]:
+    """谱门按素材自适应的降噪入口；其余步骤（高通 / 削波修复 / 气声抑制 /
+    分段响度 / 裁剪）照常，两个阶段（reference / output）通用。
+
+    - 显式传入 `strength` / `noise_scale` → 按传入值固定（A/B 工具与旧调用方口径不变）；
+    - 否则由 `stationary_floor` + `gate_needed` 判定：噪声够响且连成片 → 谱门开
+      （参考档倍率取 `REF_GATE_NOISE_SCALE`）；不然关（`strength=0`，语音原样保留）。
+
+    `info["gate"]` 记录判定依据：`mode`（fixed / on / off）、`floor`（底噪检测）、
+    实际生效的 `strength` / `noise_scale`。`info["before"] / ["after"]` 是实际
+    输出的噪声度量。
+    """
+    explicit = strength is not None or noise_scale is not None
+    gate = {"mode": "fixed",
+            "strength": float(DEFAULT_STRENGTH[stage] if strength is None else strength),
+            "noise_scale": float(DEFAULT_NOISE_SCALE[stage] if noise_scale is None else noise_scale),
+            "floor": None}
+    if not explicit and gate_adapt_enabled():
+        fl = stationary_floor(x, sr)
+        gate["floor"] = fl
+        noisy = gate_needed(stage, fl)
+        gate["mode"] = "on" if noisy else "off"
+        gate["strength"] = DEFAULT_STRENGTH[stage] if noisy else 0.0
+        if noisy and stage == "reference":
+            gate["noise_scale"] = REF_GATE_NOISE_SCALE
+    y, info = denoise_array(x, sr, stage=stage,
+                            strength=gate["strength"], noise_scale=gate["noise_scale"], **kw)
+    info["gate"] = gate
+    return y, info
 
 
 def ref_select_enabled() -> bool:
@@ -714,26 +868,76 @@ def select_reference_segment(x: np.ndarray, sr: int, *,
     }
 
 
+def _burst_is_anomaly(db: np.ndarray, s: int, e: int, hop: int, sr: int) -> tuple[bool, float | None]:
+    """候选区间是不是「异常响」的爆发；返回 (是否保留, 比两侧邻近语音高出的 dB)。
+
+    真爆发（笑声、喷麦、冲击）要么比两侧紧邻的语音都响出一截，要么自己持续
+    足够久；词内辅音两头都挨着同样响的元音，两条都不满足。按「持续够久」
+    保留、或上下文窗口取不到（候选区间占满全片）时第二个返回值为 None，
+    后一种情况保守按爆发处理。
+    """
+    n = len(db)
+    if (e - s + 1) * hop / sr >= BURST_LONG_S:
+        return True, None
+    ctx = max(1, int(BURST_CONTEXT_S * sr / hop))
+    sides = [float(np.median(w)) for w in (db[max(0, s - ctx):s], db[e + 1:min(n, e + 1 + ctx)])
+             if w.size]
+    if not sides:
+        return True, None
+    jump = float(np.median(db[s:e + 1])) - max(sides)
+    return jump >= BURST_JUMP_DB, jump
+
+
 def suppress_bursts(x: np.ndarray, sr: int, *, ft: dict | None = None,
                     atten_db: float = -30.0) -> tuple[np.ndarray, dict]:
-    """压掉参考音频里的笑声 / 掌声 / 宽带冲击串（不改时长、不动浊音帧）。
+    """压掉参考音频里的笑声 / 喷麦 / 宽带冲击（不改时长、不动浊音帧）。
 
     `detect_breaths` 抓的是低电平长气声，笑声是**高电平宽带爆发**，判据不同，
     谱门又会把它们当成高分位「语音」保留 —— 因此必须单独处理。
     `zcr < 0.35` 专门放过 /s/ /sh/ 这类擦音，避免把齿音一起压掉。
+
+    电平条件是「相对语音响度」的：爆发必须接近本素材最响的语音（见函数内注释），
+    否则干净素材上的辅音会被误判。再叠一层**上下文条件**（`_burst_is_anomaly`）：
+    只凭「响 + 宽带 + 不周期」仍会把词内的塞擦音 / 过渡段判成爆发（实测御姐
+    素材 3 处里 2 处是词内辅音、语音留言 1 处是词首辅音），压出的 30 dB 凹陷
+    会被模型当成本人的录音特征复现成噪声。两道护栏可用 `MTTS_BURST_GUARD=0`
+    一起关掉，恢复 2026-12-05 之前的判据（A/B 用）。
     """
     ft = ft or _feats(x, sr)
     gate = _gate_db(ft)
-    burst = ((ft["db"] > gate + 4.0) & (ft["flat"] > -8.5)
+    # 「高电平」要相对本素材的语音响度来定（2026-12-05）：活动门限 = 噪声底 +
+    # 12 dB，干净素材上门限极低，任何比底噪高 4 dB 的帧都算「高电平」。实测两个
+    # 真实样本（语音留言、气声录音）里被压掉的 7 处全是辅音（齿音、塞擦音、
+    # 送气段），没有一处笑声 / 掌声：窄带语音留言里擦音的过零率低，
+    # `zcr < 0.35` 的豁免失效；压出的 30 dB 凹陷还会被 IndexTTS 当成本人的
+    # 录音特征复现成噪声（产物噪声底 -68 → -37 dBFS）。爆发至少要接近最响的语音。
+    guard = burst_guard_enabled()
+    speech_db = float(np.percentile(ft["db"], 90))
+    level_gate = max(gate + 4.0, speech_db - BURST_LEVEL_DB) if guard else gate + 4.0
+    burst = ((ft["db"] > level_gate) & (ft["flat"] > -8.5)
              & (ft["per"] < 0.45) & (ft["zcr"] < 0.35))
     hop = ft["hop"]
     min_frames = max(3, int(0.04 * sr / hop))
-    events = _runs(burst, min_frames=min_frames)
+    events: list[tuple[int, int]] = []
+    jumps: list[float | None] = []
+    dropped = 0
+    for s, e in _runs(burst, min_frames=min_frames):
+        keep, jump = _burst_is_anomaly(ft["db"], s, e, hop, sr) if guard else (True, None)
+        if keep:
+            events.append((s, e))
+            jumps.append(jump)
+        else:
+            dropped += 1
     info: dict = {"count": len(events), "atten_db": atten_db,
+                  "speech_p90_db": round(speech_db, 1),
+                  "level_gate_db": round(level_gate, 1),
+                  # 过了帧级 + 电平条件、但被上下文条件放过的候选数（词内辅音等）
+                  "context_dropped": dropped,
                   "events": [{"start": round(float(ft["t"][s]), 3),
                               "end": round(float(ft["t"][e]), 3),
-                              "dur": round((e - s + 1) * hop / sr, 3)}
-                             for s, e in events]}
+                              "dur": round((e - s + 1) * hop / sr, 3),
+                              "jump_db": None if j is None else round(float(j), 1)}
+                             for (s, e), j in zip(events, jumps)]}
     if not events:
         return x, info
     gain_db = np.zeros(len(ft["db"]))
@@ -753,10 +957,11 @@ def suppress_bursts(x: np.ndarray, sr: int, *, ft: dict | None = None,
 
 
 def prepare_reference_array(x: np.ndarray, sr: int, **kw) -> tuple[np.ndarray, dict]:
-    """参考音频准入总入口：统一 22.05 kHz → 质量诊断 → 取净段 → 谱门净化。
+    """参考音频准入总入口：统一 22.05 kHz → 质量诊断 → 取净段 → 谱门净化（按素材自适应）。
 
     返回 `(y, info)`；`info` 保留 `before/after`（老调用方打日志用），
-    新增 `reference`：原始质量、选段信息、净化后质量与建议 `emo_alpha`。
+    新增 `reference`：原始质量、选段信息、净化后质量与建议 `emo_alpha`、
+    实际输出参考的噪声度量 `fed` 与谱门判定 `gate`。
     """
     x = np.asarray(x, dtype=np.float64).copy()
     if x.ndim > 1:
@@ -781,12 +986,22 @@ def prepare_reference_array(x: np.ndarray, sr: int, **kw) -> tuple[np.ndarray, d
                "end_s": round(len(x) / sr, 3),
                "reason": "素材长度在可用范围，整段保留（裁短会丢失音色信息）",
                "burst_ratio": raw_q["burst_ratio"]}
-    # 音色对齐继续用**谱门净化后**的副本：它的 LTAS 不含背景噪声谱。
-    # 曾用「未谱门取净段」当目标做 A/B，结果把参考里的宽带底噪一起学进
-    # EQ，产物噪声底恶化 21 dB、语谱图出现全程噪点（2026-11-13 实测）。
-    # 高频被压的问题改由 timbre.equalize 的「高频保底」解决，不在参照上妥协。
-    y, info = denoise_array(seg, sr, stage="reference", **kw)
-    seg_q = reference_quality(y, sr)
+    # 谱门按素材自适应（见 denoise_adaptive）：干净素材不谱门 —— 强谱门会把
+    # 齿音 / 气声当噪声削掉，模型克隆出来的就不是本人（2026-12-05 实测）。
+    # EQ 目标随之是这同一份参考：素材若有连成片的底噪，谱门已经开过；干净
+    # 素材剩下的房间声在 -50 dBFS 以下，而 timbre.equalize 只动 300~3000 Hz、
+    # 限幅 ±4 dB，进不了包络。2026-11-13「未净化参照让产物噪声底恶化 21 dB」
+    # 是带噪素材（噪声底 -40.8 dBFS）且 EQ 尚未锁高频时的情况，这里不适用。
+    y, info = denoise_adaptive(seg, sr, **kw)
+    # 档位（现在只决定 emo_alpha）按**最强净化**的结果判，与谱门是否启用无关：
+    # 它判的是「稳态噪声全压掉之后还剩什么」。若按实际输出判，不谱门的干净素材
+    # 会因原始 SNR 被判成 dirty。档位保持与旧实现逐素材一致（用户 11-22 实测
+    # 抬高 emo_alpha 会走样）；「要不要警告换素材」另走 reference_warning ——
+    # 这个档位的噪声底量到的是裁边后的淡入淡出斜坡，对它定罪素材是假警报。
+    graded = y
+    if info["gate"]["mode"] != "fixed":
+        graded, _ = denoise_array(seg, sr, stage="reference")
+    seg_q = reference_quality(graded, sr)
     # ── 帧级爆发标志在净化后虚高，但**不做档位提升**（2026-11-22 撤销）──
     # 谱门把房间声压掉后，活动门限贴着数字静音走，擦音/轻声字尾被成批误标
     # 「爆发」（温柔.wav 实测 b_ratio 6.7% → 17.8% 而噪声底 -88.9 dBFS），
@@ -796,12 +1011,61 @@ def prepare_reference_array(x: np.ndarray, sr: int, **kw) -> tuple[np.ndarray, d
     # 与 11-13 A/B 的 alpha=1.0 失败同机理）。教训：档位影响的不只是警告
     # 文案，还有 emo_alpha 这个听感强敏感参数；在没有按参考分层的 alpha
     # A/B 数据之前，保守档（0.7）优先。raw 档"dirty"的定罪力不受影响。
+    fed_m = noise_metrics(y)
+    fed_fl = stationary_floor(y, sr)
     info["reference"] = {
         "raw": raw_q, "bursts": binfo, "segment": sel, "clean": seg_q,
         "sr": int(sr), "duration_s": round(len(y) / sr, 3),
         "emo_alpha": seg_q["emo_alpha"],
+        # 实际喂给模型这份参考的噪声度量，以及谱门判定依据
+        "fed": {"noise_floor_dbfs": fed_m["noise_floor_dbfs"], "snr_db": fed_m["snr_db"]},
+        "gate": info["gate"],
+        "fed_floor": {"level_db": round(fed_fl["level_db"], 1),
+                      "floor_ratio": round(fed_fl["floor_ratio"], 3)},
+        "warning": reference_warning(info["gate"], fed_fl, binfo),
     }
     return y, info
+
+
+def reference_warning(gate: dict, fed_floor: dict, bursts: dict) -> dict | None:
+    """参考准入的告警依据（给入口脚本写结论用）。
+
+    返回 `{"noise": …, "bursts": …, "floor": …}`，各项为 None 表示没有这毛病；
+    固定谱门（对照模式）或调用方没带谱门判定时整体返回 None，由调用方沿用旧结论。
+
+    只认**实际喂给模型的这份参考**里的证据，不跟档位 `grade` 走。档位是在
+    「最强净化副本」上按 `noise_metrics` 算的，而它的「噪声底」= 最安静 10% 帧
+    的 RMS：裁掉首尾静音后这 10% 帧落在片头片尾的淡入淡出斜坡上，几乎没有句间
+    停顿的密集素材因此被判 dirty（语音留言 m4a：噪声底 -45 / SNR 21.6 dB），谱门
+    本身还把这份副本的语音削掉了约 5 dB —— 拿它定罪素材是假警报（真实模型 A/B
+    里这份素材原样喂给模型，声纹相似度反而最高）。档位只保留给 emo_alpha。
+
+    - noise：轻谱门之后仍留有背景声。与谱门启用同一判据；另加一条兜底 —— 语音
+      密集时几乎没有间隙、贴底帧比例上不去，但最安静的一成帧仍然很响，同样算；
+    - bursts：压掉了比周围响得多的爆发（笑声 / 喷麦一类），谱门对它无能为力；
+    - floor：句间底噪偏响、但没连成片，所以没谱门 —— 只提示不告警，没有
+      证据说它伤音色。
+    """
+    if gate.get("mode") not in ("on", "off"):
+        return None
+    out = {"noise": None, "bursts": None, "floor": None}
+    noisy = gate_needed("reference", fed_floor)
+    if not noisy and gate["mode"] == "on" and fed_floor["level_db"] > REF_WARN_FED_DBFS:
+        noisy = True
+    if noisy:
+        out["noise"] = {"level_db": round(fed_floor["level_db"], 1),
+                        "floor_ratio": round(fed_floor["floor_ratio"], 3)}
+    n_burst = int(bursts.get("count", 0))
+    if n_burst > 0:
+        jumps = [e["jump_db"] for e in bursts.get("events", []) if e.get("jump_db") is not None]
+        out["bursts"] = {"count": n_burst,
+                         "suppressed_s": round(float(bursts.get("suppressed_s", 0.0)), 3),
+                         "max_jump_db": round(max(jumps), 1) if jumps else None}
+    pre = gate.get("floor") or {}
+    if gate["mode"] == "off" and float(pre.get("level_db", -240.0)) > REF_GATE_NOISE_DBFS:
+        out["floor"] = {"level_db": round(float(pre["level_db"]), 1),
+                        "floor_ratio": round(float(pre["floor_ratio"]), 3)}
+    return out
 
 
 def denoise_wav(src: str | Path, dst: str | Path | None = None, *,
@@ -826,7 +1090,8 @@ def denoise_wav(src: str | Path, dst: str | Path | None = None, *,
         y, info = prepare_reference_array(mono, sr, **kw)
         sr = REF_TARGET_SR
     else:
-        y, info = denoise_array(mono, sr, stage=stage, **kw)
+        # 全时间线净化（真声切片 / 声纹锚点）与产物降噪：谱门同样按素材自适应
+        y, info = denoise_adaptive(mono, sr, stage=stage, **kw)
     out = Path(dst) if dst else src
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(out.name + ".dn.tmp.wav")
@@ -853,6 +1118,10 @@ def main() -> None:
     ap.add_argument("--no-level", action="store_true", help="关闭分段响度对齐")
     ap.add_argument("--no-ref-select", action="store_true",
                     help="关闭参考音频取净段（回归/对照用）")
+    ap.add_argument("--no-gate-adapt", action="store_true",
+                    help="关闭谱门自适应，固定用默认强度（回归/对照用）")
+    ap.add_argument("--no-burst-guard", action="store_true",
+                    help="关闭爆发抑制的防误判护栏，恢复 2026-12-05 之前的判据（回归/对照用）")
     a = ap.parse_args()
     if a.no_breath:
         os.environ["MTTS_BREATH"] = "0"
@@ -860,6 +1129,10 @@ def main() -> None:
         os.environ["MTTS_LEVEL_EVEN"] = "0"
     if a.no_ref_select:
         os.environ["MTTS_REF_SELECT"] = "0"
+    if a.no_gate_adapt:
+        os.environ["MTTS_GATE_ADAPT"] = "0"
+    if a.no_burst_guard:
+        os.environ["MTTS_BURST_GUARD"] = "0"
     if a.no_denoise or not enabled():
         x, sr = sf.read(a.src, always_2d=True)
         sf.write(a.dst, x.mean(axis=1), sr, subtype="PCM_16")

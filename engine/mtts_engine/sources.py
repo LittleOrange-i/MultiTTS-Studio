@@ -361,6 +361,8 @@ def main():
 
     # 降噪默认开启（MTTS_DENOISE=0 可关）：克隆前净化参考音频，
     # 否则背景声会进入 wav2vec2-BERT / CAMPPlus 条件，污染整批语料。
+    # 谱门按素材自适应：只有带连成片的稳态底噪时才启用，干净素材不谱门 ——
+    # 强谱门会把齿音 / 气声当噪声削掉，整批语料都会偏离本人的音色（2026-12-05）。
     dn = None if a.denoise == "off" else load_denoise_module(a.engine_dir, a.src_dir)
     denoise_on = dn is not None and a.denoise != "off" and (
         a.denoise == "on" or dn.enabled()
@@ -395,8 +397,10 @@ def main():
             info = dn.denoise_wav(ref_src, clean_ref, stage="reference")
             ref = clean_ref
             emo_alpha = float(info.get("reference", {}).get("emo_alpha", 1.0))
-            print("[mt] denoise reference noise_floor %.1f -> %.1f dBFS" % (
-                info["before"]["noise_floor_dbfs"], info["after"]["noise_floor_dbfs"]))
+            # gate=off 表示素材干净、没做谱门（不是降噪失效）
+            print("[mt] denoise reference noise_floor %.1f -> %.1f dBFS (gate=%s)" % (
+                info["before"]["noise_floor_dbfs"], info["after"]["noise_floor_dbfs"],
+                info.get("reference", {}).get("gate", {}).get("mode", "fixed")))
         except Exception as e:  # noqa: BLE001
             print("[mt] denoise reference failed (using raw audio): %s" % e)
             # 退回的「原始音频」是 libsndfile 可读的那一份（m4a 已在上一步解码）
@@ -769,9 +773,12 @@ def cleaned_reference_wav(ref_audio: str | Path, out_path: str | Path) -> str:
     dst = Path(out_path)
     try:
         info = dn.denoise_wav(ref, dst, stage="reference", ref_select=False)
-        log("info", f"参考音频已净化（真声切片/声纹锚点共用）：噪声底 "
+        # 素材干净时谱门自适应关闭（只做高通 / 爆发与气声抑制），文案如实说明
+        _gate = info.get("reference", info).get("gate", {})
+        log("info", "参考音频已%s（真声切片/声纹锚点共用）：噪声底 "
                     f"{info['before']['noise_floor_dbfs']} → "
-                    f"{info['after']['noise_floor_dbfs']} dBFS → {dst.name}")
+                    f"{info['after']['noise_floor_dbfs']} dBFS → {dst.name}"
+                    % ("整理、未谱门" if _gate.get("mode") == "off" else "净化"))
         return str(dst)
     except Exception as e:  # noqa: BLE001
         log("warn", f"参考音频净化失败（退回原始音频，噪声可能进训练集）：{e}")

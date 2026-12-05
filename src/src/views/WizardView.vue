@@ -430,10 +430,25 @@ const canSynth = computed(
  * 参考音频质量门禁告警（来自子进程 [mt] WARNING 行）。
  * 日志框会在合成后自动滚到底，这条结论容易被其它日志淹没 —— 单独提出来
  * 常驻显示，用户才不会把「错误音频源」误判成模型坏掉。
+ * 按前缀匹配（2026-12-05）：脚本端 11-22 起打的是「参考音频净化后仍不合格」，
+ * 这里却还在找「参考音频质量不合格」整句 —— 常驻告警因此一直没出现过。
  */
 const refQualityWarning = computed(() => {
-  const line = synthLogs.value.find((l) => l.includes("[mt] WARNING: 参考音频质量不合格"));
+  const line = synthLogs.value.find((l) => l.includes("[mt] WARNING: 参考音频"));
   return line ? line.replace(/^\[mt\] WARNING:\s*/, "") : "";
+});
+
+/**
+ * 参考谱门判定（[mt] reference gate 行）：「像不像本人」的第一决定因素。
+ * 同样单独常驻一行 —— 也方便一眼确认谱门是否启用（干净素材不谱门才是对的）。
+ */
+const refGateNote = computed(() => {
+  const line = synthLogs.value.find((l) => l.includes("[mt] reference gate:"));
+  if (!line) return "";
+  if (line.includes("reference gate: off")) {
+    return "关 —— 素材没有连成片的底噪，原样喂给模型（强谱门会让音色偏离本人）";
+  }
+  return "开 —— 素材带稳态底噪，已做轻谱门（保音色优先）";
 });
 
 /** 日志框（完整日志可滚动，自动跟随到底部；此前只显示最后 8 行，用户看不到真实报错） */
@@ -1477,7 +1492,7 @@ void loadEngineCode();
                   <p class="text-2xs text-faint-foreground">
                     {{
                       denoiseOn
-                        ? "已默认在克隆前自动净化参考音频：抑制笑声/掌声等异常声、按质量削弱情感参考、去背景声与低频轰鸣；产物另做去直流、修削波、换气声抑制与分段响度对齐。若日志提示「参考音频质量不合格」，请换 3~10 秒纯净人声。"
+                        ? "已默认在克隆前整理参考音频：压掉笑声/喷麦这类异常爆发、按质量削弱情感参考、去直流与低频轰鸣；只有素材带连成片的背景声时才谱门（干净素材原样保留，强谱门会让音色偏离本人）。产物另做去直流、修削波、换气声抑制与分段响度对齐。若下方出现「参考音频…」的橙色告警，请换 3~10 秒纯净人声。"
                         : "自动降噪已在设置页关闭：参考音频里的背景声会被一起克隆。"
                     }}
                   </p>
@@ -1532,6 +1547,10 @@ void loadEngineCode();
                   class="rounded-[var(--radius-control)] border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-2xs text-amber-700 dark:text-amber-300"
                 >
                   {{ refQualityWarning }}
+                </p>
+                <!-- 谱门判定常驻：日志框会滚到底，这一行是「像不像本人」最直接的线索 -->
+                <p v-if="refGateNote" class="text-2xs text-muted-foreground">
+                  参考谱门：{{ refGateNote }}
                 </p>
                 <p v-if="synthCancelled" class="text-2xs text-muted-foreground">
                   已取消本次合成。
