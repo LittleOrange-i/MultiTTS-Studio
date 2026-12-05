@@ -28,6 +28,7 @@
     非 jieba 路径，与老 8k 底模一致；缺 fst 只影响数字/日期转读）
 """
 import argparse
+import json
 import shutil
 from pathlib import Path
 from typing import Any, Dict
@@ -199,9 +200,28 @@ def main():
                if not (base / n).is_file()]
     if missing:
         raise RuntimeError(f"产出目录缺文件：{missing}")
+
+    # 完成标记：应用下载器（download.rs）收尾会写 .download_complete.json，
+    # 引擎中心的「权重就绪」判定第一关就查它（assets.rs::detect_weights）。
+    # 手工拷入的目录天然没有 → UI 永远显示「权重未下载」。导出即自动补上，
+    # 整目录拷进 models/offline/ 后刷新即可被识别，无需再手工造标记。
+    import datetime
+    all_files = [p for p in base.rglob("*") if p.is_file()]
+    marker = {
+        "engine_id": "offline",
+        "mirror": "manual",
+        "repo": meta.get("comment", "mtts-self-trained-base"),
+        "files": len(all_files),
+        "bytes": sum(p.stat().st_size for p in all_files),
+        "finished_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    (base / ".download_complete.json").write_text(
+        json.dumps(marker, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"  {base / '.download_complete.json'}  （应用权重就绪标记）")
+
     print(f"\n✓ 完整底模目录就绪：{base.resolve()}")
     print("  下一步：整目录内容拷到 桌面/MultiTTS-Studio/models/offline/ 下"
-          "（替换原底模，勿与 theresa 文件混放）。")
+          "（替换原底模，勿与 theresa 文件混放），刷新引擎中心即显示已就绪。")
 
 
 if __name__ == "__main__":
