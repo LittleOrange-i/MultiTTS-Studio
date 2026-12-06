@@ -938,7 +938,7 @@ export function fetchDataFileBytes(path: string): Promise<number[]> {
 export type VoiceBuildMode = "match" | "adapt" | "finetune";
 
 /** 音色来源 */
-export type VoiceSourceKind = "reference" | "gsv" | "index" | "breeze";
+export type VoiceSourceKind = "reference" | "gsv" | "index" | "dots" | "breeze";
 
 export interface VoiceSourceOption {
   kind: VoiceSourceKind;

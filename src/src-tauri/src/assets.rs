@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 /// 引擎安装 / 运行状态。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineStatus {
-    /// 引擎标识：offline / gsv / index / breeze
+    /// 引擎标识：offline / gsv / index / dots / breeze
     pub id: String,
     /// 是否已安装（检测到引擎目录或权重文件）
     /// **是否已安装**（v4.6 修正语义：= 有可用资产，即「引擎代码目录存在」**或**「权重已下载」）。
@@ -117,6 +117,17 @@ const ENGINE_SPECS: &[EngineSpec] = &[
         cpu_note: "官方未提供 CPU 推理路径，需要 GPU（Windows 下走 WSL2）",
     },
     EngineSpec {
+        id: "dots",
+        dir_names: &["dots-tts", "dotstts", "dots"],
+        license: "Apache-2.0",
+        recommend_vram_gb: 8,
+        // dots.tts 走官方 PyTorch 实现（DotsTtsRuntime，safetensors 权重）
+        requires_onnx_weights: false,
+        // PyTorch 本身可在 CPU 运行；官方基准基于 GPU（README 未声明官方 CPU 路径）
+        cpu_capable: true,
+        cpu_note: "PyTorch 可在 CPU 运行，但速度极慢（官方基准基于 GPU）",
+    },
+    EngineSpec {
         id: "asr",
         dir_names: &["asr"],
         license: "Apache-2.0",
@@ -157,6 +168,7 @@ pub fn weights_dir_name(engine_id: &str) -> &'static str {
         "gsv" => "gsv",
         "index" => "index-2.5",
         "breeze" => "breeze",
+        "dots" => "dots",
         "asr" => "asr",
         _ => "unknown",
     }
@@ -257,6 +269,15 @@ pub fn inference_weights_ready(engine_id: &str) -> bool {
         "index" => ["gpt.pth", "s2mel.pth", "codec.pth"]
             .iter()
             .all(|name| dir.join(name).is_file()),
+        // dots.tts：三个 safetensors 大件（LLM 主模型 / 声码器 / 说话人编码器）
+        // 是推理必需文件，判定口径与 index 同理（完成标记之外再查关键文件）
+        "dots" => [
+            "model.safetensors",
+            "vocoder.safetensors",
+            "speaker_encoder.safetensors",
+        ]
+        .iter()
+        .all(|name| dir.join(name).is_file()),
         _ => has_payload_file(&dir, 3),
     }
 }

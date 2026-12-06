@@ -58,6 +58,7 @@ engine/bank*.npy
 .DS_Store
 Thumbs.db
 desktop.ini
+/.tmp-packcmp
 
 # ===== analysis/ 工作区（原始分析现场，文档已收敛至 docs/，夹具已收敛至 fixtures/）=====
 analysis/*

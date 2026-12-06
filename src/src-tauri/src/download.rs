@@ -86,6 +86,16 @@ const WEIGHT_REPOS: &[WeightRepo] = &[
         huggingface: Some("IndexTeam/IndexTTS-2.5"),
     },
     WeightRepo {
+        engine_id: "dots",
+        label: "dots.tts",
+        // dots.tts（studio-dots-ai，Apache-2.0，2B 全自动连续自回归 TTS）。
+        // 用 soar 权重（README 推荐的语音克隆档）：魔搭与 HF 双镜像均已收录。
+        // 权重清单：model.safetensors(4.1GB) + vocoder.safetensors(723MB)
+        // + speaker_encoder.safetensors(29MB) + config/tokenizer 等小文件。
+        modelscope: Some("dots-studio/dots.tts-soar"),
+        huggingface: Some("dots-studio/dots.tts-soar"),
+    },
+    WeightRepo {
         engine_id: "breeze",
         label: "BreezeTTS-2",
         modelscope: Some("BreezeBlue/Breeze-TTS-2"),
@@ -2078,7 +2088,7 @@ mod tests {
     #[test]
     fn aux_models_only_defined_for_index() {
         assert!(!aux_repos("index").is_empty());
-        for id in ["offline", "gsv", "breeze", "asr", "unknown"] {
+        for id in ["offline", "gsv", "breeze", "dots", "asr", "unknown"] {
             assert!(aux_repos(id).is_empty(), "{id} 不应有辅助模型");
             assert!(aux_models_missing(id, Path::new("X:/definitely-missing")).is_empty());
         }

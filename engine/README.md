@@ -231,9 +231,9 @@ python engine/mtts_engine/timbre.py 生成.wav 参考.wav                 # 原�
 
 ---
 
-## 3. 三种"三大模型制作离线包"的来源
+## 3. 五大"三大模型制作离线包"的来源
 
-四大来源统一契约 `CorpusSource.generate(texts, ref_audio, out_dir)` → 一批该音色的 wav，
+五大来源统一契约 `CorpusSource.generate(texts, ref_audio, out_dir)` → 一批该音色的 wav，
 之后走**同一条**声纹 → 说话人求解 → ONNX 链路：
 
 | kind | 实现 | 前提 | 缺失时 |
@@ -241,6 +241,7 @@ python engine/mtts_engine/timbre.py 生成.wav 参考.wav                 # 原�
 | `reference` | 参考音频 VAD 切片；接 ASR（`asr.py`）补转写后**可微调**（2026-11-08 起） | 无（微调需引擎中心下载「语音识别」模型） | 切片仍可用于声纹统计，微调报确切缺失 |
 | `gsv` | GPT-SoVITS 官方 api_v2 `/tts`（127.0.0.1:9880） | 本地启动 GSV 服务 | `check()` 返回原因，UI 置灰 |
 | `index` | IndexTTS-2.5 本地批量推理（Python 直调） | venv 依赖 + 官方 .pth 权重 | `check()` 给出确切安装步骤 |
+| `dots` | dots.tts 本地批量推理（`DotsTtsRuntime.from_pretrained` + `generate()`，SOAR 采样档 steps=10 / guidance=1.2）；权重自包含（model/vocoder/speaker_encoder 三个 safetensors），无辅助模型预检 | venv 依赖 + 官方 soar 权重（魔搭/HF 双镜像） | `check()` 给出确切安装步骤 |
 | `breeze` | BreezeTTS-2 官方 `/v1/audio/speech/batch`（multipart，PCM 返回）；支持 Voice Clone（参考音频+文字稿）与 **Voice Design（仅文字描述，零录音）** | 本地 `python -m breeze_infer.api <dir> --port 7860` | 同上 |
 
 `python -m mtts_engine sources` 会真实探测，不显示"点了没反应"的假按钮。
@@ -260,7 +261,7 @@ engine/
     speaker.py     WavLM-SV 声纹（GPU 优先）+ mel 统计降级
     vits.py        ONNX 动态说话人表、文本前端、图手术、资源装配
     adapt.py       声纹库、黑盒优化、交付态独立复验
-    sources.py     四大音色来源适配器 + 音素平衡语料
+    sources.py     五大音色来源适配器 + 音素平衡语料
     build.py       总编排
     __main__.py    CLI
   vendor/vits_chinese/   上游 VITS 训练/导出源码（csukuangfj，用于 finetune 路线）

@@ -77,6 +77,13 @@ export const NAV_GROUPS: NavGroup[] = [
         platform: "index",
       },
       {
+        label: "Dots",
+        fullName: "dots.tts",
+        icon: Zap,
+        to: "/wizard/dots",
+        platform: "dots",
+      },
+      {
         label: "Breeze",
         fullName: "BreezeTTS-2",
         icon: Palette,
@@ -109,6 +116,7 @@ const PLATFORM_DOT: Record<Platform, string> = {
   offline: "bg-plat-offline",
   gsv: "bg-plat-gsv",
   index: "bg-plat-index",
+  dots: "bg-plat-dots",
   breeze: "bg-plat-breeze",
   asr: "bg-plat-asr",
 };

@@ -97,7 +97,7 @@ const meta = computed(() => PLATFORMS.find((p) => p.id === platform.value));
 
 /** 是否三大模型平台（路由兜底已保证不会出现 offline，这里仍显式判一次） */
 const isModelPlatform = computed(() =>
-  platform.value === "gsv" || platform.value === "index" || platform.value === "breeze",
+  platform.value === "gsv" || platform.value === "index" || platform.value === "dots" || platform.value === "breeze",
 );
 
 /** 向导步骤元数据（各平台差异化） */
@@ -109,6 +109,10 @@ const wizards: Record<string, { steps: string[]; uploadHint: string }> = {
   index: {
     steps: ["上传参考音频", "试听预览", "命名与头像", "导出离线包"],
     uploadHint: "3~10 秒的参考音频即可开始零样本克隆",
+  },
+  dots: {
+    steps: ["上传参考音频", "试听预览", "命名与头像", "导出离线包"],
+    uploadHint: "3~10 秒的参考音频即可开始零样本克隆（dots.tts 无需参考文本）",
   },
   breeze: {
     steps: ["描述声音", "试听预览", "命名与头像", "导出离线包"],
@@ -399,15 +403,17 @@ const refOptions = computed(() =>
 );
 
 /**
- * 试听当前只对 IndexTTS 开放：它是三家里唯一已接好本地推理链路的引擎。
+ * 试听对已接好本地推理链路的引擎开放：IndexTTS 与 dots.tts。
  *
  * GSV / Breeze 的试听要等各自推理服务接入 runtime 后开放 —— 在那之前
  * 不渲染"点了必报错"的按钮，而是如实说明"可跳过，不影响导出离线包"。
  */
-const previewSupported = computed(() => platform.value === "index");
+const previewSupported = computed(() =>
+  platform.value === "index" || platform.value === "dots",
+);
 
-/** 试听引擎（IndexTTS）的环境状态 */
-const previewEnv = computed(() => store.envStatusOf("index"));
+/** 试听引擎（已接入本地推理的引擎）的环境状态 */
+const previewEnv = computed(() => store.envStatusOf(platform.value === "index" || platform.value === "dots" ? platform.value : "index"));
 
 /** 试听是否可用（IndexTTS 运行环境就绪） */
 const previewReady = computed(() => previewEnv.value?.ready ?? false);
@@ -563,7 +569,8 @@ async function runSynth() {
     synthElapsed.value += 1;
   }, 1000);
   try {
-    const res = await synthesizeTts("index", refAudio.value, synthText.value, (e) => {
+    // 试听引擎 = 当前平台（dots / index 是仅有的两个已接入本地推理的引擎）
+    const res = await synthesizeTts(platform.value, refAudio.value, synthText.value, (e) => {
       if (e.kind === "log") {
         const m = e.line.match(/^\[mt\] torch=(\S+) cuda=(\S+) device=(\S+)/);
         if (m) {
@@ -844,6 +851,7 @@ const buildPreviewUrl = ref("");
 const MODEL_SOURCE_KINDS: Record<string, VoiceSourceKind> = {
   gsv: "gsv",
   index: "index",
+  dots: "dots",
   breeze: "breeze",
 };
 
@@ -1376,7 +1384,7 @@ void loadEngineCode();
             <Card v-if="previewSupported" class="p-4">
               <div class="space-y-3">
                 <div class="flex items-center justify-between gap-2">
-                  <div class="text-sm font-semibold text-foreground">试听预览（IndexTTS 本地合成）</div>
+                  <div class="text-sm font-semibold text-foreground">试听预览（{{ previewSupported ? (platform === 'dots' ? 'dots.tts' : 'IndexTTS') : '' }} 本地合成）</div>
                   <div class="flex items-center gap-1.5">
                     <!-- 实际使用的 PyTorch 构建：GPU/CPU 一眼可见（本次运行实测优先）。
                          仅"NVIDIA 显卡机器上出现 CPU 版"才标警告色 —— AMD/Intel 独显

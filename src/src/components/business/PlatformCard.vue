@@ -24,6 +24,7 @@ const icons = {
   offline: Package,
   gsv: Target,
   index: Zap,
+  dots: Zap,
   breeze: Palette,
   asr: AudioLines,
 } as const;
@@ -50,6 +51,7 @@ const topBar = computed(
       offline: "bg-plat-offline",
       gsv: "bg-plat-gsv",
       index: "bg-plat-index",
+      dots: "bg-plat-dots",
       breeze: "bg-plat-breeze",
       asr: "bg-plat-asr",
     })[props.meta.id],
@@ -61,6 +63,7 @@ const iconColor = computed(
       offline: "text-plat-offline",
       gsv: "text-plat-gsv",
       index: "text-plat-index",
+      dots: "text-plat-dots",
       breeze: "text-plat-breeze",
       asr: "text-plat-asr",
     })[props.meta.id],
@@ -74,6 +77,8 @@ const chips = computed(() => {
       return ["微调训练", "最像", "中文最强"];
     case "index":
       return ["五语种", "零样本", "情感控制"];
+    case "dots":
+      return ["2B 自回归", "零样本", "Apache-2.0"];
     case "breeze":
       return ["声音设计", "免录音", "50+语言"];
   }

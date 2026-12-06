@@ -50,7 +50,13 @@ import {
 } from "@/api";
 
 /** 平台类型（三平台适配架构：项目级单平台锁定；asr 是引擎中心的辅助资产） */
-export type Platform = "offline" | "gsv" | "index" | "breeze" | "asr";
+export type Platform =
+  | "offline"
+  | "gsv"
+  | "index"
+  | "dots"
+  | "breeze"
+  | "asr";
 
 export interface PlatformMeta {
   id: Platform;
@@ -109,6 +115,14 @@ export const PLATFORMS: PlatformMeta[] = [
     name: "IndexTTS-2.5",
     tagline: "五语种零样本克隆 · 情感与语速可控",
     recommendVram: 6,
+    cpuCapable: true,
+    cpuNote: "PyTorch 可在 CPU 运行，但速度极慢（官方基准基于 GPU）",
+  },
+  {
+    id: "dots",
+    name: "dots.tts",
+    tagline: "2B 全自动连续自回归 · 零样本克隆 · Apache-2.0",
+    recommendVram: 8,
     cpuCapable: true,
     cpuNote: "PyTorch 可在 CPU 运行，但速度极慢（官方基准基于 GPU）",
   },
@@ -225,6 +239,7 @@ export const useAppStore = defineStore("app", () => {
     offline: emptyDownload(),
     gsv: emptyDownload(),
     index: emptyDownload(),
+    dots: emptyDownload(),
     breeze: emptyDownload(),
     asr: emptyDownload(),
   });
@@ -233,6 +248,7 @@ export const useAppStore = defineStore("app", () => {
     offline: "",
     gsv: "",
     index: "",
+    dots: "",
     breeze: "",
     asr: "",
   });

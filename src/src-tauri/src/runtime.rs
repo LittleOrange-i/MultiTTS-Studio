@@ -77,6 +77,21 @@ pub const ENV_SPECS: &[EnvSpec] = &[EnvSpec {
     // 让真声混进微调集（engine/mtts_engine/asr.py）。清单变化经内容校验标记触发补装，
     // 旧环境不会因"入口脚本已存在"而短路漏装。
     extra_packages: &["fugashi>=1.2.0", "unidic-lite>=1.0.0", "sherpa-onnx>=1.10.30"],
+}, EnvSpec {
+    id: "pytorch-tts-dots-py310",
+    label: "PyTorch TTS 环境（dots.tts）",
+    python: "3.10",
+    packages: &[],
+    // dots.tts 官方实现（推理代码在仓库 src/dots_tts，PyPI 包 dots.tts 的源码本体）。
+    // 锁定最新发布 tag v0.3.1（比 main 稳定，避免上游改动导致依赖漂移）；
+    // Python 要求 >=3.10,<3.13，与 3.10 venv 兼容。
+    source_repo: Some("https://github.com/studio-dots-ai/dots.tts/archive/refs/tags/v0.3.1.zip"),
+    entry_script: Some("mt_synth.py"),
+    engines: &["dots"],
+    cli: "",
+    // 推理所需依赖全部在官方 pyproject 里（torch>=2.8 / transformers>=4.57 /
+    // librosa / safetensors / loguru 等），`-e .` 源码安装即齐，无需附加清单。
+    extra_packages: &[],
 }];
 
 /// 查找某引擎使用的环境规格
@@ -2554,6 +2569,7 @@ const TIMBRE_MODULE_NAME: &str = "mtts_timbre.py";
 fn entry_script_body(spec: &EnvSpec) -> Option<&'static str> {
     match spec.id {
         "pytorch-tts-py310" => Some(INDEX_ENTRY_SCRIPT),
+        "pytorch-tts-dots-py310" => Some(DOTS_ENTRY_SCRIPT),
         _ => None,
     }
 }
@@ -2572,9 +2588,9 @@ fn write_entry_script(spec: &EnvSpec) -> Result<(), String> {
     write_support_modules(spec)
 }
 
-/// 把降噪 / 音色对齐模块写入运行时源码目录（只有 IndexTTS 环境需要）。
+/// 把降噪 / 音色对齐模块写入运行时源码目录（IndexTTS 与 dots.tts 两个环境都需要）
 fn write_support_modules(spec: &EnvSpec) -> Result<(), String> {
-    if spec.id != "pytorch-tts-py310" {
+    if !matches!(spec.id, "pytorch-tts-py310" | "pytorch-tts-dots-py310") {
         return Ok(());
     }
     for (name, body) in [(DENOISE_MODULE_NAME, DENOISE_MODULE),
@@ -2606,7 +2622,7 @@ fn ensure_entry_script(spec: &EnvSpec) {
     }
     // 支撑模块独立于入口脚本比对：入口脚本已是新版但模块缺失（旧安装/手工清理）
     // 时也要补上，否则试听会静默退回「不降噪 / 不做音色对齐」。
-    if spec.id == "pytorch-tts-py310" {
+    if matches!(spec.id, "pytorch-tts-py310" | "pytorch-tts-dots-py310") {
         for (name, body) in [(DENOISE_MODULE_NAME, DENOISE_MODULE),
                              (TIMBRE_MODULE_NAME, TIMBRE_MODULE)] {
             let dp = src_dir(spec).join(name);
@@ -3273,6 +3289,471 @@ def main() -> None:
         print("[mt] done -> " + args.out)
         flush_std()
         os._exit(0)  # 产物已写完，跳过解释器收尾（见模块 docstring：收尾可能以 120 退出）
+    except BaseException:
+        traceback.print_exc()
+        flush_std()
+        os._exit(1)
+
+
+if __name__ == "__main__":
+    main()
+"#;
+
+/// dots.tts（dots-studio，Apache-2.0）的官方调用形状（来源：studio-dots-ai/dots.tts
+/// 模型卡示例 + 仓库 src/dots_tts/runtime.py 实测接口）。
+///
+/// 与 INDEX_ENTRY_SCRIPT 同一套骨架（统一 CLI 形状 + 参考准入 + 降噪/音色 + 候选择优），
+/// 差异只在模型装载与生成调用：dots.tts 走 `DotsTtsRuntime.from_pretrained` +
+/// `generate()`，权重自包含（model/vocoder/speaker_encoder 三个 safetensors 全在
+/// 权重目录里），**没有** IndexTTS 那种推理期联网补下载的辅助模型，故无 aux 预检。
+///
+/// 采样参数取官方 README 的 SOAR 推荐档：num_steps=10、guidance_scale=1.2。
+const DOTS_ENTRY_SCRIPT: &str = r#"# -*- coding: utf-8 -*-
+"""MultiTTS Studio 生成的 dots.tts 合成入口（统一 CLI 形状）。
+
+由应用写出，重新安装会被覆盖，请勿手改。
+"""
+import argparse
+import errno
+import gc
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+from pathlib import Path
+
+
+def flush_std() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+
+
+# 模型装载撞上「系统提交内存不足」时的总尝试次数，以及每次重试前的等待秒数。
+# Windows 的页面文件是按需扩大的：提交额度（RAM + 页面文件）被占满时系统才开始
+# 扩容，扩容期间所有内存申请一律被拒（os error 1455）。与引擎无关，等扩容完成
+# 再试即可（2026-12-05 IndexTTS 路径实测复现，dots.tts 装载体量相近同样适用）。
+COMMIT_RETRIES = 3
+COMMIT_RETRY_WAIT_S = (10, 30)
+
+
+def is_commit_shortage(exc) -> bool:
+    """判断异常是否为「系统提交内存（RAM + 页面文件）额度耗尽」。"""
+    if isinstance(exc, MemoryError):
+        return True
+    text = str(exc)
+    if "CUDA out of memory" in text:
+        return False
+    if getattr(exc, "winerror", None) == 1455 or getattr(exc, "errno", None) == errno.ENOMEM:
+        return True
+    return ("os error 1455" in text
+            or "页面文件太小" in text
+            or "paging file is too small" in text
+            or "Allocator: not enough memory" in text)
+
+
+# libsndfile（soundfile）读不了的格式要靠 ffmpeg 解码。候选顺序与
+# engine/mtts_engine/util.py::find_ffmpeg 一致：显式环境变量 → PATH → 常见分发目录
+FFMPEG_TIMEOUT_S = 1800  # 单次解码上限：异常文件不能把试听永久挂住
+
+
+def find_ffmpeg():
+    """定位 ffmpeg；找不到返回 None（由调用方给出人话提示，不在这里抛错）。"""
+    exe = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    explicit = os.environ.get("MTTS_FFMPEG", "").strip()
+    if explicit and Path(explicit).is_file():
+        return explicit
+    hit = shutil.which("ffmpeg")
+    if hit:
+        return hit
+    candidates = [
+        os.path.join(os.environ.get("APPDATA") or "", "bilibili", "ffmpeg", exe),
+        "C:/Users/LY/Desktop/LosslessCut-win-x64/resources/" + exe,
+        "C:/Users/LY/Desktop/Topaz Video AI/App/Topaz Video AI/" + exe,
+    ]
+    for probe in (os.environ.get("MTTS_FFPROBE", "").strip(), shutil.which("ffprobe") or ""):
+        if probe:
+            candidates.append(str(Path(probe).with_name(exe)))
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def _remove_quietly(path):
+    """删临时文件；不存在或被占用都忽略。"""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def ensure_readable_ref(path, cache_dir):
+    """参考音频准入第 0 步：确认 libsndfile 能读；读不了就用 ffmpeg 解成 WAV。
+
+    与 INDEX 入口脚本同口径：以 soundfile 能否打开为准；m4a / aac / wma / mp4 / mkv
+    等解成 32-bit 线性 PCM WAV（只解码，不重采样、不混声道），按内容哈希缓存。
+    """
+    import soundfile as sf
+    src = Path(path)
+    reason = ""
+    try:
+        with sf.SoundFile(str(src)) as f:
+            if f.frames > 0:
+                return str(src), None
+        reason = "文件里没有音频帧"
+    except Exception as e:  # noqa: BLE001
+        reason = " ".join(str(e).split())
+    print(f"[mt] reference: libsndfile 无法直接读取 {src.name}（{reason}），改用 ffmpeg 解码")
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise RuntimeError(
+            f"参考音频 {src.name} 的格式需要 ffmpeg 解码（libsndfile 不支持该格式），"
+            "但找不到 ffmpeg。请安装 ffmpeg 到 PATH，或用环境变量 MTTS_FFMPEG "
+            "指向 ffmpeg.exe；也可以先把该文件另存为 wav 再试听。")
+
+    digest = hashlib.sha256()
+    with open(src, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    out = Path(cache_dir) / f"{src.stem[:40]}.{digest.hexdigest()[:16]}.wav"
+    if out.is_file() and out.stat().st_size > 44:
+        info = sf.info(str(out))
+        return str(out), (f"命中解码缓存：{info.samplerate} Hz / {info.channels} 声道 / "
+                          f"{info.subtype} / {info.duration:.2f} 秒")
+    Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f"{out.stem}.{os.getpid()}.tmp.wav")
+    cmd = [ffmpeg, "-v", "error", "-nostdin", "-y", "-i", str(src),
+           "-map", "0:a:0", "-vn", "-sn", "-dn",
+           "-c:a", "pcm_s32le", "-f", "wav", str(tmp)]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, timeout=FFMPEG_TIMEOUT_S,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        _remove_quietly(tmp)
+        raise RuntimeError(f"ffmpeg 解码 {src.name} 超时（{FFMPEG_TIMEOUT_S} 秒），已中止")
+    if proc.returncode != 0 or not tmp.is_file() or tmp.stat().st_size <= 44:
+        _remove_quietly(tmp)
+        err = " ".join(proc.stderr.decode("utf-8", "replace").split())
+        raise RuntimeError(
+            f"ffmpeg 解码 {src.name} 失败（退出码 {proc.returncode}）：{err[-300:]}")
+    info = sf.info(str(tmp))
+    if info.frames <= 0:
+        _remove_quietly(tmp)
+        raise RuntimeError(f"{src.name} 里没有可用的音频轨（解不出任何音频帧）")
+    os.replace(tmp, out)
+    note = (f"已解码为 {info.subtype} WAV：{info.samplerate} Hz / {info.channels} 声道 / "
+            f"{info.duration:.2f} 秒（原生采样率与声道，未重采样）")
+    return str(out), note
+
+
+def load_denoise_module(engine_dir):
+    """按文件路径加载 engine/mtts_engine/denoise.py（零新增依赖）。"""
+    here = Path(__file__).resolve().parent
+    candidates = []
+    if engine_dir:
+        candidates.append(Path(engine_dir) / "mtts_engine" / "denoise.py")
+    env_dir = os.environ.get("MTTS_ENGINE_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / "mtts_engine" / "denoise.py")
+    candidates += [here / "mtts_denoise.py",
+                   here / "mtts_engine" / "denoise.py",
+                   here / "denoise.py"]
+    for p in candidates:
+        try:
+            if not p.is_file():
+                continue
+            spec = importlib.util.spec_from_file_location("mtts_denoise", str(p))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        except Exception as e:  # noqa: BLE001
+            print(f"[mt] denoise module unavailable at {p}: {e}")
+    return None
+
+
+def load_timbre_module(engine_dir):
+    """按文件路径加载 engine/mtts_engine/timbre.py（音色对齐，零新增依赖）。"""
+    here = Path(__file__).resolve().parent
+    candidates = []
+    if engine_dir:
+        candidates.append(Path(engine_dir) / "mtts_engine" / "timbre.py")
+    env_dir = os.environ.get("MTTS_ENGINE_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / "mtts_engine" / "timbre.py")
+    candidates += [here / "mtts_timbre.py",
+                   here / "mtts_engine" / "timbre.py",
+                   here / "timbre.py"]
+    for p in candidates:
+        try:
+            if not p.is_file():
+                continue
+            spec = importlib.util.spec_from_file_location("mtts_timbre", str(p))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        except Exception as e:  # noqa: BLE001
+            print(f"[mt] timbre module unavailable at {p}: {e}")
+    return None
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="dots.tts synth entry")
+    parser.add_argument("--ref", required=True, help="reference audio")
+    parser.add_argument("--text", required=True, help="text to synthesize")
+    parser.add_argument("--out", required=True, help="output wav")
+    parser.add_argument("--model-dir", required=True, help="checkpoints dir")
+    parser.add_argument("--lang", default="zh")
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--engine-dir", default=None,
+                        help="engine/ 目录（含 mtts_engine/denoise.py）")
+    parser.add_argument("--denoise", default="auto", choices=("auto", "on", "off"),
+                        help="参考音频/产物降噪：auto=跟随 MTTS_DENOISE（默认开启）")
+    parser.add_argument("--timbre-match", default="auto", choices=("auto", "on", "off"),
+                        help="音色对齐（候选择优 + 零相位包络 EQ）：auto=跟随 MTTS_TIMBRE_MATCH（默认开启）")
+    parser.add_argument("--candidates", type=int, default=None,
+                        help="音色候选择优个数（默认 3；1=只做包络对齐）")
+    parser.add_argument("--steps", type=int, default=None,
+                        help="SOAR 采样步数（官方推荐 10）")
+    parser.add_argument("--guidance", type=float, default=None,
+                        help="CFG 引导强度（官方推荐 1.2）")
+    args = parser.parse_args()
+
+    # stdout/stderr 统一为 UTF-8：Windows 管道默认 GBK，emoji/特殊字符会在
+    # 缓冲区 flush 时抛 UnicodeEncodeError（收尾阶段发生即表现为退出码 120）。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    if args.engine_dir and args.engine_dir not in sys.path:
+        sys.path.insert(0, args.engine_dir)
+
+    # ── 自动降噪（默认开启）──────────────────────────────
+    # dots.tts 的参考音频同样会整体进 speaker_encoder（音色条件）：
+    # 背景声会被当作音色一起克隆，必须在克隆前净化。
+    dn = load_denoise_module(args.engine_dir)
+    denoise_on = dn is not None and args.denoise != "off" and (
+        args.denoise == "on" or dn.enabled()
+    )
+    print(f"[mt] denoise={'on' if denoise_on else 'off'} module={'ok' if dn else 'missing'}")
+    if args.denoise != "off" and not denoise_on:
+        print("[mt] denoise skipped: 模块缺失或 MTTS_DENOISE 已禁用（原样合成）")
+    # 音色对齐：零样本克隆会把频谱包络拉向模型先验（实测 300~1600Hz 缺 3~5dB、
+    # F0 随机漂移 2 半音以上）。用多种子候选择优 + 限幅零相位 EQ 修正。
+    tm = load_timbre_module(args.engine_dir)
+    timbre_on = tm is not None and args.timbre_match != "off" and (
+        args.timbre_match == "on" or tm.enabled()
+    )
+    n_cand = 1
+    if timbre_on:
+        n_cand = int(args.candidates) if args.candidates else tm.candidates()
+        n_cand = max(1, min(5, n_cand))
+    print(f"[mt] timbre={'on' if timbre_on else 'off'} candidates={n_cand} "
+          f"module={'ok' if tm else 'missing'}")
+
+    try:
+        import torch
+        from dots_tts.runtime import DotsTtsRuntime
+
+        use_cuda = torch.cuda.is_available() and args.device.lower() not in ("cpu", "")
+        precision = "bfloat16" if use_cuda else "float32"
+        # optimize=True 会走 torch.compile 预热路径：首次调用显著变慢，
+        # 试听场景收益不稳，默认关闭（官方 CLI 亦默认 False）
+        optimize = False
+
+        # ── 参考音频准入第 0 步：格式可读性（装载模型之前，避免白等一分钟）──
+        ref_src, ref_note = ensure_readable_ref(
+            args.ref, Path(args.out).with_name(".ref_wav"))
+        if ref_note:
+            print(f"[mt] reference: {Path(args.ref).name} -> {ref_src}")
+            print(f"[mt] reference: {ref_note}")
+
+        # ── 模型装载：对「系统提交内存瞬时耗尽」有界重试 ─────────────
+        for attempt in range(1, COMMIT_RETRIES + 1):
+            try:
+                runtime = DotsTtsRuntime.from_pretrained(
+                    args.model_dir,
+                    precision=precision,
+                    optimize=optimize,
+                )
+                break
+            except Exception as e:  # noqa: BLE001 - 仅提交内存不足重试，其余原样抛
+                if not is_commit_shortage(e):
+                    raise
+                traceback.print_exc()
+                print(f"[mt] 模型装载第 {attempt}/{COMMIT_RETRIES} 次失败"
+                      f"（系统提交内存不足）：{e!r}")
+                if attempt == COMMIT_RETRIES:
+                    raise RuntimeError(
+                        "系统提交内存不足（RAM+页面文件额度耗尽），模型装载重试 "
+                        f"{COMMIT_RETRIES} 次仍失败；请关闭占内存的程序，"
+                        "或调大 Windows 页面文件后重试") from None
+                wait_s = COMMIT_RETRY_WAIT_S[min(attempt - 1, len(COMMIT_RETRY_WAIT_S) - 1)]
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            print(f"[mt] 等待 {wait_s}s 让系统扩大页面文件后重试…")
+            time.sleep(wait_s)
+
+        vram_gb = 0.0
+        if torch.cuda.is_available():
+            vram_gb = torch.cuda.get_device_properties(0).total_memory / 1024 ** 3
+        print(
+            f"[mt] torch={torch.__version__} cuda={torch.version.cuda} "
+            f"device={'cuda' if use_cuda else 'cpu'} vram={vram_gb:.1f}GB "
+            f"precision={precision} sample_rate={runtime.sample_rate}"
+        )
+
+        # ── 参考音频准入（克隆前的唯一入口）────────────────
+        # denoise_wav(stage="reference")：统一 22.05 kHz → 压爆发 → 自动裁
+        # 3~8 秒最干净的单人语音段 → 谱门净化（按素材自适应：只有带连成片的
+        # 稳态底噪时才谱门，干净素材原样保留）。
+        ref_for_tts = ref_src
+        clean_ref = None
+        rq = {}
+        if denoise_on:
+            try:
+                clean_ref = str(Path(args.out).with_name(
+                    "." + Path(args.out).stem + ".ref_clean.wav"))
+                rinfo = dn.denoise_wav(ref_src, clean_ref, stage="reference")
+                ref_for_tts = clean_ref
+                rq = rinfo.get("reference", {})
+                print("[mt] denoise reference: " + json.dumps({
+                    "noise_floor_dbfs": [rinfo["before"]["noise_floor_dbfs"],
+                                         rinfo["after"]["noise_floor_dbfs"]],
+                    "snr_db": [rinfo["before"]["snr_db"], rinfo["after"]["snr_db"]],
+                }, ensure_ascii=False))
+                _g = rq.get("gate", {}) if rq else {}
+                _f = _g.get("floor") or {}
+                if _g.get("mode") == "off":
+                    print("[mt] reference gate: off —— 未检出连成片的稳态底噪"
+                          f"（底噪 {_f.get('level_db', 0.0):.0f} dBFS / "
+                          f"贴底帧 {100 * _f.get('floor_ratio', 0.0):.0f}%），不谱门："
+                          "干净素材上谱门会削掉齿音与气声，让音色偏离本人")
+                elif _g.get("mode") == "on":
+                    print("[mt] reference gate: on —— 带稳态底噪"
+                          f"（底噪 {_f.get('level_db', 0.0):.0f} dBFS / "
+                          f"贴底帧 {100 * _f.get('floor_ratio', 0.0):.0f}%），"
+                          f"轻谱门（倍率 {_g.get('noise_scale', 0.0):.1f})")
+                if rq:
+                    print("[mt] reference quality: " + json.dumps(rq, ensure_ascii=False))
+            except Exception as e:  # noqa: BLE001 - 降噪失败不能让试听整体失败
+                print(f"[mt] denoise reference failed (using raw audio): {e}")
+                ref_for_tts = ref_src
+                clean_ref = None
+
+        # ── 采样参数（官方 SOAR 推荐档）────────────────────
+        num_steps = args.steps if args.steps else 10
+        guidance_scale = args.guidance if args.guidance is not None else 1.2
+
+        # ── 音色候选择优 ────────────────────────────────
+        # generate 内部有自回归随机采样：同一参考/文本每次合成的 F0 可差
+        # 2 半音以上。连续多次 generate 顺序消耗 RNG 得到不同候选。
+        if n_cand > 1:
+            cand_paths = [str(Path(args.out).with_name(
+                "." + Path(args.out).stem + f".cand{i}.wav")) for i in range(n_cand)]
+        else:
+            cand_paths = [args.out]
+        import soundfile as sf
+        ok_paths = []
+        for i, cp in enumerate(cand_paths):
+            try:
+                result = runtime.generate(
+                    text=args.text,
+                    prompt_audio_path=ref_for_tts,
+                    language=args.lang,
+                    num_steps=num_steps,
+                    guidance_scale=guidance_scale,
+                )
+                audio = result["audio"].float().cpu().numpy()
+                sf.write(cp, audio.squeeze(), runtime.sample_rate)
+                # 产物后处理：去直流/低频轰鸣、修复削波、轻度谱门
+                if denoise_on:
+                    try:
+                        oinfo = dn.denoise_wav(cp, None, stage="output")
+                        if i == 0 or n_cand == 1:
+                            binfo = oinfo.get("breath", {})
+                            linfo = oinfo.get("level", {})
+                            print("[mt] denoise output: " + json.dumps({
+                                "noise_floor_dbfs": [oinfo["before"]["noise_floor_dbfs"],
+                                                     oinfo["after"]["noise_floor_dbfs"]],
+                                "snr_db": [oinfo["before"]["snr_db"], oinfo["after"]["snr_db"]],
+                                "clip_pct": [oinfo["before"]["clip_pct"], oinfo["after"]["clip_pct"]],
+                                "breath_events": [e["dur"] for e in binfo.get("events", [])],
+                                "level_spread_db": [linfo.get("spread_before_db"),
+                                                    linfo.get("spread_after_db")],
+                                "gate": (oinfo.get("gate") or {}).get("mode"),
+                            }, ensure_ascii=False))
+                    except Exception as e:  # noqa: BLE001 - 保留原始 wav
+                        print(f"[mt] denoise output failed (raw wav kept): {e}")
+                # 每个候选**先做音色对齐再评分**：评分对象必须是最终波形
+                if timbre_on:
+                    try:
+                        einfo = tm.match_file(cp, ref_for_tts)
+                        if i == 0 or n_cand == 1:
+                            print("[mt] timbre EQ: " + json.dumps(einfo, ensure_ascii=False))
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[mt] timbre EQ failed (raw wav kept): {e}")
+                if dn is not None and (denoise_on or timbre_on):
+                    try:
+                        pinfo = dn.post_clean_wav(cp)
+                        if i == 0 or n_cand == 1:
+                            pl = pinfo.get("level", {})
+                            print("[mt] post clean: " + json.dumps({
+                                "breaths": [e["dur"] for e in
+                                            pinfo.get("breath", {}).get("events", [])],
+                                "level_spread_db": [pl.get("spread_before_db"),
+                                                    pl.get("spread_after_db")],
+                            }, ensure_ascii=False))
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[mt] post clean failed (kept EQ result): {e}")
+                if Path(cp).is_file() and Path(cp).stat().st_size > 44:
+                    ok_paths.append(cp)
+            except Exception as e:  # noqa: BLE001 - 单个候选失败不影响其余候选
+                print(f"[mt] candidate {i} failed: {e}")
+                try:
+                    if os.path.exists(cp):
+                        os.remove(cp)
+                except OSError:
+                    pass
+        if not ok_paths:
+            raise RuntimeError("所有合成候选均未产出 wav")
+
+        if timbre_on:
+            best, scored = tm.pick_best(ok_paths, ref_for_tts)
+            print("[mt] timbre candidates: " + json.dumps(scored, ensure_ascii=False))
+            print(f"[mt] timbre pick {Path(best).name}")
+            if best != args.out:
+                os.replace(best, args.out)
+            for p in ok_paths:
+                if p != best:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+        elif ok_paths[0] != args.out:
+            os.replace(ok_paths[0], args.out)
+
+        if clean_ref:
+            try:
+                os.remove(clean_ref)
+            except OSError:
+                pass
+        print("[mt] done -> " + args.out)
+        flush_std()
+        os._exit(0)  # 产物已写完，跳过解释器收尾（见模块 docstring）
     except BaseException:
         traceback.print_exc()
         flush_std()
