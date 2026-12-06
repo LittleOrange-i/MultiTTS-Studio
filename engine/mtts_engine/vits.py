@@ -80,6 +80,44 @@ def read_lexicon(path: str | Path) -> dict[str, list[str]]:
     return out
 
 
+def read_lexicon_with_tones(path: str | Path):
+    """读词表并解析 melo 系词条的行尾声调列。
+
+    两种词表格式（同一词典内不会混用，按首条词条全局判定）：
+
+    - theresa/aishell3 系：`词条 音素 音素 …`（调值并入音素名，如 IPA 箭头）
+      → tones 返回 None，前端与旧路径完全一致；
+    - melo 系（sherpa 官方 vits-melo-tts-zh_en）：`词条 音素… 声调…`，行尾
+      与音素一一对应的纯数字声调列 → tones[word] = list[int]。
+
+    melo 的 tokens 表没有纯数字音素名（112 项实证），因此「行尾连续纯数字
+    token」可无歧义地划为声调列；结构异常的词条按端侧 InitLexicon 拒收
+    口径整体跳过。
+    """
+    out: dict[str, list[str]] = {}
+    tones: dict[str, list[int]] = {}
+    has_tones: bool | None = None  # None=未判定，True=melo 格式
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) < 2 or parts[0] in out:
+            continue
+        if has_tones is None:
+            has_tones = parts[-1].isdigit()
+        if not has_tones:
+            out[parts[0]] = parts[1:]
+            continue
+        i = len(parts)
+        while i > 1 and parts[i - 1].isdigit():
+            i -= 1
+        ph = parts[1:i]
+        tn = [int(t) for t in parts[i:]]
+        if not ph or len(ph) != len(tn):
+            continue  # 音素/声调数量不匹配：拒收整条（与端侧一致）
+        out[parts[0]] = ph
+        tones[parts[0]] = tn
+    return out, (tones if has_tones else None)
+
+
 class TextFrontend:
     """中文 char → sherpa-onnx VITS 音素 id（与手机端加载器同一套规则）。
 
@@ -139,8 +177,14 @@ class TextFrontend:
         # 词表按端侧口径过筛：任一音素不在（别名后的）token 表的词条整条丢弃
         # （对应 sherpa InitLexicon 里 ConvertTokensToIds 返回空则跳过该行）。
         # 端侧在加载时丢弃，这里在查表前丢弃，保证两边词条集合一致。
-        self.lexicon = {w: ph for w, ph in read_lexicon(d / "lexicon.txt").items()
+        # melo 系词表（sherpa 官方 vits-melo-tts-zh_en 等）带行尾声调列，
+        # 前端需同时产出 tones 序列喂给 7 输入模型；theresa 系 tones=None。
+        lex_words, lex_tones = read_lexicon_with_tones(d / "lexicon.txt")
+        self.lexicon = {w: ph for w, ph in lex_words.items()
                         if all(p in self._tok_alias for p in ph)}
+        self.lexicon_tones = ({w: tn for w, tn in lex_tones.items()
+                               if w in self.lexicon}
+                              if lex_tones is not None else None)
         # jieba 分词开关：底模目录带 dict/（cppjieba 词典）即 sherpa 的分词路径
         #（theresa 系 metadata 也标 jieba=1）。显式传参可覆盖该文件级探测。
         if jieba is None:
@@ -232,26 +276,40 @@ class TextFrontend:
                 log("warn", f"jieba 分词失败（本条退化为逐字）：{e}")
         return list(text)
 
-    def _word_ids(self, w: str) -> list[int]:
-        """词 → token id，对应 JiebaLexicon::ConvertWordToIds 的三级回退：
+    def _word_ids(self, w: str) -> tuple[list[int], list[int]]:
+        """词 → (token id, 声调 id)，对应 JiebaLexicon::ConvertWordToIds 的
+        三级回退：
 
-        1. 整词命中 lexicon → 按词条音素序列取 id；
+        1. 整词命中 lexicon → 按词条音素序列取 id（melo 系带词条声调列）；
         2. 整词本身是 token（含全角标点别名，如 `，`→`,`）→ 单 token；
+           端侧 melo-tts-lexicon.cc 对标点单 token 固定 `tone = 0`
+           （`return {{token2id_.at(w)}, {0}}`），这里必须同值对拍；
         3. 拆字逐个查 lexicon（只查词表，不查 token 表 —— 与 C++ 一致）。
+
+        theresa 系（无声调列）tones 恒为空列表，调用方据此保持旧行为。
         """
         if w in self.lexicon:
-            return [self._tok_alias[p] for p in self.lexicon[w]]
+            tones = (self.lexicon_tones[w] if self.lexicon_tones is not None
+                     else [])
+            return [self._tok_alias[p] for p in self.lexicon[w]], tones
         if w in self._tok_alias:
-            return [self._tok_alias[w]]
+            return [self._tok_alias[w]], ([0] if self.lexicon_tones is not None
+                                          else [])
         ids: list[int] = []
+        tones: list[int] = []
         for ch in w:
             if ch in self.lexicon:
                 ids.extend(self._tok_alias[p] for p in self.lexicon[ch])
-        return ids
+                if self.lexicon_tones is not None:
+                    tones.extend(self.lexicon_tones[ch])
+        return ids, tones
 
-    def _plain_ids(self, text: str) -> list[int]:
+    def _plain_ids(self, text: str) -> tuple[list[int], list[int] | None]:
         """plain 约定（theresa 系，jieba=1）：**逐条复刻手机端 sherpa-onnx
         v1.12.10 `JiebaLexicon::ConvertTextToTokenIds` 的全部规则**。
+        melo 系（词表带声调列）按 `melo-tts-lexicon.cc` 的预处理对齐：
+        小写化 + 标点归一化（`：、；`→`,`，`。？！`→`.?!`），归一化后断句
+        标点只剩半角四件套，与端侧 C++ 逐条一致。
 
         依据（2026-11-26 审计，analysis/frontend_contract_20261126.py 对拍）：
         1. jieba Cut(hmm=true) 分词（Python jieba + **底模 dict/ 词典**，与
@@ -270,6 +328,13 @@ class TextFrontend:
         分词起点不同（jieba 词 vs 逐字），多音字与空格 token 可能分道；
         1.13.8 不再是交付对齐目标，对拍脚本里已把差异单列为预期项。
         """
+        if self.lexicon_tones is not None:
+            # melo 端侧前端同款预处理（melo-tts-lexicon.cc 入口正则）：
+            # 小写化 + 标点归一化，归一化后断句标点只剩半角 `, . ! ?`
+            text = text.lower()
+            for _a, _b in (("：", ","), ("、", ","), ("；", ","),
+                           ("。", "."), ("？", "?"), ("！", "!")):
+                text = text.replace(_a, _b)
         # 1) 分词
         words = self._segment(text)
         # 2) 连续标点/空格折叠
@@ -296,35 +361,64 @@ class TextFrontend:
                 w = collapsed[i]
                 i += 1
             phrases.append(w)
-        # 4) 词 → id，标点断句
+        # 4) 词 → (id, 声调)，标点断句。melo 系词表带声调列，音素 id 与
+        # 声调 id 一一对应同步扩展；theresa 系声调恒 None（旧行为不变）。
         sentences: list[list[int]] = []
+        sentence_tones: list[list[int]] = []
         cur: list[int] = []
+        cur_tones: list[int] = []
         for w in phrases:
-            ids = self._word_ids(w)
+            ids, w_tones = self._word_ids(w)
             if not ids:
                 continue  # OOV：端侧同样静默跳过
             cur.extend(ids)
+            cur_tones.extend(w_tones)
             if w in _SHERPA_SENT_PUNCTS:
                 sentences.append(cur)
+                sentence_tones.append(cur_tones)
                 cur = []
+                cur_tones = []
         if cur:
             sentences.append(cur)
-        # 5) 逐句 AddBlank（blank id = 0，与 sherpa AddBlank 的缺省一致）
+            sentence_tones.append(cur_tones)
+        # 5) 逐句 AddBlank（blank id = 0，与 sherpa AddBlank 的缺省一致）；
+        #    melo 系 blank 的声调同样填 0（与音素序列一一对应地插入）
         out: list[int] = []
-        for s in sentences:
+        out_tones: list[int] = []
+        for s, t in zip(sentences, sentence_tones):
             if self.add_blank:
                 buf = [0] * (len(s) * 2 + 1)
                 buf[1::2] = s
                 out.extend(buf)
+                tbuf = [0] * (len(t) * 2 + 1)
+                tbuf[1::2] = t
+                out_tones.extend(tbuf)
             else:
                 out.extend(s)
-        return out
+                out_tones.extend(t)
+        if self.lexicon_tones is None:
+            out_tones = []
+        return out, (out_tones or None)
 
-    def __call__(self, text: str) -> list[int]:
+    def encode(self, text: str) -> tuple[list[int], list[int] | None]:
+        """文本 → (音素 id, 声调 id | None)。
+
+        melo 系底模（模型输入带 tones）的调用方必须把两个序列一起喂给
+        `VitsModel.synth`；theresa/aishell3 系 tones=None，行为与旧
+        `__call__` 完全一致（该函数保留单序列签名，探针/构建链路既有
+        调用不需要改）。
+        """
         # plain 模式不做小写化（JiebaLexicon 原样送 jieba；ASCII 词条大写
         # 本就无 token，行为与端侧一致）；legacy 的老 Lexicon 才 ToLowerCase
         if self.mode == "plain":
             return self._plain_ids(text)
+        return self._legacy_ids(text), None
+
+    def __call__(self, text: str) -> list[int]:
+        ids, _tones = self.encode(text)
+        return ids
+
+    def _legacy_ids(self, text: str) -> list[int]:
         text = text.lower()
         # 按 sherpa 的“句子”粒度组织：句末标点会结束当前句，并以 sil 开新句。
         # add_blank 是**逐句**插入 0 后再拼接，与 OfflineTtsImpl 的调用方式一致。
@@ -418,7 +512,18 @@ class VitsModel:
             self.table = np.frombuffer(emb.raw_data, dtype=np.float32).reshape(
                 int(emb.dims[0]), self.gin).copy()
         if self.table.shape[0] != self.n_speakers:
-            raise RuntimeError(f"说话人表行数 {self.table.shape[0]} 与 metadata n_speakers={self.n_speakers} 不符")
+            # 不一致不再硬失败：melo 系（sherpa 官方 vits-melo-tts-zh_en）图里
+            # 的 emb_g 是 256 行训练表，metadata 只声明 1 个说话人 —— 端侧
+            # sherpa 同样以 metadata 判定 sid 范围（[0, n_speakers)）、多出的
+            # 表行原样保留即可（synth 按 sid Gather 一行，不影响推理）。
+            # 硬失败只留给「表行数少于声明」这种会导致 sid 越界的方向。
+            if self.table.shape[0] < self.n_speakers:
+                raise RuntimeError(
+                    f"说话人表行数 {self.table.shape[0]} 少于 metadata "
+                    f"n_speakers={self.n_speakers}：sid 会越界，拒绝加载")
+            log("warn", f"说话人表 {self.table.shape[0]} 行多于 metadata 声明的 "
+                        f"n_speakers={self.n_speakers}：以 metadata 为准"
+                        f"（melo 系训练表预留属正常）")
 
         # 提成 graph input，构造动态会话
         del model.graph.initializer[idx]
@@ -432,6 +537,14 @@ class VitsModel:
         # 就是这一类）；sherpa 官方另有一类打包 scales 的导出。按会话实际
         # 输入名喂参，两类底座共用同一推理路径。
         self.in_names = {inp.name for inp in self.session.get_inputs()}
+        if "tones" in self.in_names and "add_blank" not in self.meta:
+            # melo 系导出（sherpa 官方 vits-melo-tts-zh_en）metadata 漏写
+            # add_blank，而 MeloTTS 训练时 add_blank=true（token 间插 0）：
+            # 不插 blank 的序列落在训练分布外，合成发音整体崩坏。按
+            # 「带 tones 输入 = melo 系」推断为 true，与端侧一致。
+            self.add_blank = True
+            log("warn", f"{self.path.name} metadata 缺 add_blank 但带 tones 输入"
+                        "（melo 系）：按 MeloTTS 训练口径 add_blank=true 处理")
         log("info", f"VITS 已加载：{self.model_type} / {self.n_speakers} 说话人 / {self.sample_rate}Hz / gin={self.gin}")
 
     def _split_sentences(self, ids: list[int]) -> list[list[int]]:
@@ -449,11 +562,26 @@ class VitsModel:
 
     def _run_once(self, ids: list[int], sid: int, table: np.ndarray | None, *,
                   noise_scale: float, noise_scale_w: float,
-                  length_scale: float) -> np.ndarray:
+                  length_scale: float,
+                  tones: list[int] | None = None) -> np.ndarray:
         x = np.asarray([ids], dtype=np.int64)
-        tok = "x" if "x" in self.in_names else "tokens"
-        tok_len = "x_length" if "x_length" in self.in_names else "tokens_lengths"
+        # 输入名按会话实际签名匹配：三类历史导出并存 —— vendor 系 x/x_length、
+        # sherpa 旧导出 tokens/tokens_lengths、melo 官方系 x/x_lengths（复数）
+        tok = next((n for n in ("x", "tokens") if n in self.in_names), None)
+        tok_len = next((n for n in ("x_length", "x_lengths", "tokens_lengths")
+                        if n in self.in_names), None)
+        if tok is None or tok_len is None:
+            raise RuntimeError(f"无法识别的模型输入签名：{sorted(self.in_names)}")
         feeds = {tok: x, tok_len: np.array([x.shape[1]], dtype=np.int64)}
+        if "tones" in self.in_names:
+            # melo 系 7 输入模型（sherpa 官方 vits-melo-tts-zh_en）：声调序列
+            # 与音素一一对应，由 TextFrontend.encode 从词表声调列产出
+            if tones is None or len(tones) != x.shape[1]:
+                raise RuntimeError(
+                    "该底模的 ONNX 需要 tones 声调序列（melo 系），但前端未产出或"
+                    "长度与音素不一致 —— 请用 TextFrontend.encode 取双序列后经 "
+                    "synth(ids, sid, tones=…) 传入")
+            feeds["tones"] = np.asarray([tones], dtype=np.int64)
         if "scales" in self.in_names:
             # sherpa 打包签名：[noise_scale, noise_scale_w, length_scale]
             feeds["scales"] = np.array([noise_scale, noise_scale_w, length_scale],
@@ -479,6 +607,7 @@ class VitsModel:
         noise_scale: float = 0.667,
         noise_scale_w: float = 0.8,
         length_scale: float = 1.0,
+        tones: list[int] | None = None,
     ) -> np.ndarray:
         """合成。与手机端 sherpa 的推理方式逐层对齐（2026-11-26）：
 
@@ -487,6 +616,8 @@ class VitsModel:
         全局建模，整段一次推理与逐句推理的时长/韵律不同（实测同一句差
         13%）。因此这里把前端产出的逐句 AddBlank 序列按 (0,0) 句边界切
         开、逐句推理后拼接 —— 探针/试听/交付验证与手机端同口径。
+        `tones`：melo 系 7 输入模型的声调序列（TextFrontend.encode 产出），
+        与 ids 等长、随句边界同步切分；theresa 系传 None 即可。
         已知残差：端侧 Generate 末尾还有 `ScaleSilence(silence_scale=0.2)`
         的静音缩放后处理，本实现不做（对电平/时长/F0 探针影响很小；
         需要时可在 Rust 组包/试听层补齐）。
@@ -494,14 +625,30 @@ class VitsModel:
         ids = [int(v) for v in ids]
         if not ids:
             return np.zeros(0, dtype=np.float32)
+        if tones is not None:
+            tones = [int(v) for v in tones]
+            if len(tones) != len(ids):
+                raise RuntimeError(
+                    f"tones 长度 {len(tones)} ≠ 音素长度 {len(ids)}："
+                    "前端音素/声调序列必须一一对应")
         chunks = self._split_sentences(ids) if self.add_blank else [ids]
+        # 声调序列按同一组句边界平行切分（AddBlank 后音素/声调等长，边界一致）
+        chunk_tones: list[list[int] | None] = []
+        if tones is not None:
+            offset = 0
+            for c in chunks:
+                chunk_tones.append(tones[offset:offset + len(c)])
+                offset += len(c)
+        else:
+            chunk_tones = [None] * len(chunks)
         if len(chunks) == 1:
             return self._run_once(ids, sid, table, noise_scale=noise_scale,
                                   noise_scale_w=noise_scale_w,
-                                  length_scale=length_scale)
+                                  length_scale=length_scale, tones=tones)
         outs = [self._run_once(c, sid, table, noise_scale=noise_scale,
                                noise_scale_w=noise_scale_w,
-                               length_scale=length_scale) for c in chunks]
+                               length_scale=length_scale, tones=ct)
+                for c, ct in zip(chunks, chunk_tones)]
         return np.concatenate(outs)
 
     def synth_with_row(self, ids, row: np.ndarray, **kw) -> np.ndarray:

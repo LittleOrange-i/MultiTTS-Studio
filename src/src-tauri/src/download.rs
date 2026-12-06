@@ -65,12 +65,19 @@ const WEIGHT_REPOS: &[WeightRepo] = &[
         label: "离线语音包",
         // sherpa-onnx 生态模型主要发布在 HuggingFace，魔搭社区未收录
         modelscope: None,
-        // 2026-11-22 底座升级：vits-aishell3（8kHz，4kHz 带宽"捂耳朵"上限）
-        // → theresa（22050Hz / 804 说话人 / 122MB）。输入签名与 emb_g 手术
-        // 接口同构，adapt 声纹适配路线直接可用；该仓库不带训练权重
-        // （G_*.pth），finetune 路线待自训 22050 底座恢复（见 reconstruct.py
-        // 审计结论）。注意：仓库未标 license，商用分发前需确认。
-        huggingface: Some("csukuangfj/vits-zh-hf-theresa"),
+        // 2026-12-06 底座换型：theresa（22050Hz）→ MeloTTS zh_en 的 sherpa
+        // 官方导出版（44100Hz / 单说话人女声 ZH / MIT）。myshell 原版
+        // checkpoint 推理要 tone/language/BERT 特征，进不了 sherpa 契约，
+        // 必须用本仓库（BERT 已旁路，图输入多一个 tones，手机端 runtime
+        // 自动处理）。仓库同时发布 model.int8.onnx（53MB）——运行时/组包
+        // 按「优先未量化」取 model.onnx，int8 仅作落盘冗余。
+        // 已知项：①本仓库不带训练权重（G_*.pth），现有 finetune.py 管线
+        // 与 MeloTTS 结构不兼容，微调需另立管线；②HF 原版 lexicon.txt 缺
+        // 「；：」词条（sherpa 标点白名单只有 , . ! ? …），分号冒号会被
+        // OOV 丢字——本地 models/offline 的 lexicon.txt 已手工补两行
+        // （原版备份 lexicon.txt.bak），重新下载会回到原版，根治待引擎
+        // 侧标点归一化；③sid 范围 [0,0]，组包 speakerId 必须写 0。
+        huggingface: Some("csukuangfj/vits-melo-tts-zh_en"),
     },
     WeightRepo {
         engine_id: "gsv",
@@ -1667,12 +1674,13 @@ pub async fn download_aux_models(
 /// 但手工摆放的 ONNX 目录、或用户删过该大文件时会缺。
 /// 此命令只拉这一个文件（可断点续传、已存在且大小一致则跳过），避免重下整仓。
 ///
-/// ## 2026-11-22 底座更新后的行为
+/// ## 2026-12-06 底座换型后的行为
 ///
-/// 新底座仓库（`csukuangfj/vits-zh-hf-theresa`）只发推理 ONNX、**不带训练权重**
-/// —— 此时本命令给出说明性报错：当前底座走 adapt 声纹适配路线即可出包，
-/// 「微调转译」路线需要训练齐备的底座（ONNX + config.json + G_*.pth 同目录），
-/// 待自训 22050 底座就绪后恢复。
+/// 当前底座（sherpa 官方 `csukuangfj/vits-melo-tts-zh_en`，MeloTTS zh_en
+/// 导出版）只发推理 ONNX、**不带训练权重** —— 本命令给出说明性报错：
+/// 「微调转译」路线需要训练齐备的底座（ONNX + config.json + G_*.pth 同目录）；
+/// MeloTTS 结构（tone/BERT 投影层）与现有 finetune.py 管线不兼容，
+/// 目标音色克隆需另立 melo 版微调管线。
 pub async fn download_offline_training_weight(
     control: Arc<DownloadControl>,
     on_event: Channel<DownloadEvent>,

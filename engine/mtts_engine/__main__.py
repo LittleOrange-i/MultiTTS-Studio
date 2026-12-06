@@ -129,7 +129,9 @@ def cmd_synth(args) -> None:
         punctuation=model.meta.get("punctuation"),
         add_blank=model.add_blank,
     )
-    ids = frontend(spec.get("text") or "今天天气很好，我们一起去公园散步吧。")
+    # encode 同时产出音素与声调序列（melo 系 7 输入底模需要 tones；
+    # theresa/aishell3 系 tones=None，行为与旧前端一致）
+    ids, tones = frontend.encode(spec.get("text") or "今天天气很好，我们一起去公园散步吧。")
     # 交付标定参数优先（P0-1）；spec 显式给定的键仍可覆盖（开发调试用）
     p = _delivery_synth_params(model)
     if spec.get("noise_scale") is not None:
@@ -144,16 +146,25 @@ def cmd_synth(args) -> None:
     # 未来功能忘传 sid 时试听到底模第 0 号音色、误判「音色不一致」。
     sid_spec = spec.get("sid")
     if sid_spec is None:
-        try:
-            sid = int(float(model.meta.get("mtts_speaker_id", "")))
-        except (TypeError, ValueError):
+        # 缺省链：交付态 metadata 的 mtts_speaker_id（自家导出流程写入）→
+        # 底模 metadata 的 speaker_id（sherpa 官方键，melo zh_en=1：ZH 音色
+        # 在 emb_g 训练表第 1 行，喂 0 是未训练行，合成静音/噪声）→ 0
+        sid = None
+        for key in ("mtts_speaker_id", "speaker_id"):
+            try:
+                sid = int(float(model.meta.get(key, "")))
+                break
+            except (TypeError, ValueError):
+                continue
+        if sid is None:
             sid = 0
     else:
         sid = int(sid_spec)
     wav = model.synth(ids, sid,
                       noise_scale=p["noise_scale"],
                       noise_scale_w=p["noise_scale_w"],
-                      length_scale=p["length_scale"])
+                      length_scale=p["length_scale"],
+                      tones=tones)
     out = save_wav(spec["out"], wav, model.sample_rate)
     done(out=out, sample_rate=model.sample_rate, samples=int(wav.size),
          n_speakers=model.n_speakers, synth_params=p, sid=sid)
