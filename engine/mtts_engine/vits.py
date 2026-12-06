@@ -23,6 +23,25 @@ from onnx import TensorProto, helper, numpy_helper
 from .util import log
 
 EMB_NAME_HINT = "emb_g.weight"
+
+
+class TonedIds(list):
+    """携带 melo 系声调序列的音素 id 列表（list 子类，对外行为与 list 一致）。
+
+    ## 为什么用载体而不是改所有调用点
+
+    build/adapt 流程里有十几处 `frontend(text)` + `model.synth(ids, sid)`
+    的旧式调用 —— 逐处升级为 encode 双序列侵入面太大且极易漏改。让
+    `__call__` 在 melo 系底模下返回 TonedIds（音素序列自带 .tones），
+    `VitsModel.synth` 检测到就自动透传给 7 输入模型：所有既有调用点
+    零改动即可工作；theresa/aishell3 系仍返回普通 list，行为不变。
+    """
+
+    tones: list[int] | None
+
+    def __init__(self, seq=(), tones: list[int] | None = None):
+        super().__init__(seq)
+        self.tones = tones
 RESOURCE_SUFFIXES = (".txt", ".fst", ".far", ".json", ".bin")
 
 # sherpa-onnx `csrc/lexicon.cc::ConvertTextToTokenIdsChinese` 的标点约定。
@@ -415,7 +434,11 @@ class TextFrontend:
         return self._legacy_ids(text), None
 
     def __call__(self, text: str) -> list[int]:
-        ids, _tones = self.encode(text)
+        # melo 系返回 TonedIds（.tones 随序列携带，synth 自动透传，旧式
+        # `frontend(text)+synth(ids)` 调用无需升级）；theresa 系返回普通 list
+        ids, tones = self.encode(text)
+        if tones is not None:
+            return TonedIds(ids, tones)
         return ids
 
     def _legacy_ids(self, text: str) -> list[int]:
@@ -622,6 +645,12 @@ class VitsModel:
         的静音缩放后处理，本实现不做（对电平/时长/F0 探针影响很小；
         需要时可在 Rust 组包/试听层补齐）。
         """
+        # TonedIds 检测必须在类型归一化之前：[int(v) for v in ids] 会把
+        # 载体转成普通 list，放到后面检测就永远为 False（踩过）
+        if tones is None and isinstance(ids, TonedIds) and ids.tones is not None:
+            # 前端序列自带声调（TonedIds 载体）：build/adapt 流程的旧式
+            # `frontend(text)+synth(ids, sid)` 调用自动获得 tones 透传
+            tones = list(ids.tones)
         ids = [int(v) for v in ids]
         if not ids:
             return np.zeros(0, dtype=np.float32)

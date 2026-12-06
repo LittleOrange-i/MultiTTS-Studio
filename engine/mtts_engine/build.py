@@ -35,6 +35,18 @@ def _train_weight(d: Path) -> Path | None:
     return cands[0] if cands else None
 
 
+def _base_probe_sid(model) -> int:
+    """底模「真实发声行」的 sid：melo 系 metadata 带 speaker_id（emb_g 训练
+    表里唯一训练过的行），sid=0 是未训练静音行 —— 本底电平/语速/ASR 校准
+    全部要采真身行，否则标尺全零或基线虚高。其余底座恒 0（旧行为）。
+    """
+    try:
+        v = int(model.meta.get("speaker_id", ""))
+        return v if v >= 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
 def _find_base_model(spec: dict, *, require_train_weight: bool = False) -> tuple[Path, Path]:
     candidates = []
     if spec.get("base_model_dir"):
@@ -518,7 +530,8 @@ def _intelligibility_probe(model: VitsModel, frontend: TextFrontend,
             if not ref:
                 continue
             try:
-                bw = baseline_model.synth(frontend(text), 0, noise_scale=ns,
+                bw = baseline_model.synth(frontend(text), _base_probe_sid(baseline_model),
+                                          noise_scale=ns,
                                           noise_scale_w=nsw, length_scale=ls)
                 bw16 = resample(np.asarray(bw, np.float32),
                                 baseline_model.sample_rate, 16000)
@@ -751,21 +764,26 @@ def run_build(spec: dict) -> dict:
     stage("bank", "建立底模声纹库…")
     W, calib_ids, bank_info = build_bank(model, frontend, encoder, cache_dir,
                                          calib_index=0, force=bool(spec.get("force_bank")))
+    # bank 行号 → 底模真实 sid（melo 系 bank 只采 speaker_id 指向的真实行，
+    # 行号与 sid 不再恒等；theresa 系全表采样时恒等，行为不变）
+    bank_sids: list[int] = [int(x) for x in (bank_info.get("sids")
+                                             or range(len(W)))]
     # 用底模自身配对分布校准声纹分数：随意两人也有 ~0.90，原始余弦没有区分度
     calibration = calibrate_from_bank(W)
     sims = W @ target
-    best_sid = int(np.argmax(sims))
+    best_bank_row = int(np.argmax(sims))
+    best_sid = bank_sids[best_bank_row]
     log("info", f"底模内部配对余弦：中位数 {calibration.p50:.4f} / p75 {calibration.p75:.4f}"
                 f"（说明原始余弦区分度有限，后续按 z 分数评估）")
-    log("info", f"底模最相似说话人 sid={best_sid}，余弦={float(sims[best_sid]):.4f}，"
-                f"z={calibration.z(float(sims[best_sid])):.2f}")
+    log("info", f"底模最相似说话人 sid={best_sid}，余弦={float(np.max(sims)):.4f}，"
+                f"z={calibration.z(float(np.max(sims))):.2f}")
     # 声纹库逐 sid F0（build_bank v2）：三处用途 —— 候选池并入 F0 匹配集、
     # 训练预算的音区难度、交付采样参数标定的底模中位。旧缓存没有该字段时为空，
     # 各调用点自动退回旧抽样逻辑。
     bank_f0s = np.asarray(bank_info.get("f0s") or [], np.float32)
-    if bank_f0s.size >= model.n_speakers:
-        _bf = [f for f in bank_f0s[: model.n_speakers] if f > 0]
-        log("info", f"声纹库 F0 索引：{len(_bf)}/{model.n_speakers} 人有效，"
+    if bank_f0s.size >= len(W):
+        _bf = [f for f in bank_f0s[: len(W)] if f > 0]
+        log("info", f"声纹库 F0 索引：{len(_bf)}/{len(W)} 人有效，"
                     f"中位 {float(np.median(_bf)):.0f}Hz，范围 "
                     f"{float(np.min(_bf)):.0f}~{float(np.max(_bf)):.0f}Hz"
                     + (f"；参考 {target_f0:.0f}Hz 最近者 Δ"
@@ -1077,7 +1095,7 @@ def run_build(spec: dict) -> dict:
         shutil.copy2(base_onnx, out_onnx)
         speaker_id = best_sid
         n_speakers = model.n_speakers
-        score = float(sims[best_sid])
+        score = float(sims[best_bank_row])
         # 底模 F0 范围：优先用声纹库逐 sid F0（全量），旧缓存退回 12 档抽样
         if bank_f0s.size >= model.n_speakers:
             mf0s = [float(f) for f in bank_f0s[: model.n_speakers] if f > 0]
@@ -1144,7 +1162,7 @@ def run_build(spec: dict) -> dict:
                 continue
             _ds = []
             for _ in range(2):
-                _w = model.synth(frontend(_t), 0,
+                _w = model.synth(frontend(_t), _base_probe_sid(model),
                                  noise_scale=0.0, noise_scale_w=0.0)
                 if _w.size:
                     _ds.append(_w.size / model.sample_rate)
@@ -1172,10 +1190,11 @@ def run_build(spec: dict) -> dict:
             seed=int(spec.get("seed", 20261106)),
             target_f0=target_f0,
             calibration=calibration,
-            bank_f0s=bank_f0s if bank_f0s.size >= model.n_speakers else None,
+            bank_f0s=bank_f0s if bank_f0s.size >= len(W) else None,
             target_ltas=target_ltas,
             delivery_params=synth_params,
             asr_data_dir=spec.get("data_dir"),
+            bank_sids=bank_sids,
         )
         stage("bake", "把新音色烘焙进 ONNX…")
         model.bake(opt["row"], out_onnx,
@@ -1266,7 +1285,7 @@ def run_build(spec: dict) -> dict:
         _base_rms_vals: list[float] = []
         for _t in DELIVERY_TEXTS:
             try:
-                _w = model.synth(frontend(_t), 0,
+                _w = model.synth(frontend(_t), _base_probe_sid(model),
                                  noise_scale=float(delivery_params["noise_scale"]),
                                  noise_scale_w=float(delivery_params["noise_scale_w"]),
                                  length_scale=float(delivery_params["length_scale"]))
@@ -1339,7 +1358,7 @@ def run_build(spec: dict) -> dict:
     verdict = opt.get("verdict", "")
     similarity_z: float | None = None
     corpus_ref_cos: float | None = None
-    best_base_cos = float(sims[best_sid])
+    best_base_cos = float(sims[best_bank_row])
     if mode == "finetune" and ver.get("loadable"):
         # 语料锚定基准（2026-11-22 修正）：语料就是目标音色的已知渲染
         # （IndexTTS 克隆产物），其「语料→目标」余弦是模型可达的天花板；

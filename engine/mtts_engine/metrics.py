@@ -74,6 +74,11 @@ def calibrate_from_bank(W: np.ndarray) -> BankCalibration:
     S = W @ W.T
     iu = np.triu_indices(len(W), 1)
     vals = S[iu]
+    if vals.size == 0:
+        # 单行声纹库（melo 系底模只有 1 个真实训练音色）：没有「底模内部
+        # 配对分布」可校准，z 分数退化为原始余弦（mu=0/sigma=1）。
+        return BankCalibration(mu=0.0, sigma=1.0, p50=0.0, p75=0.0, p95=0.0,
+                               n_pairs=0)
     return BankCalibration(
         mu=float(vals.mean()),
         sigma=float(vals.std()),
@@ -88,10 +93,17 @@ def f0_median(wav: np.ndarray, sr: int, fmin: float = 60.0, fmax: float = 600.0)
     """基频中位数（Hz）。用 yin（比 pyin 快一个量级），失败返回 0。"""
     try:
         import librosa
+        # 帧长必须容得下 fmin 的至少两个周期（yin 要求）：1024 帧 @8k/22.05k
+        # 足够，@44.1k 只有 23ms < 2/60s —— 按采样率自适应取 2 的幂，
+        # 低采样率下维持 1024 不变（行为兼容）。
+        frame_length = 1024
+        need = int(2 * sr / fmin)
+        while frame_length < need:
+            frame_length *= 2
         # 优化循环里会调用数百次；pyin 的概率路径太慢，yin 足够做中位数统计。
         f0 = librosa.yin(
             np.asarray(wav, np.float32).reshape(-1),
-            fmin=fmin, fmax=fmax, sr=sr, frame_length=1024,
+            fmin=fmin, fmax=fmax, sr=sr, frame_length=frame_length,
         )
         v = f0[np.isfinite(f0) & (f0 > 0)]
         return float(np.median(v)) if v.size > 20 else 0.0

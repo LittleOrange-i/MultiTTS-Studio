@@ -89,30 +89,46 @@ def build_bank(model: VitsModel, frontend: TextFrontend, encoder: SpeakerEncoder
     if cache.is_file() and not force:
         d = np.load(cache)
         f0s = d["f0s"] if "f0s" in d else np.zeros(d["W"].shape[0], np.float32)
+        # melo 系缓存带 sids（bank 行号 → 底模真实 sid）；旧缓存按恒等映射回退
+        bank_sids = ([int(x) for x in d["sids"]] if "sids" in d
+                     else list(range(d["W"].shape[0])))
         log("info", f"复用已缓存的 {d['W'].shape[0]} 个底模声纹（{cache.name}）")
         return d["W"], ids, {"cached": True, "cache": str(cache),
-                              "f0s": [round(float(f), 1) for f in f0s]}
+                              "f0s": [round(float(f), 1) for f in f0s],
+                              "sids": bank_sids}
 
     n = model.n_speakers
-    W = np.zeros((n, encoder.dim), np.float32)
-    f0s = np.zeros(n, np.float32)
+    # melo 系（metadata 带 speaker_id）：n_speakers=1 但真实训练音色在
+    # speaker_id 指向的行（emb_g 是 256 行训练表、只训了 ZH 一行）——全表
+    # 按 0..n-1 采样会合成未训练行（静音/噪声），声纹库被垃圾行污染后
+    # 凸组合随之报废。有 speaker_id 时只采真实行。
+    try:
+        real_sid = int(model.meta.get("speaker_id", ""))
+    except (TypeError, ValueError):
+        real_sid = None
+    sids = ([real_sid] if (real_sid is not None and 0 <= real_sid < max(n, real_sid + 1))
+            else list(range(n)))
+    W = np.zeros((len(sids), encoder.dim), np.float32)
+    f0s = np.zeros(len(sids), np.float32)
     t0 = time.time()
     # n 是**底模内置**的说话人槽位数（AISHELL3 底模为 174；微调新增的第 175 个
     # 说话人在导出时才烘焙进去，不在本库里）。这个数字只由底模决定，与本次
     # 音色、语料无关，也不是写死的常量 —— 换底模（如 16kHz 备选）会自动变化。
     # 用途仅限本地构建期的声纹校准/检索（z 分数分布 + 最相似 sid 热启动），
     # 不进离线包，因此它的大小不会影响包内容或包体积。
-    log("info", f"底模内置说话人数：{n}（声纹库将逐个采样这 {n} 个音色）")
-    for sid in range(n):
+    log("info", f"底模内置说话人数：{n}（声纹库采样 {sids if len(sids) <= 8 else '全表'}）")
+    for i, sid in enumerate(sids):
         wav = model.synth(ids, sid, noise_scale=0.0, noise_scale_w=0.0)
-        W[sid] = encoder.embed(wav, model.sample_rate, model_sr=model.sample_rate)
-        f0s[sid] = f0_median(wav, model.sample_rate)
-        if sid % 10 == 0 or sid == n - 1:
-            progress(sid + 1, n, f"正在建立底模声纹库 {sid + 1}/{n}（底模内置说话人）")
-    np.savez_compressed(cache, W=W, ids=np.asarray(ids, np.int64), f0s=f0s)
-    log("info", f"声纹库建立完成：{n} 个说话人，耗时 {time.time()-t0:.1f}s")
+        W[i] = encoder.embed(wav, model.sample_rate, model_sr=model.sample_rate)
+        f0s[i] = f0_median(wav, model.sample_rate)
+        if i % 10 == 0 or i == len(sids) - 1:
+            progress(i + 1, len(sids), f"正在建立底模声纹库 {i + 1}/{len(sids)}（底模内置说话人）")
+    np.savez_compressed(cache, W=W, ids=np.asarray(ids, np.int64), f0s=f0s,
+                        sids=np.asarray(sids, np.int64))
+    log("info", f"声纹库建立完成：{len(sids)} 个说话人，耗时 {time.time()-t0:.1f}s")
     return W, ids, {"cached": False, "cache": str(cache), "seconds": round(time.time() - t0, 1),
-                    "f0s": [round(float(f), 1) for f in f0s]}
+                    "f0s": [round(float(f), 1) for f in f0s],
+                    "sids": sids}
 
 
 def optimize_speaker(
@@ -132,6 +148,7 @@ def optimize_speaker(
     target_ltas: np.ndarray | None = None,
     delivery_params: dict | None = None,
     asr_data_dir: str | Path | None = None,
+    bank_sids: list[int] | None = None,
 ) -> dict:
     """黑盒优化：每次候选都真合成、真比对声纹。
 
@@ -165,16 +182,20 @@ def optimize_speaker(
     ids = frontend(CALIB_SENTENCES[calib_index])
     E = model.table.astype(np.float32)
     cal = calibration or calibrate_from_bank(W)
+    # bank 行号 → 底模真实 sid 的映射：melo 系 bank 只采真实训练行（行 0 =
+    # speaker_id 指向的行），下游「按 bank 行号取 E 行 / 按 sid 合成」必须经
+    # 它翻译；theresa 系 bank 覆盖全表，恒等映射行为不变。
+    bank_sids = list(bank_sids) if bank_sids else list(range(W.shape[0]))
 
     # 底模自身 F0 范围：优先用声纹库自带的逐 sid F0（build_bank v2，全量）；
     # 旧缓存没有时退回抽样（12 sid）。
-    if bank_f0s is not None and len(bank_f0s) >= model.n_speakers:
-        model_f0s = [float(f) for f in bank_f0s[: model.n_speakers] if f > 0]
+    if bank_f0s is not None and len(bank_f0s) >= W.shape[0]:
+        model_f0s = [float(f) for f in bank_f0s[: W.shape[0]] if f > 0]
     else:
-        probe_sids = list(range(0, model.n_speakers, max(1, model.n_speakers // 12)))
+        probe_sids = bank_sids[: max(1, min(12, len(bank_sids)))]
         model_f0s = []
         for sid in probe_sids:
-            w = model.synth(ids, sid, noise_scale=0.0, noise_scale_w=0.0)
+            w = model.synth(ids, int(sid), noise_scale=0.0, noise_scale_w=0.0)
             f = f0_median(w, model.sample_rate)
             if f > 0:
                 model_f0s.append(f)
@@ -189,9 +210,9 @@ def optimize_speaker(
     # 余弦排名靠外，旧池根本容不下它；没有 F0 索引时退回纯余弦池。
     pool = [int(x) for x in order[: min(top_k, len(order))]]
     f0_matched: list[int] = []
-    if target_f0 > 0 and bank_f0s is not None and len(bank_f0s) >= model.n_speakers:
+    if target_f0 > 0 and bank_f0s is not None and len(bank_f0s) >= W.shape[0]:
         gaps = np.array([abs(semitones(float(f), target_f0)) if f > 0 else 99.0
-                         for f in bank_f0s[: model.n_speakers]])
+                         for f in bank_f0s[: W.shape[0]]])
         f0_order = np.argsort(gaps)
         for sid in f0_order[: min(top_k, len(f0_order))]:
             f0_matched.append(int(sid))
@@ -265,7 +286,8 @@ def optimize_speaker(
     candidates.append(proxy_a)
     candidates.extend(rng.dirichlet(np.full(len(top), 0.7), size=max(24, iterations // 4)))
 
-    baseline_z, baseline_cos0, baseline_f0 = evaluate(None, row_direct=E[baseline_sid])
+    baseline_z, baseline_cos0, baseline_f0 = evaluate(
+        None, row_direct=E[bank_sids[baseline_sid]])
     best_z, best_row = baseline_z, E[baseline_sid].copy()
     best_cos, best_f0 = baseline_cos0, baseline_f0
     best_alpha, best_desc = None, f"sid={baseline_sid}"
@@ -385,7 +407,7 @@ def optimize_speaker(
             for sid in order[: min(top_k, len(order))]:
                 _pf: list[float] = []
                 for _ in range(2):
-                    w = model.synth(ids, int(sid), noise_scale=ns,
+                    w = model.synth(ids, int(bank_sids[sid]), noise_scale=ns,
                                     noise_scale_w=nsw, length_scale=lsd)
                     f = f0_median(w, model.sample_rate)
                     if f > 0:
@@ -471,11 +493,11 @@ def optimize_speaker(
         # （实测 sid 616 就这样被漏掉）。两类各取前 3。
         cos_pool = [int(x) for x in order[: min(top_k, len(order))]]
         for sid in cos_pool[:3]:
-            _add_final(f"cos:sid{int(sid)}", E[sid])
+            _add_final(f"cos:sid{int(bank_sids[sid])}", E[bank_sids[sid]])
         # F0 匹配决赛名额 6（第三轮）：单句索引 → 交付口径有 ±1 半音漂移，
         # 3 个名额不够覆盖漂移后仍对齐者
         for sid in _f0_matched[:6]:
-            _add_final(f"f0:sid{int(sid)}", E[sid])
+            _add_final(f"f0:sid{int(bank_sids[sid])}", E[bank_sids[sid]])
         _add_final("pool:uniform", (np.eye(len(top)).mean(axis=0) @ Ek).astype(np.float32))
         if proxy_a is not None and len(proxy_a) == len(top):
             _add_final("pool:proxy", (proxy_a @ Ek).astype(np.float32))
