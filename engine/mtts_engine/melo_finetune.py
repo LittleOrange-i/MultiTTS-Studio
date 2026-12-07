@@ -426,13 +426,16 @@ class _ExportWrap(torch.nn.Module):
     def forward(self, x, x_lengths, tones, sid, noise_scale, length_scale,
                 noise_scale_w):
         lang = torch.full_like(tones, self.lang_id)
-        o = self.net.infer(x, x_lengths, sid, tones, lang,
-                           torch.zeros(x.shape[0], 1024, x.shape[1]),
-                           torch.zeros(x.shape[0], 768, x.shape[1]),
-                           noise_scale=noise_scale, length_scale=length_scale,
-                           noise_scale_w=noise_scale_w, max_len=None,
-                           sdp_ratio=0.0)
-        return o
+        # infer 返回 (o, attn, y_mask, (z, z_p, m_p, logs_p))：只取首元素 o（波形）。
+        # 返回整个元组会把 6 个中间张量暴露为 graph 输出，端侧可用包口径仅 y，
+        # 多输出 + 输入名不符曾导致手机端导入闪退（2026-12-07 排查）。
+        return self.net.infer(
+            x, x_lengths, sid, tones, lang,
+            torch.zeros(x.shape[0], 1024, x.shape[1]),
+            torch.zeros(x.shape[0], 768, x.shape[1]),
+            noise_scale=noise_scale, length_scale=length_scale,
+            noise_scale_w=noise_scale_w, max_len=None,
+            sdp_ratio=0.0)[0]
 
 
 def melo_export_onnx(
@@ -492,27 +495,33 @@ def melo_export_onnx(
     out.parent.mkdir(parents=True, exist_ok=True)
     torch.onnx.export(
         wrap, (x, xl, tn, sid, ns, ls, nsw), str(out), opset_version=opset,
-        input_names=["x", "x_length", "tones", "sid", "noise_scale",
+        # 输入名必须与 sherpa 官方 melo 图逐字一致（x_lengths 带 s）：
+        # 端侧按硬编码名喂输入，名字不符会在 Run() 抛 C++ 异常导致手机闪退
+        input_names=["x", "x_lengths", "tones", "sid", "noise_scale",
                      "length_scale", "noise_scale_w"],
         output_names=["y"],
-        dynamic_axes={"x": {0: "N", 1: "L"}, "x_length": {0: "N"},
+        dynamic_axes={"x": {0: "N", 1: "L"}, "x_lengths": {0: "N"},
                       "tones": {0: "N", 1: "L"}, "y": {0: "N", 2: "L"}},
         do_constant_folding=True, dynamo=False)
     mo = onnx.load(str(out))
+    # metadata 逐键对齐 sherpa 官方图（models/offline/model.onnx）键集与取值，
+    # 仅 n_speakers / speaker_id 按微调包实际行数与目标音色填写——
+    # 应用层按 model_type/comment 分发引擎路径，自造键（mtts_speaker_id 等）
+    # 无消费方且曾伴随导入闪退，勿再加回
     meta = {
-        "model_type": "vits", "comment": "mtts-melo-ft", "language": "Chinese",
-        "jieba": "1", "add_blank": "1", "n_speakers": str(rows),
-        "sample_rate": str(sample_rate), "lang_id": str(LANG_ID),
-        "punctuation": ", . : ; ! ? ， 。 ： ； ！ ？ 、",
-        "mtts_speaker_id": str(speaker_id),
-        "url": "myshell-ai/MeloTTS-Chinese", "license": "MIT",
+        "model_type": "melo-vits", "comment": "melo", "version": "2",
+        "language": "Chinese + English", "add_blank": "1",
+        "n_speakers": str(rows), "jieba": "1",
+        "sample_rate": str(sample_rate), "bert_dim": "1024",
+        "ja_bert_dim": "768", "speaker_id": str(speaker_id),
+        "lang_id": str(LANG_ID), "tone_start": "0",
+        "url": "https://github.com/myshell-ai/MeloTTS", "license": "MIT license",
+        "description": "MeloTTS is a high-quality multi-lingual "
+                       "text-to-speech library by MyShell.ai",
     }
     for k, v in meta.items():
         e = mo.metadata_props.add()
         e.key, e.value = k, v
-    for p in mo.metadata_props:
-        if p.key == "speaker_id":
-            p.value = str(speaker_id)
     onnx.save(mo, str(out))
     return {"onnx": str(out), "bytes": out.stat().st_size,
             "meta": meta, "n_speakers": rows}
