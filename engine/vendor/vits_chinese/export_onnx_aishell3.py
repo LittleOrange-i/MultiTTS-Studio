@@ -118,6 +118,9 @@ def main():
             "x_length": {0: "N"},
             "y": {0: "N", 2: "L"},
         },
+        # torch 2.9 起 torch.onnx.export 的 dynamo 默认值有变化；显式关掉走
+        # TorchScript，与 finetune.py / melo_finetune.py / export_base_onnx.py 同口径。
+        dynamo=False,
     )
     meta_data = {
         "model_type": "vits",

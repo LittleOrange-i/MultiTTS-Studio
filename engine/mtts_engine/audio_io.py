@@ -195,8 +195,63 @@ def quality_report(wav: np.ndarray, sr: int) -> dict:
     }
 
 
-def slice_reference(path: str | Path, sr: int = 16000, max_segments: int = 12):
+def _split_long_clip(seg: np.ndarray, sr: int, *,
+                     max_s: float = 10.0, min_s: float = 1.2) -> list[np.ndarray]:
+    """把超长 VAD 片段在低能量点切成 ≤max_s 的块（P1-10）。
+
+    旧实现让 `melo_finetune` 直接丢弃 >11 s 的真声切片 —— 5~10 分钟长录音
+    里常有 12~20 s 的整段，白丢。这里在 `[max_s-2, max_s]` 内找 32 ms 帧
+    RMS 最低点下刀（优先落在停顿上），每块 ≥min_s；切完由调用方逐块 ASR，
+    文本仍与音频一一对应。
+    """
+    dur = float(len(seg)) / max(1, sr)
+    if dur <= max_s:
+        return [seg]
+    n = max(1, int(0.032 * sr))
+    hop = max(1, int(0.010 * sr))
+    if len(seg) < n * 2:
+        return [seg]
+    fr = np.lib.stride_tricks.sliding_window_view(seg, n)[::hop]
+    rms = np.sqrt(np.mean(fr ** 2, axis=1) + 1e-12)
+    parts: list[np.ndarray] = []
+    start = 0
+    total = len(seg)
+    guard = 0
+    while (total - start) / sr > max_s and guard < 64:
+        guard += 1
+        lo = start + int(max(min_s, max_s - 2.0) * sr)
+        hi = start + int(max_s * sr)
+        lo = max(start + int(min_s * sr), min(lo, total - 1))
+        hi = min(total - int(min_s * sr), max(hi, lo + 1))
+        fi_lo = max(0, lo // hop)
+        fi_hi = min(len(rms), max(fi_lo + 1, hi // hop))
+        if fi_hi > fi_lo:
+            cut = (fi_lo + int(np.argmin(rms[fi_lo:fi_hi]))) * hop
+        else:
+            cut = start + int(max_s * sr)
+        cut = max(start + int(min_s * sr), min(cut, total - int(min_s * sr)))
+        if cut <= start:
+            break
+        parts.append(seg[start:cut])
+        start = cut
+    tail = seg[start:]
+    if len(tail) / sr >= min_s:
+        parts.append(tail)
+    return [p for p in parts if len(p) / sr >= min_s] or [seg]
+
+
+def slice_reference(path: str | Path, sr: int = 44100,
+                    max_segments: int | None = None,
+                    max_clip_s: float = 10.0):
     """解码并按 VAD 切成若干片段，返回 (片段波形列表, 质检报告)。
+
+    ⚠️ 默认采样率 **44100**（2026-12-12 Phase 1）：melo 底模是 44.1 kHz，
+    旧默认 16000/22050 会让 8~11 kHz 以上空白，训练高频只能由 HiFiGAN 猜，
+    产物有明显颗粒感/沙沙声。ASR 侧自己会重采样到 16k
+    （`recognizer.transcribe(decode(p, 16000))`），不需要在这里降采样。
+
+    `max_clip_s`（P1-10）：单个 VAD 片段超过它时在低能量点切块，不再让
+    `melo_finetune` 整条丢弃 >11 s 的真声；每块由调用方单独 ASR。
 
     一个有效片段都没切出时**直接失败**（2026-11-21 修复）：旧实现把 ≤30s 的
     整段音频原样当参考样本 —— 纯音乐/纯噪声会一路污染目标声纹、target_f0、
@@ -210,6 +265,12 @@ def slice_reference(path: str | Path, sr: int = 16000, max_segments: int = 12):
     时同样 raise。
     """
     wav = decode(path, sr)
+    # 上限按素材时长自适应（2026-12-11）：旧默认 12 段会把 10 分钟长参考
+    # 截成 ~1 分钟，真声微调路线永远吃不饱。短素材（<48s）仍是 12 段；
+    # 长素材按每 4 秒一段放宽，硬上限 300 段（ASR/训练成本可控）。
+    if max_segments is None:
+        _dur = float(np.asarray(wav).size) / max(1, sr)
+        max_segments = max(12, min(300, int(_dur / 4.0)))
     report = quality_report(wav, sr)
     segs = energy_vad(wav, sr)
     clips = []
@@ -218,11 +279,18 @@ def slice_reference(path: str | Path, sr: int = 16000, max_segments: int = 12):
         seg = wav[int(a * sr): int(b * sr)]
         if seg.size < sr * 0.8:
             continue
-        ok, reason = quick_quality_check(seg, sr)
-        if not ok:
-            dropped += 1
-            continue
-        clips.append(seg)
+        for part in _split_long_clip(seg, sr, max_s=max_clip_s):
+            if part.size < sr * 0.8:
+                continue
+            ok, reason = quick_quality_check(part, sr)
+            if not ok:
+                dropped += 1
+                continue
+            clips.append(part)
+            if len(clips) >= 300:
+                break
+        if len(clips) >= 300:
+            break
     if not clips:
         detail = f"（{dropped} 个候选片段均未通过质检：噪声/近静音/削波）" if dropped else ""
         raise RuntimeError(

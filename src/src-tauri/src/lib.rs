@@ -300,7 +300,7 @@ fn cancel_engine_download(
     }
 }
 
-/// 只补齐「离线微调训练权重」`G_AISHELL.pth`（约 477MB）到 `models/offline/`。
+/// 只补齐「melo 微调训练权重」checkpoint.pth + config.json（约 208MB）到 `models/melo-train/`。
 ///
 /// `offline` 整仓下载已自带该文件；此命令用于历史/手工/分次安装后**单独补拉**，
 /// 避免为了一个文件重下 1.8GB 整仓。进度事件与普通下载同构（复用 DownloadEvent）。
@@ -332,6 +332,12 @@ async fn fetch_offline_training_weight(
 #[tauri::command]
 fn get_engine_env_status(engine_id: String) -> EngineEnvStatus {
     runtime::status(&engine_id)
+}
+
+/// GPU 推理加速引导（ONNX Runtime · CUDA 13）：版本、驱动实测、下载链接、安装步骤。
+#[tauri::command]
+fn gpu_accel_guide() -> runtime::GpuAccelGuide {
+    runtime::gpu_accel_guide()
 }
 
 /// 列出全部引擎环境（隔离与共用情况、占用空间）。
@@ -773,6 +779,7 @@ pub fn run() {
             cancel_engine_download,
             fetch_offline_training_weight,
             get_engine_env_status,
+            gpu_accel_guide,
             list_engine_envs,
             remove_engine_env,
             cleanup_runtime_envs,

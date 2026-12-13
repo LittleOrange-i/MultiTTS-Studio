@@ -37,6 +37,10 @@
 # 探测环境（Python 依赖 / GPU / ffmpeg / 底模）
 python -m mtts_engine probe --data-dir "C:/Users/LY/Desktop/MultiTTS-Studio"
 
+# GPU 推理诊断（CUDA 13 / 驱动 / DLL / torch 主版本 + 下载链接）
+python -m mtts_engine gpu-check          # 人读报告
+python -m mtts_engine gpu-check --json   # 与 probe 同源的 JSONL
+
 # 列出四种音色来源的可用性（不伪造"都能用"）
 python -m mtts_engine sources --spec '{"source":{"kind":"reference"}}'
 

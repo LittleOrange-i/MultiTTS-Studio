@@ -201,6 +201,101 @@ def done(**payload: Any) -> None:
     emit({"type": "done", **payload})
 
 
+# ── 中文数字/符号转写（P1 复审：降低 OOV 整条丢弃）──────────────────────
+# ASR 常把音频里念的「三件」转成「3件」，而底模 lexicon 只有汉字词条 ——
+# 一条含阿拉伯数字的语料会在 OOV 门前被整条丢掉（音频说的是汉字、文本却
+# 进不了音素化）。这里做**保守**的数字→汉字转写，只处理不会歧义的形态：
+# 年份式逐位读（2016年）、一般整数（万进制）、小数（点）、百分号。
+# 英文字母不做转写：melо 系 lexicon 本就带英文词条，aishell3 系丢英文字母
+# 的行为与端侧一致，强行音译反而制造音素/音频错位。
+_CN_DIGITS = "零一二三四五六七八九"
+_UNITS = ["", "十", "百", "千"]
+_BIG_UNITS = ["", "万", "亿"]
+_NUM_RE = _re.compile(r"\d+(?:\.\d+)?%?|\d+")
+
+
+def _int_to_cn(n: int) -> str:
+    """整数 → 中文读法（万进制分组，高→低）。
+
+    组内：千/百/十 + 数字，「10~19」读「十X」不读「一十X」，组内零插一个；
+    组间：当前组值 < 1000 且前面已有更高组时补一个「零」（一亿零三十），
+    全零组不发声（100000030 → 一亿零三十）。
+    """
+    if n == 0:
+        return "零"
+    if n < 0:
+        return "负" + _int_to_cn(-n)
+
+    def four(q: int) -> str:
+        s = ""
+        zero = False
+        for ui in (3, 2, 1, 0):
+            d = (q // 10 ** ui) % 10
+            if d == 0:
+                if s:
+                    zero = True
+                continue
+            if zero and s:
+                s += "零"
+            zero = False
+            s += _CN_DIGITS[d] + _UNITS[ui]
+        if s.startswith("一十"):
+            s = s[1:]
+        return s
+
+    groups: list[int] = []
+    while n > 0:
+        groups.append(n % 10000)
+        n //= 10000
+    out = ""
+    for gi in range(len(groups) - 1, -1, -1):
+        g = groups[gi]
+        if g == 0:
+            continue
+        seg = four(g)
+        if gi > 0:
+            seg += _BIG_UNITS[gi]
+        if out and g < 1000:
+            seg = "零" + seg
+        out += seg
+    return out or "零"
+
+
+def _match_to_cn(m: "_re.Match") -> str:
+    s = m.group(0)
+    if s.endswith("%"):
+        body = s[:-1]
+        if "." in body:
+            ip, dp = body.split(".", 1)
+            tail = "".join(_CN_DIGITS[int(c)] if c.isdigit() else c for c in dp)
+            return f"百分之{_int_to_cn(int(ip))}点{tail}"
+        return f"百分之{_int_to_cn(int(body))}"
+    if "." in s:
+        ip, dp = s.split(".", 1)
+        tail = "".join(_CN_DIGITS[int(c)] if c.isdigit() else c for c in dp)
+        return f"{_int_to_cn(int(ip))}点{tail}"
+    # 「年份式」：4 位数字紧跟「年」，按逐位读（2026 → 二零二六）
+    try:
+        n = int(s)
+    except ValueError:
+        return s
+    if len(s) == 4 and n >= 1000:
+        return "".join(_CN_DIGITS[int(c)] for c in s)
+    return _int_to_cn(n)
+
+
+def normalize_cn_numbers(text: str) -> str:
+    """把阿拉伯数字/百分号转成中文读法（微调语料文本口径，P1 复审）。
+
+    只在**训练语料文本**上使用：合成/交付前端的文本契约必须与端侧一致，
+    不能动。目标：ASR 转写出的「3件」「2026年」「50%」能过 lexicon 的
+    OOV 门，音频内容（念的是汉字）与音素序列重新对齐。
+    """
+    if not text:
+        return text
+    return _NUM_RE.sub(_match_to_cn, text)
+
+
 def fail(message: str, **extra: Any) -> None:
     emit({"type": "error", "message": message, **extra})
 

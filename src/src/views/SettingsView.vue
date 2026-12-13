@@ -9,8 +9,8 @@
  */
 defineOptions({ name: "settings" });
 
-import { computed, ref } from "vue";
-import { useRouter } from "vue-router";
+import { computed, nextTick, onMounted, reactive, ref } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import { toast } from "vue-sonner";
 import { useAppStore, PLATFORMS, type Platform } from "@/stores/app";
 import {
@@ -31,6 +31,7 @@ import {
   Settings2,
   Volume2,
   AlertTriangle,
+  CheckCircle2,
   PackageOpen,
   ExternalLink,
   // Stethoscope, // 诊断功能已按需求关闭（2026-11-07）—— 恢复时连同下方「诊断」卡片一起取消注释
@@ -43,7 +44,7 @@ import Progress from "@/components/ui/Progress.vue";
 import Dialog from "@/components/ui/Dialog.vue";
 import LicenseBadge from "@/components/business/LicenseBadge.vue";
 import InstallTaskList from "@/components/business/InstallTaskList.vue";
-import { formatBytes, isTauri, type DownloadMirror, type MigrateReport, torchImportRecommendation, importTorchWheels, openExternalUrl, type TorchImportRecommendation } from "@/api";
+import { formatBytes, isTauri, type DownloadMirror, type MigrateReport, torchImportRecommendation, importTorchWheels, openExternalUrl, type TorchImportRecommendation, fetchGpuAccelGuide, type GpuAccelGuide, fetchOfflineTrainingWeight } from "@/api";
 import { pickDirectory, pickFiles } from "@/api/dialog";
 import { cn } from "@/lib/utils";
 
@@ -101,16 +102,22 @@ function licenseTypeOf(id: string, nonCommercial?: boolean) {
  * 本项目的引擎代码多为随运行环境安装的 Python 包，
  * 代码目录通常为空，此时**必须回退到权重体积**，
  * 否则权重下完了还显示"未安装"（实测踩到）。
+ *
+ * ## P1 复审重构：尺寸只允许出现一次
+ *
+ * 旧实现把 `weights_size_mb` 同时塞进本函数（回退分支）与
+ * `weightsText`（权重文案尾部），引擎卡上出现
+ * 「260.0MB · ONNX 权重已就绪 · 260.0MB」的双重尺寸。现在本函数
+ * **只在存在独立代码目录时**输出「代码 xxxMB」，权重尺寸一律由
+ * `weightsText` 独家承载 —— 两个来源不再重叠。
  */
 function engineSizeText(id: string): string {
   const e = store.engineOf(id as Platform);
-  if (!e) return "未检测到";
-  const mb = e.size_mb ?? e.weights_size_mb;
-  if (mb === null || mb === undefined) return "未安装";
-  return formatBytes(mb * 1024 * 1024);
+  if (!e?.code_installed || e.size_mb === null || e.size_mb === undefined) return "";
+  return `代码 ${formatBytes(e.size_mb * 1024 * 1024)}`;
 }
 
-/** 权重状态文案（真实扫描结果；区分"有权重"与"推理可用"） */
+/** 权重状态文案（真实扫描结果；区分"有权重"与"推理可用"；尺寸独家来源） */
 function weightsText(id: string): string {
   const e = store.engineOf(id as Platform);
   if (!e) return "权重状态未知";
@@ -170,7 +177,7 @@ const hardwareRows = computed(() => {
 });
 
 async function recheck() {
-  await Promise.all([store.loadHardware(), store.loadEngines()]);
+  await Promise.all([store.loadHardware(), store.loadEngines(), loadGpuGuide()]);
   toast.success("已重新检测设备与引擎");
 }
 
@@ -183,6 +190,34 @@ async function copyDir() {
   } catch {
     toast.error("复制失败，请手动选择复制");
   }
+}
+
+// ── GPU 推理加速（ONNX Runtime · CUDA 13）────────────────────────────
+// 只展示「怎么装 + 本机驱动是否满足」；ORT 是否真的启用 CUDA EP 由引擎侧
+// `python -m mtts_engine gpu-check` 实测（available ≠ usable）。
+const gpuGuide = ref<GpuAccelGuide | null>(null);
+
+async function loadGpuGuide() {
+  try {
+    gpuGuide.value = await fetchGpuAccelGuide();
+  } catch {
+    gpuGuide.value = null; // 浏览器预览 / 后端异常：不渲染该卡片
+  }
+}
+
+async function copyText(text: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast.success(`已复制${label}`);
+  } catch {
+    toast.error("复制失败，请手动选择复制");
+  }
+}
+
+/** 步骤文案形如「说明：命令」，复制时只取冒号后的命令部分 */
+function cmdOf(step: string): string {
+  const i = step.lastIndexOf("：");
+  return i >= 0 ? step.slice(i + 1).trim() : step.trim();
 }
 
 /** 某引擎的下载状态 */
@@ -209,6 +244,34 @@ async function downloadEngine(id: string, name: string) {
   const err = await store.startDownload(id as Platform);
   if (err) toast.error(err);
   else toast.success(`${name} 权重下载完成`);
+}
+
+// ── 离线包微调训练权重（P1 复审补的 UI 入口）────────────────────────
+// 推理 ONNX 仓库不带训练权重；melo 微调（向导「克隆转译」）硬需
+// checkpoint.pth + config.json（→ models/melo-train/，约 208MB）。
+// 此前该命令只在 API 层存在、无任何 UI 通道，用户只能手工搬运文件。
+const trainWeight = reactive({ active: false, percent: 0, note: "" });
+
+async function fetchTrainWeight() {
+  if (trainWeight.active) return;
+  trainWeight.active = true;
+  trainWeight.percent = 0;
+  trainWeight.note = "";
+  try {
+    await fetchOfflineTrainingWeight(`tw-${Date.now()}`, (e) => {
+      if (e.kind === "progress") trainWeight.percent = e.percent;
+      else if (e.kind === "error") trainWeight.note = e.message;
+    });
+    if (trainWeight.note) {
+      toast.warning(`训练权重下载有问题：${trainWeight.note}`);
+    } else {
+      toast.success("微调训练权重已就绪（models/melo-train/）");
+    }
+  } catch (err) {
+    toast.error(String(err));
+  } finally {
+    trainWeight.active = false;
+  }
 }
 
 /** 取消下载（弹窗让用户决定是否保留已下载分片） */
@@ -402,6 +465,57 @@ void refreshTorchRec();
 
 // ── 网络代理：配置已移入独立「代理」页，这里只做状态摘要 ──
 const router = useRouter();
+const route = useRoute();
+
+// ── 跨页定位（P1 复审）────────────────────────────────────────────
+// 向导「去安装试听环境」跳过来时，页面停在顶部的引擎中心权重列表，
+// 而 IndexTTS 卡亮着「权重已就绪」——与「无法试听」自相矛盾的观感，
+// 真正的入口「引擎运行环境」卡在屏幕外。`?focus=runtime` 时滚动到
+// 运行环境卡并短暂高亮，让跳转有落点。
+const runtimeHighlight = ref(false);
+
+function scrollToRuntimeCard() {
+  document
+    .getElementById("runtime-card")
+    ?.scrollIntoView({ behavior: "smooth", block: "start" });
+  runtimeHighlight.value = true;
+  window.setTimeout(() => (runtimeHighlight.value = false), 2400);
+}
+
+onMounted(async () => {
+  void loadGpuGuide();
+  if (route.query.focus === "runtime") {
+    // 等首屏数据渲染完再滚，避免定位到滚动前的高度
+    await nextTick();
+    scrollToRuntimeCard();
+  }
+});
+
+/** IndexTTS 权重已就绪但运行环境未装：试听/克隆需要的其实是后者。
+ *  此时引擎卡的绿色「权重已就绪」与向导的「无法试听」互相矛盾，
+ *  必须在这里给出缺失的是什么、以及直达安装动作。 */
+const runtimeGuideNeeded = computed(
+  () =>
+    !store.engineEnvStatus.ready &&
+    !store.runtimeInstalling &&
+    (store.engineEnvStatus.weights_ready || store.engineOf("index")?.weights_installed),
+);
+
+/** 运行环境缺什么的明细（按安装链路顺序，人话列举） */
+const missingRuntimeText = computed(() => {
+  const st = store.engineEnvStatus;
+  const missing: string[] = [];
+  if (!st.uv_ready) missing.push("uv 组件");
+  if (!st.python_ready) missing.push("自带 Python");
+  if (!st.venv_ready) missing.push("引擎环境");
+  if (!st.deps_ready) missing.push("推理依赖");
+  if (!missing.length) missing.push("运行环境");
+  return missing.join("、");
+});
+
+function focusRuntimeCard() {
+  scrollToRuntimeCard();
+}
 /** 代理状态摘要（人话，一眼看懂当前是否走代理） */
 const proxySummary = computed(() => {
   if (!store.settings.proxy_enabled) return "代理总开关已关闭，所有网络请求直连";
@@ -581,12 +695,16 @@ function segClass(active: boolean) {
                 </span>
               </div>
               <div class="text-2xs text-muted-foreground">
-                建议 {{ p.recommendVram }}GB 显存 · {{ engineSizeText(p.id) }} ·
-                {{ weightsText(p.id) }}
+                建议 {{ p.recommendVram }}GB 显存 · {{ weightsText(p.id)
+                }}<template v-if="engineSizeText(p.id)">
+                  · {{ engineSizeText(p.id) }}</template>
               </div>
-              <!-- 检测依据（诚实告知判断标准） -->
+              <!-- 检测依据：只在**异常态**展示（权重未下载 / 有权重但推理不可用）。
+                   P1 复审：正常态它重复 badge 已说的「已就绪」，且对纯权重资产
+                   会打出「未放置引擎源码目录」这类噪音（本项目引擎代码随运行
+                   环境安装，源码目录缺席是常态而非缺陷）。 -->
               <div
-                v-if="store.engineOf(p.id)"
+                v-if="store.engineOf(p.id) && !store.engineOf(p.id)?.inference_weights_ready"
                 class="truncate text-2xs text-faint-foreground"
                 :title="store.engineOf(p.id)!.detection"
               >
@@ -602,6 +720,54 @@ function segClass(active: boolean) {
                 :title="store.engineOf(p.id)!.weights_note"
               >
                 {{ store.engineOf(p.id)!.weights_note }} —— 点右侧按钮下载可用的 ONNX 权重
+              </div>
+
+              <!-- IndexTTS 权重就绪但运行环境未装（P1 复审）：向导说「无法试听」、
+                   这里却亮绿灯 —— 用户不知道缺的是什么。给出缺失项与直达安装。 -->
+              <div v-if="p.id === 'index' && runtimeGuideNeeded" class="mt-0.5 flex items-center gap-2">
+                <span class="text-2xs text-warning">
+                  权重已就绪，但
+                  {{ missingRuntimeText }}未安装 —— 本地试听与克隆合成需要它
+                </span>
+                <Button size="sm" variant="text" @click="focusRuntimeCard">
+                  <Download class="size-3.5" /> 去安装（下方运行环境卡）
+                </Button>
+              </div>
+
+              <!-- 离线包专属：微调训练权重（推理 ONNX 仓库不带；向导「克隆转译」硬前置）。
+                   P1 复审：状态来自后端真实文件检测（train_weight_ready），已就绪
+                   显示对勾而不是恒挂一个「补齐」按钮。 -->
+              <div v-if="p.id === 'offline'" class="mt-0.5 flex items-center gap-2">
+                <template v-if="store.engineOf('offline')?.train_weight_ready">
+                  <CheckCircle2 class="size-3 shrink-0 text-success" />
+                  <span class="text-2xs text-success">
+                    微调训练权重已就绪（models/melo-train/，checkpoint + config）
+                  </span>
+                </template>
+                <template v-else>
+                  <Button
+                    size="sm"
+                    variant="text"
+                    :disabled="trainWeight.active"
+                    @click="fetchTrainWeight"
+                  >
+                    <Download class="size-3.5" />
+                    {{ trainWeight.active ? "下载训练权重中…" : "补齐微调训练权重" }}
+                  </Button>
+                  <span
+                    v-if="trainWeight.active"
+                    class="text-2xs text-muted-foreground tnum"
+                  >{{ trainWeight.percent.toFixed(0) }}%</span>
+                  <span
+                    v-else-if="trainWeight.note"
+                    class="truncate text-2xs text-destructive"
+                    :title="trainWeight.note"
+                  >{{ trainWeight.note }}</span>
+                  <span v-else class="text-2xs text-faint-foreground">
+                    未下载 —— melo 微调需 checkpoint.pth + config.json（约 208MB →
+                    models/melo-train/）
+                  </span>
+                </template>
               </div>
 
               <!-- 下载进度（真实字节/文件计数） -->
@@ -658,8 +824,15 @@ function segClass(active: boolean) {
         </div>
       </Card>
 
-      <!-- 引擎运行环境（真实：uv → Python → 隔离环境 → 依赖 → 权重） -->
-      <Card class="enter-stagger p-4" style="--stagger-i: 2">
+      <!-- 引擎运行环境（真实：uv → Python → 隔离环境 → 依赖 → 权重）。
+           P1 复审：向导「去安装试听环境」的落地锚点 —— ?focus=runtime 时
+           自动滚动到本卡并短暂高亮（id=runtime-card + ring）。 -->
+      <Card
+        id="runtime-card"
+        class="enter-stagger scroll-mt-6 transi-shadow"
+        :class="runtimeHighlight ? 'ring-2 ring-primary ring-offset-2 ring-offset-background' : ''"
+        style="--stagger-i: 2"
+      >
         <div class="mb-3 flex items-center justify-between gap-3 border-b border-border pb-2.5">
           <div class="flex items-center gap-2 text-sm font-semibold text-foreground">
             <Box class="size-4 text-faint-foreground" /> 引擎运行环境
@@ -706,7 +879,7 @@ function segClass(active: boolean) {
                   "
                   :title="
                     store.engineEnvStatus.torch.cuda
-                      ? `CUDA ${store.engineEnvStatus.torch.cuda} 构建，推理走独立显卡`
+                      ? `CUDA ${store.engineEnvStatus.torch.cuda} 构建，推理走独立显卡（IndexTTS 官方要求 cu128；引擎侧 ONNX 推理走 CUDA 13，见下方「GPU 推理加速」）`
                       : hasNvidiaGpu
                         ? 'CPU 构建：本机有 NVIDIA 显卡，推理会慢数倍，点「补齐 / 重新安装」换 GPU 版'
                         : 'CPU 构建：本机未检测到 NVIDIA 显卡，这就是正确选择（AMD/Intel 显卡暂无官方 GPU 版 torch 轮子）'
@@ -784,7 +957,7 @@ function segClass(active: boolean) {
                     :variant="env.torch.cuda || !hasNvidiaGpu ? 'success' : 'warning'"
                     :title="
                       env.torch.cuda
-                        ? `PyTorch ${env.torch.version}（GPU · CUDA ${env.torch.cuda} 构建）`
+                        ? `PyTorch ${env.torch.version}（GPU · CUDA ${env.torch.cuda} 构建；IndexTTS 官方要求 cu128，引擎侧 ONNX 推理走 CUDA 13）`
                         : hasNvidiaGpu
                           ? `PyTorch ${env.torch.version}（CPU 构建：本机有 NVIDIA 显卡，推理慢数倍，点「补齐 / 重新安装」换 GPU 版）`
                           : `PyTorch ${env.torch.version}（CPU 构建：本机未检测到 NVIDIA 显卡，这就是正确选择）`
@@ -924,8 +1097,100 @@ function segClass(active: boolean) {
         </div>
       </Card>
 
+      <!-- GPU 推理加速（ONNX Runtime · CUDA 13） -->
+      <Card
+        v-if="gpuGuide && gpuGuide.steps.length && (gpuGuide.has_nvidia || gpuGuide.driver_version)"
+        class="enter-stagger p-4"
+        style="--stagger-i: 3"
+      >
+        <div class="mb-3 flex items-center justify-between gap-3 border-b border-border pb-2.5">
+          <div class="flex items-center gap-2 text-sm font-semibold text-foreground">
+            <Cpu class="size-4 text-faint-foreground" /> GPU 推理加速
+            <span class="text-2xs font-normal text-faint-foreground">
+              ONNX Runtime · CUDA {{ gpuGuide.cuda_version }}
+            </span>
+          </div>
+          <Badge :variant="gpuGuide.driver_ok ? 'success' : 'warning'">
+            {{ gpuGuide.driver_version ? `驱动 ${gpuGuide.driver_version}` : "未检测到驱动" }}
+          </Badge>
+        </div>
+
+        <div class="space-y-2.5">
+          <dl class="grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs max-sm:grid-cols-1">
+            <div class="flex items-center justify-between gap-2">
+              <dt class="text-muted-foreground">CUDA / cuDNN</dt>
+              <dd class="text-foreground">
+                {{ gpuGuide.cuda_version }} / {{ gpuGuide.cudnn_version }}
+              </dd>
+            </div>
+            <div class="flex items-center justify-between gap-2">
+              <dt class="text-muted-foreground">onnxruntime-gpu</dt>
+              <dd class="text-foreground">{{ gpuGuide.ort_gpu_version }}</dd>
+            </div>
+            <div class="flex items-center justify-between gap-2">
+              <dt class="text-muted-foreground">引擎侧 torch</dt>
+              <dd class="text-foreground">cu130（{{ gpuGuide.torch_cu130_spec }}）</dd>
+            </div>
+            <div class="flex items-center justify-between gap-2">
+              <dt class="text-muted-foreground">最低驱动</dt>
+              <dd :class="gpuGuide.driver_ok ? 'text-success' : 'text-warning'">
+                ≥ {{ gpuGuide.driver_min }} {{ gpuGuide.driver_ok ? "（满足）" : "（需更新）" }}
+              </dd>
+            </div>
+          </dl>
+
+          <ol class="space-y-1.5">
+            <li
+              v-for="(step, i) in gpuGuide.steps"
+              :key="i"
+              class="flex items-start gap-2 text-2xs text-muted-foreground"
+            >
+              <span
+                class="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full bg-muted text-[10px]"
+              >
+                {{ i + 1 }}
+              </span>
+              <code class="min-w-0 break-all rounded bg-muted px-1.5 py-0.5 text-foreground">
+                {{ step }}
+              </code>
+            </li>
+          </ol>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="outline" @click="copyText(cmdOf(gpuGuide.steps[0] || ''), '安装命令')">
+              复制安装命令
+            </Button>
+            <Button size="sm" variant="text" @click="openLink(gpuGuide.links.onnxruntime_gpu)">
+              <ExternalLink class="size-3.5" /> PyPI
+            </Button>
+            <Button size="sm" variant="text" @click="openLink(gpuGuide.links.cuda_toolkit)">
+              <ExternalLink class="size-3.5" /> CUDA Toolkit {{ gpuGuide.cuda_version }}
+            </Button>
+            <Button size="sm" variant="text" @click="openLink(gpuGuide.links.cudnn)">
+              <ExternalLink class="size-3.5" /> cuDNN
+            </Button>
+            <Button size="sm" variant="text" @click="openLink(gpuGuide.links.driver)">
+              <ExternalLink class="size-3.5" /> NVIDIA 驱动
+            </Button>
+            <Button size="sm" variant="text" @click="openLink(gpuGuide.links.cuda_toolkit_direct)">
+              <ExternalLink class="size-3.5" /> CUDA 直链
+            </Button>
+            <Button size="sm" variant="text" @click="openLink(gpuGuide.links.cudnn_direct)">
+              <ExternalLink class="size-3.5" /> cuDNN 直链
+            </Button>
+            <Button size="sm" variant="text" @click="openLink(gpuGuide.links.torch_cu130)">
+              <ExternalLink class="size-3.5" /> torch cu130
+            </Button>
+          </div>
+
+          <p v-for="(note, i) in gpuGuide.notes" :key="i" class="text-2xs text-faint-foreground">
+            · {{ note }}
+          </p>
+        </div>
+      </Card>
+
       <!-- 设备信息（真实硬件） -->
-      <Card class="enter-stagger p-4" style="--stagger-i: 3">
+      <Card class="enter-stagger p-4" style="--stagger-i: 4">
         <div
           class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
         >
@@ -956,7 +1221,7 @@ function segClass(active: boolean) {
       </Card>
 
       <!-- 数据目录 -->
-      <Card class="enter-stagger p-4" style="--stagger-i: 4">
+      <Card class="enter-stagger p-4" style="--stagger-i: 5">
         <div
           class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
         >
@@ -1070,7 +1335,7 @@ function segClass(active: boolean) {
       </Card>
 
       <!-- 音频处理：IndexTTS-2.5 没有内置降噪，参考音频背景声会被克隆 -->
-      <Card class="enter-stagger p-4" style="--stagger-i: 5">
+      <Card class="enter-stagger p-4" style="--stagger-i: 6">
         <div
           class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
         >
@@ -1145,7 +1410,7 @@ function segClass(active: boolean) {
       </Card>
 
       <!-- 网络（代理）：配置已移入独立的「代理」页，此处仅保留入口与状态摘要 -->
-      <Card class="enter-stagger p-4" style="--stagger-i: 6">
+      <Card class="enter-stagger p-4" style="--stagger-i: 7">
         <div
           class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
         >
@@ -1177,7 +1442,7 @@ function segClass(active: boolean) {
       </Card>
 
       <!-- 外观 -->
-      <Card class="enter-stagger p-4" style="--stagger-i: 7">
+      <Card class="enter-stagger p-4" style="--stagger-i: 8">
         <div
           class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
         >
@@ -1212,7 +1477,7 @@ function segClass(active: boolean) {
         恢复方法：取消本卡片注释 + 取消上方 Stethoscope 图标导入 +
         取消 router/index.ts 里 /drag-probe 路由的注释。
 
-      <Card class="enter-stagger p-4" style="--stagger-i: 8">
+      <Card class="enter-stagger p-4" style="--stagger-i: 9">
         <div
           class="mb-3 flex items-center gap-2 border-b border-border pb-2.5 text-sm font-semibold text-foreground"
         >

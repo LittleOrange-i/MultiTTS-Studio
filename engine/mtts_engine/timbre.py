@@ -45,10 +45,16 @@ _DISABLE_VALUES = {"0", "false", "off", "no", "disabled"}
 F_LO, F_HI = 100.0, 8000.0
 # 1/3 倍频程中心频率（等权重）—— 与听觉的厚度/明亮度/共振口径一致；
 # 用等权重对数频带而非 FFT 线性频点，避免低频或高频被过度加权。
-BAND_CENTERS = np.array([100, 125, 160, 200, 250, 315, 400, 500, 630, 800,
-                         1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000,
-                         6300, 8000], dtype=np.float64)
+# 2026-12-12 Phase 1（P1-4）：从 100–8000 扩到 **63–12500 Hz**。旧表最高
+# 8 kHz，全带宽 EQ 没有 8–12.5k 的落点，高频只能靠插值外推；扩表后 10k/
+# 12.5k 有真实测量值，`g[f>12000]=0` 再把 12k 以上硬归零。
+BAND_CENTERS = np.array([63, 80, 100, 125, 160, 200, 250, 315, 400, 500,
+                         630, 800, 1000, 1250, 1600, 2000, 2500, 3150,
+                         4000, 5000, 6300, 8000, 10000, 12500],
+                        dtype=np.float64)
 NORM_LO, NORM_HI = 200.0, 5000.0
+# 条件式全带宽 EQ 与窄带共用同一张 1/3 倍频程表；是否启用由参考质量决定。
+FULL_BAND_CENTERS = BAND_CENTERS
 
 
 def enabled() -> bool:
@@ -76,21 +82,34 @@ def _voiced_frames(x: np.ndarray, sr: int, n: int = 1024, hop: int = 256) -> np.
     return fr[rms > max(float(np.median(rms)) * 0.8, 1e-5)]
 
 
-def spectral_envelope(x: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray]:
-    """有声帧长期平均谱 → 1/3 倍频程带能量（dB，去总体增益，等权重）。"""
+def spectral_envelope(x: np.ndarray, sr: int,
+                      centers: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """有声帧长期平均谱 → 1/3 倍频程带能量（dB，去总体增益，等权重）。
+
+    `centers` 缺省用 63–12500 Hz 的 1/3 倍频程中心（P1-4 扩表）；窄带/全带宽
+    两条路径共用同一张表，差异只体现在 `equalize` 的增益限制与两端 taper。
+    """
+    cs = BAND_CENTERS if centers is None else np.asarray(centers, dtype=np.float64)
     fr = _voiced_frames(x, sr)
     if len(fr) == 0:
-        return BAND_CENTERS, np.zeros(len(BAND_CENTERS))
+        return cs, np.zeros(len(cs))
     f, p = sig.welch(fr * np.hanning(fr.shape[1]), fs=sr,
                      nperseg=fr.shape[1], scaling="spectrum", axis=1)
     p = p.mean(axis=0)
-    db = np.array([
-        10 * np.log10(np.mean(p[(f >= c / 2 ** (1 / 6)) & (f < c * 2 ** (1 / 6))]) + 1e-18)
-        for c in BAND_CENTERS
-    ])
-    m = (BAND_CENTERS >= NORM_LO) & (BAND_CENTERS <= NORM_HI)
+    db_list: list[float] = []
+    for c in cs:
+        m = (f >= c / 2 ** (1 / 6)) & (f < c * 2 ** (1 / 6))
+        if m.any():
+            val = float(np.mean(p[m]))
+        else:
+            # 低频 1/3 倍频程可能窄于 FFT 分辨率（63 Hz @ 44.1k/1024），
+            # 取最近频点，避免空切片 mean → NaN 把整段 EQ 变成 NaN。
+            val = float(p[int(np.argmin(np.abs(f - c)))])
+        db_list.append(10 * np.log10(val + 1e-18))
+    db = np.asarray(db_list, dtype=np.float64)
+    m = (cs >= NORM_LO) & (cs <= NORM_HI)
     db -= float(np.mean(db[m]))
-    return BAND_CENTERS, gaussian_filter1d(db, sigma=0.8, mode="nearest")
+    return cs, gaussian_filter1d(db, sigma=0.8, mode="nearest")
 
 
 def f0_median(x: np.ndarray, sr: int) -> float:
@@ -150,6 +169,7 @@ def quality_metrics(sample: np.ndarray, sr: int) -> dict:
     clip = 100 * float(np.mean(np.abs(x) > 0.99))
     f, P = sig.welch(x, sr, nperseg=min(2048, max(256, len(x) // 4)))
     hf = float(P[f >= 3000].sum() / (P.sum() + 1e-18))
+    hf8 = float(P[f >= 8000].sum() / (P.sum() + 1e-18))
     # 噪声底高于 -62 dBFS 起罚；削波与高频缺失另计
     noise_pen = 1.5 * max(0.0, (nf + 62.0) / 12.0)
     clip_pen = 0.35 * clip
@@ -158,6 +178,7 @@ def quality_metrics(sample: np.ndarray, sr: int) -> dict:
         "noise_floor_dbfs": round(float(nf), 2),
         "clip_pct": round(clip, 3),
         "hf_3k_ratio": round(hf, 4),
+        "hf_8k_ratio": round(hf8, 5),
         "noise_penalty": round(noise_pen, 3),
         "clip_penalty": round(clip_pen, 3),
         "hf_penalty": round(hf_pen, 3),
@@ -253,22 +274,77 @@ def pick_best(paths: list[str | Path], ref_path: str | Path) -> tuple[str, list[
     return best["path"], scored
 
 
+def _reference_is_clean(ref_path: str | Path, sr: int) -> bool:
+    """参考是否「干净且未低通」：决定 EQ 是否允许全带宽。
+
+    P1-4 判据与报告一致：噪声底 < −55 dBFS、且 3 kHz 以上有正常能量
+    （`hf_3k_ratio ≥ 0.03`，低通/闷素材会被判 False）。测量失败按带噪处理，
+    退回 300–3000 Hz 的保守口径。
+    """
+    try:
+        q = quality_metrics(load(ref_path, sr), sr)
+        return bool(q["noise_floor_dbfs"] < -55.0
+                    and q["hf_3k_ratio"] >= 0.03
+                    and q["hf_8k_ratio"] >= 0.002)
+    except Exception:  # noqa: BLE001 —— 判不出来就保守
+        return False
+
+
 def equalize(sample: np.ndarray, sr: int, ref_path: str | Path, *,
-             strength: float = 1.0, max_gain_db: float = 4.0) -> tuple[np.ndarray, dict]:
-    """零相位静态 EQ：把 sample 的 1/3 倍频程包络拉向参考音频。"""
-    bands, ref_db, _ = _ref_features(ref_path, sr)
-    _, sdb = spectral_envelope(sample, sr)
-    diff = np.clip(strength * (ref_db - sdb), -max_gain_db, max_gain_db)
-    # 两端锁定 0 dB（2026-11-13）：参考素材若本身低通/闷（实测某素材 3 kHz
-    # 以上仅 0.5% 能量、80~300 Hz 占 80%），照着它全频段对齐会一边把产物
-    # 高频压到 -4 dB 限幅、一边把低频轰鸣抬 +3 dB，听感「极其模糊」。
-    # 音色对齐只保留 300~3000 Hz 的共振/厚度修正；高频不砍（清晰度）、
-    # 低频不抬（轰鸣），两端增益一律归零。
-    diff[bands >= 3000.0] = 0.0
-    diff[bands < 300.0] = 0.0
-    # 低频/高频两端收敛：不动直流与次声，也不放大 8kHz 以上的嘶声
-    taper = np.minimum(np.clip((bands - 90.0) / 40.0, 0.0, 1.0),
-                       np.clip((9000.0 - bands) / 1500.0, 0.0, 1.0))
+             strength: float = 1.0, max_gain_db: float = 4.0,
+             full_band: bool | None = None) -> tuple[np.ndarray, dict]:
+    """零相位静态 EQ：把 sample 的 1/3 倍频程包络拉向参考音频。
+
+    2026-12-12 Phase 1（P1-4）：`full_band=None` 时按参考质量自动判定 ——
+    参考干净且未低通时允许 **80 Hz–9 kHz、±6 dB**（修低频厚度与高频明亮度）；
+    带噪/低通参考仍锁 300–3000 Hz（避免把噪声或闷感学进产物）。
+    """
+    if full_band is None:
+        full_band = _reference_is_clean(ref_path, sr)
+    if full_band:
+        centers = FULL_BAND_CENTERS
+        ref = load(ref_path, sr)
+        _, ref_db = spectral_envelope(ref, sr, centers=centers)
+        limit_db = 6.0
+    else:
+        centers = BAND_CENTERS
+        _, ref_db, _ = _ref_features(ref_path, sr)
+        limit_db = float(max_gain_db)
+    _, sdb = spectral_envelope(sample, sr, centers=centers)
+    bands = centers
+    diff = np.clip(strength * (ref_db - sdb), -limit_db, limit_db)
+    # 高频正增益限幅（P1 复审）：上游 TTS（22.05k/24k）在 6–10 kHz 常带
+    # 声码器毛刺底噪，全带宽 EQ 的 +6 dB 会把这些合成噪声一起放大送进微调
+    # 训练。≥6 kHz 的正增益限到 +2 dB（负增益=压噪，保留）。窄带模式 ≥3 kHz
+    # 已归零，无需处理。
+    hf_capped = False
+    if full_band:
+        _m_hf = (bands >= 6000.0) & (diff > 2.0)
+        hf_capped = bool(_m_hf.any())
+        diff[_m_hf] = 2.0
+    if not full_band:
+        # 带噪/低通参考：只保留 300~3000 Hz 的共振/厚度修正；
+        # 高频不砍（清晰度）、低频不抬（轰鸣），两端增益一律归零。
+        diff[bands >= 3000.0] = 0.0
+        diff[bands < 300.0] = 0.0
+    # 源带宽锁定（P1 复审）：sample 自身采样率 ≤30k（22.05k/24k 上游产物）
+    # 时，奈奎斯特 −700 Hz 以上没有任何真实内容，EQ 增益全部归零 ——
+    # 防止把上采样后的「空白带」当成可调频带（避免拿 22.05k 参考充当
+    # 44.1k 全带锚点的另一面：上采样参考在 >11 kHz 的谱形是假的）。
+    src_cut = (sr / 2.0 - 700.0) if sr <= 30000 else None
+    if src_cut is not None:
+        diff[bands > src_cut] = 0.0
+    # 低频/高频两端收敛：全带宽模式的有效平台是 **80 Hz–9.5 kHz**（P1 复审
+    # 从 10k 收到 9.5k：6 kHz 以上限幅 + 更早滚降，双重压制声码器高频底噪），
+    # 80 Hz 以下、9.5 kHz 以上逐步收到 0 dB（不放大次声/嘶声）；12 kHz 以上
+    # 硬归零（P1-4：`g[f>12000]=0`）。窄带模式保持 2026-11-13 的
+    # 90–9kHz 锥形（避免改变既有 300–3000 Hz 的标定行为）。
+    if full_band:
+        taper = np.minimum(np.clip((bands - 70.0) / 10.0, 0.0, 1.0),
+                           np.clip((9500.0 - bands) / 1000.0, 0.0, 1.0))
+    else:
+        taper = np.minimum(np.clip((bands - 90.0) / 40.0, 0.0, 1.0),
+                           np.clip((9000.0 - bands) / 1500.0, 0.0, 1.0))
     diff *= taper
 
     pad = min(8192, max(1024, int(0.1 * sr)))
@@ -279,7 +355,7 @@ def equalize(sample: np.ndarray, sr: int, ref_path: str | Path, *,
     # 在对数频率轴上插值，得到平滑频响；带外一律 0 dB
     g = np.interp(np.log(np.maximum(f, 1.0)), np.log(bands), diff,
                   left=0.0, right=0.0)
-    g[f > 9000.0] = 0.0
+    g[f > 12000.0] = 0.0
     g[f < 80.0] = 0.0
     y = np.fft.irfft(X * 10 ** (g / 20.0), n=n)[pad:pad + len(sample)]
     # 峰值保护（不允许 EQ 后削波）
@@ -287,24 +363,39 @@ def equalize(sample: np.ndarray, sr: int, ref_path: str | Path, *,
     if peak > 0.97:
         y *= 0.97 / peak
     band_gain = {}
-    for lo, hi in [(100, 300), (300, 800), (800, 1600), (1600, 3000), (3000, 6000), (6000, 8000)]:
+    for lo, hi in [(100, 300), (300, 800), (800, 1600), (1600, 3000),
+                   (3000, 6000), (6000, 8000), (8000, 12500)]:
         m = (bands >= lo) & (bands < hi)
         if m.any():
             band_gain[f"{lo}-{hi}Hz"] = round(float(np.mean(diff[m])), 2)
+    # 验收口径（P1-4）：语料 LTAS 在 100–8000 Hz 与参考的平均绝对差。
+    # `sdb + diff` 是 EQ 后的近似包络（静态 EQ 在带内是加法）。
+    _m = (bands >= 100.0) & (bands <= 8000.0)
+    ltas_before = float(np.mean(np.abs(sdb[_m] - ref_db[_m]))) if _m.any() else None
+    ltas_after = (float(np.mean(np.abs((sdb[_m] + diff[_m]) - ref_db[_m])))
+                  if _m.any() else None)
     info = {"eq_bands_db": band_gain, "max_gain_db": round(float(np.max(np.abs(diff))), 2),
-            "strength": strength, "limit_db": max_gain_db,
+            "strength": strength, "limit_db": limit_db, "full_band": bool(full_band),
+            "hf_positive_capped": hf_capped,
+            "src_band_cut_hz": (round(float(src_cut), 1) if src_cut is not None else None),
+            "ltas_100_8000_before_db": (round(ltas_before, 3)
+                                        if ltas_before is not None else None),
+            "ltas_100_8000_after_db": (round(ltas_after, 3)
+                                       if ltas_after is not None else None),
             "peak_before": round(float(np.max(np.abs(sample))), 4),
             "peak_after": round(float(np.max(np.abs(y))), 4)}
     return y, info
 
 
 def match_file(sample_path: str | Path, ref_path: str | Path, *,
-               strength: float = 1.0, max_gain_db: float = 4.0) -> dict:
+               strength: float = 1.0, max_gain_db: float = 4.0,
+               full_band: bool | None = None) -> dict:
     """文件级：原地原子替换（先写 .tm.tmp.wav 再 os.replace）。"""
     p = Path(sample_path)
     x, sr = sf.read(str(p), always_2d=True)
     x = x.mean(axis=1).astype(np.float64)
-    y, info = equalize(x, sr, ref_path, strength=strength, max_gain_db=max_gain_db)
+    y, info = equalize(x, sr, ref_path, strength=strength,
+                       max_gain_db=max_gain_db, full_band=full_band)
     tmp = p.with_name(p.name + ".tm.tmp.wav")
     sf.write(str(tmp), y, sr, subtype="PCM_16")
     os.replace(tmp, p)

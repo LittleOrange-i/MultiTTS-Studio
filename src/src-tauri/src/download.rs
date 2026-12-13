@@ -213,10 +213,25 @@ const INDEX_AUX_REPOS: &[AuxRepo] = &[
     },
 ];
 
+/// 离线包构建链路用的辅助模型：全带宽声纹（CAM++ ONNX，sherpa-onnx 加载）。
+///
+/// P1 复审：声纹编码器从 40 维窄带倒谱升级为 16 kHz 全带宽 CAM++（约 28MB），
+/// `speaker.py` 按固定路径发现；缺文件自动降级倒谱（不阻断构建）。仅
+/// HuggingFace 收录（魔搭未收录 `csukuangfj/speaker-embedding-models`），
+/// 魔搭镜像下由 `list_aux_groups` 跳过并如实告知。
+const OFFLINE_AUX_REPOS: &[AuxRepo] = &[AuxRepo {
+    label: "CAM++ 全带宽声纹（离线包度量）",
+    modelscope: None,
+    huggingface: Some("csukuangfj/speaker-embedding-models"),
+    dest: "speaker",
+    files: &[("3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx", 28_281_139)],
+}];
+
 /// 某引擎的辅助模型清单（没有辅助模型的引擎返回空表）
 fn aux_repos(engine_id: &str) -> &'static [AuxRepo] {
     match engine_id {
         "index" => INDEX_AUX_REPOS,
+        "offline" => OFFLINE_AUX_REPOS,
         _ => &[],
     }
 }
@@ -1487,7 +1502,21 @@ async fn list_aux_groups(
         if wanted.is_empty() {
             continue;
         }
-        let repo = resolve_aux_repo(aux, mirror)?;
+        // 该辅助模型在当前镜像未收录：跳过而非整场下载失败（P1 复审）。
+        // 有的辅助模型（如离线包的 CAM++ 声纹，仅 HF 收录）是**增强项**，
+        // 推理/构建侧对缺失有显式降级路径；硬失败会让主权重在默认镜像下
+        // 也下不动。缺文件清单之类的真问题仍按原有口径报错。
+        let repo = match resolve_aux_repo(aux, mirror) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!(
+                    "[download] 辅助模型「{}」在{}未收录，已跳过（不影响主权重）：{e}",
+                    aux.label,
+                    mirror_label(mirror)
+                );
+                continue;
+            }
+        };
         let listed = list_files(client, mirror, repo)
             .await
             .map_err(|e| format!("获取{}的文件清单失败：{e}", aux.label))?;
@@ -1665,49 +1694,92 @@ pub async fn download_aux_models(
     Ok(bytes_total)
 }
 
-/// 只补齐「离线微调训练权重」`G_AISHELL.pth`（约 477MB），落到 `models/offline/`。
+/// 只补齐「Melo 微调训练权重」：`checkpoint.pth` + `config.json`（可选
+/// `D.pth`），落到 `models/melo-train/`。
 ///
 /// ## 为什么要单独提供
 ///
-/// 旧底座整仓下载（`csukuangfj/vits-zh-aishell3`，约 1.8GB）**自带**该文件
-/// （实测 477,726,001 B / LFS sha256 `dc4a83…`），正常情况下 finetune 不缺它。
-/// 但手工摆放的 ONNX 目录、或用户删过该大文件时会缺。
-/// 此命令只拉这一个文件（可断点续传、已存在且大小一致则跳过），避免重下整仓。
+/// 当前底座（sherpa 官方 `csukuangfj/vits-melo-tts-zh_en`）只发推理 ONNX、
+/// **不带训练权重**；melo 微调管线（`engine/mtts_engine/melo_finetune.py`）
+/// 需要官方 checkpoint（P1 复审修复的最后一环：下载通道此前写死去旧底座
+/// 仓库拉 `G_AISHELL.pth`，全仓没有任何下载 Melo 训练权重的代码，用户只能
+/// 手工备齐 `models/melo-train/`）。
 ///
-/// ## 2026-12-06 底座换型后的行为
+/// 权重来源：官方 `myshell-ai/MeloTTS-Chinese`（约 208MB，MIT），
+/// HuggingFace 与魔搭社区均已收录。`D.pth`（MPD 判别器）官方仓库当前未
+/// 发布 —— 清单里有就下（开启 GAN 时不再随机初始化判别器），没有就如实
+/// 跳过。引擎侧 `build._find_melo_train` 按「同级 melo-train/ → 数据目录
+/// models/melo-train」发现，落位与之吻合。
 ///
-/// 当前底座（sherpa 官方 `csukuangfj/vits-melo-tts-zh_en`，MeloTTS zh_en
-/// 导出版）只发推理 ONNX、**不带训练权重** —— 本命令给出说明性报错：
-/// 「微调转译」路线需要训练齐备的底座（ONNX + config.json + G_*.pth 同目录）；
-/// MeloTTS 结构（tone/BERT 投影层）与现有 finetune.py 管线不兼容，
-/// 目标音色克隆需另立 melo 版微调管线。
+/// 已存在且大小一致的文件直接跳过（可断点续传），不必重下整仓。
 pub async fn download_offline_training_weight(
     control: Arc<DownloadControl>,
     on_event: Channel<DownloadEvent>,
 ) -> Result<(), String> {
-    const TRAIN_WEIGHT: &str = "G_AISHELL.pth";
+    /// 微调必需文件（缺任一即失败）与可选文件（清单里有就下）
+    const REQUIRED: &[&str] = &["checkpoint.pth", "config.json"];
+    const OPTIONAL: &[&str] = &["D.pth"];
     let mirror = settings::settings_snapshot().download_mirror;
-    let repo = resolve_repo("offline", mirror)?;
-    let root = crate::assets::weights_dir("offline");
+    // 官方训练权重仓库（HF 与魔搭同 id，均已收录，2026-12-12 实测）
+    let repo = "myshell-ai/MeloTTS-Chinese";
+    // 落位 models/melo-train/（weights_dir("offline") = models/offline，
+    // 同级换名即可，与 Python 侧 _find_melo_train 的发现顺序吻合）
+    let root = crate::assets::weights_dir("offline").with_file_name("melo-train");
     std::fs::create_dir_all(&root).map_err(|e| format!("创建权重目录失败：{e}"))?;
 
     let client = http_client()?;
-    let files: Vec<RemoteFile> = list_files(&client, mirror, repo)
-        .await?
-        .into_iter()
-        .filter(|f| f.path == TRAIN_WEIGHT)
+    let listing = list_files(&client, mirror, repo).await?;
+    let wanted: Vec<&str> = REQUIRED
+        .iter()
+        .chain(OPTIONAL.iter())
+        .copied()
         .collect();
-    if files.is_empty() {
+    let mut files: Vec<RemoteFile> = listing
+        .into_iter()
+        .filter(|f| wanted.contains(&f.path.as_str()))
+        .collect();
+    let missing: Vec<&str> = REQUIRED
+        .iter()
+        .filter(|r| !files.iter().any(|f| &f.path == *r))
+        .copied()
+        .collect();
+    if !missing.is_empty() {
         let msg = format!(
-            "{repo} 未提供 {TRAIN_WEIGHT}（镜像：{}）。当前底座仅支持「声纹适配」路线制作语音包；\
-             「微调转译」路线需要训练齐备的底座（同目录含 ONNX + config.json + G_*.pth），\
-             待自训 22050 底座就绪后恢复",
+            "{repo} 未提供训练权重必需文件 {missing:?}（镜像：{}）。\
+             请在设置中切换镜像后重试，或手工下载 checkpoint.pth / config.json 放到 \
+             models/melo-train/（P1 复审前写死 G_AISHELL.pth 的旧通道已废弃）",
             mirror_label(mirror)
         );
         let _ = on_event.send(DownloadEvent::Error {
             message: msg.clone(),
         });
         return Err(msg);
+    }
+    let optional_missing = OPTIONAL
+        .iter()
+        .filter(|r| !files.iter().any(|f| &f.path == *r))
+        .count();
+    if optional_missing == OPTIONAL.len() {
+        eprintln!(
+            "[download] 官方仓库未发布 D.pth（MPD 判别器）：本次只下 \
+             checkpoint.pth + config.json，开启 GAN 时判别器仍为随机初始化"
+        );
+    }
+    // 已存在且大小一致的文件跳过（增量补齐，不重下）
+    files.retain(|f| {
+        let dest = root.join(&f.path);
+        !(dest.is_file() && dest.metadata().map(|m| m.len()).unwrap_or(0) == f.size)
+    });
+    if files.is_empty() {
+        let _ = on_event.send(DownloadEvent::Started {
+            engine_id: "offline".to_string(),
+            files_total: 0,
+            bytes_total: 0,
+        });
+        let _ = on_event.send(DownloadEvent::Finished {
+            engine_id: "offline".to_string(),
+        });
+        return Ok(());
     }
 
     let bytes_total: u64 = files.iter().map(|f| f.size).sum();
@@ -1721,7 +1793,7 @@ pub async fn download_offline_training_weight(
     });
 
     let ctx = DlCtx {
-        client,
+        client: client.clone(),
         mirror,
         repo: repo.to_string(),
         root: root.clone(),
@@ -1734,7 +1806,6 @@ pub async fn download_offline_training_weight(
         accounted: Arc::new(Mutex::new(HashMap::new())),
         on_event: on_event.clone(),
     };
-
     if let Err(e) = download_all(&ctx, &files).await {
         if control.is_cancelled() && !control.keep_partial() {
             cleanup_engine_partials(&root);
@@ -1743,6 +1814,57 @@ pub async fn download_offline_training_weight(
             message: e.clone(),
         });
         return Err(e);
+    }
+
+    // 顺带补齐 CAM++ 全带宽声纹（P1 复审，best-effort）：离线包构建的
+    // 声纹度量默认后端，仅 HF 收录。失败只记进度日志，不影响训练权重交付
+    // （Python 侧缺文件自动降级倒谱）。
+    {
+        const SPK_FILE: &str = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx";
+        let spk_root = crate::assets::weights_dir("offline").join("speaker");
+        let dest = spk_root.join(SPK_FILE);
+        let expect: u64 = 28_281_139;
+        let already = dest.is_file()
+            && dest.metadata().map(|m| m.len()).unwrap_or(0) == expect;
+        if !already {
+            match resolve_aux_repo(&OFFLINE_AUX_REPOS[0], mirror) {
+                Ok(spk_repo) => {
+                    let spk_list = list_files(&client, mirror, spk_repo).await?;
+                    let spk_files: Vec<RemoteFile> = spk_list
+                        .into_iter()
+                        .filter(|f| f.path == SPK_FILE)
+                        .collect();
+                    if let Some(f) = spk_files.first() {
+                        let spk_ctx = DlCtx {
+                            client: http_client()?,
+                            mirror,
+                            repo: spk_repo.to_string(),
+                            root: spk_root.clone(),
+                            control: control.clone(),
+                            permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+                            bytes_done: Arc::new(AtomicU64::new(0)),
+                            files_done: Arc::new(AtomicU32::new(0)),
+                            files_total: 1,
+                            bytes_total: f.size,
+                            accounted: Arc::new(Mutex::new(HashMap::new())),
+                            on_event: on_event.clone(),
+                        };
+                        match download_all(&spk_ctx, std::slice::from_ref(f)).await {
+                            Ok(()) => {}
+                            Err(e) => eprintln!(
+                                "[download] 声纹模型补齐失败（构建将退回倒谱度量）：{e}"
+                            ),
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[download] 声纹模型在{}未收录，已跳过（构建退回倒谱度量）：{e}",
+                        mirror_label(mirror)
+                    );
+                }
+            }
+        }
     }
 
     let _ = on_event.send(DownloadEvent::Finished {
@@ -2096,7 +2218,9 @@ mod tests {
     #[test]
     fn aux_models_only_defined_for_index() {
         assert!(!aux_repos("index").is_empty());
-        for id in ["offline", "gsv", "breeze", "dots", "asr", "unknown"] {
+        // P1 复审：offline 也有了辅助模型（CAM++ 全带宽声纹，仅 HF 收录）
+        assert!(!aux_repos("offline").is_empty());
+        for id in ["gsv", "breeze", "dots", "asr", "unknown"] {
             assert!(aux_repos(id).is_empty(), "{id} 不应有辅助模型");
             assert!(aux_models_missing(id, Path::new("X:/definitely-missing")).is_empty());
         }

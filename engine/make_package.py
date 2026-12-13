@@ -36,13 +36,24 @@ ENGINE_NAMES = {"sherpa": "Sherpa ONNX", "bdetts": "BDeTTS", "xiaomi": "小米�
 
 
 def verdict_ok(verdict: str | None, *, pitch: dict | None = None,
-               similarity_z: float | None = None) -> bool:
-    """构建成功的数值判定（与 build.py 的双门槛同源，不再靠子串匹配）。
+               similarity_z: float | None = None,
+               calibration: dict | None = None,
+               spectral_ok: bool | None = None,
+               quality_ok: bool | None = None) -> bool:
+    """构建成功的数值判定（与 build.py 的统一质量门禁同源）。
 
-    达标 = 音区可达（pitch.reachable）且（有相似度分数时 z ≥ 2.5）。
-    `verdict` 字符串仅作为缺省回退（旧调用方只传 verdict 时保留原行为），
-    但只要传了 pitch / similarity_z 就以数值为准 —— 上游措辞变化不再影响判定。
+    2026-12-12 Phase 0：
+    - `quality_ok` 是 build.py 写进 meta 的**唯一权威**门禁（音区 + 相似度
+      + 绝对谱形 + 噪声底）。给了它就只认它。
+    - `spectral_ok` 不再一票放行：旧实现只要「LTAS 比底模近 0.6 dB」就返回
+      成功，实测 cos 0.9455 < 底模 0.9560 仍导出。参数保留仅为兼容旧调用方。
+    - 旧 meta（无 quality_ok）回退到「音区 + z」判定；n_pairs=0 的单行
+      声纹库仍用裁定字符串，避免 z≥2.5 数学不可达导致误拦。
     """
+    if quality_ok is not None:
+        return bool(quality_ok)
+    if calibration is not None and int(calibration.get("n_pairs") or 0) == 0:
+        return bool(verdict) and ("匹配良好" in verdict or "均已达目标" in verdict)
     if pitch is not None or similarity_z is not None:
         pitch_ok = bool(pitch.get("reachable")) if pitch else True
         sim_ok = (similarity_z is None) or (float(similarity_z) >= 2.5)
@@ -163,6 +174,11 @@ def zip_package(model_dir: Path, out_zip: Path, engine: str, code: str, voice_na
         # Kokoro/Kitten/Matcha 分支，无关说明可能让 VITS 走错分支。
         if p.name.lower().startswith("preview") or p.name.lower().startswith("readme"):
             continue
+        # 过小的 .onnx（Git LFS 指针 133 字节 / 下载中断残片）不能进包：
+        # 手机端若扫描到这份「模型」会直接加载失败。与 Rust 组包器同口径。
+        if p.suffix.lower() == ".onnx" and p.stat().st_size <= 1024 * 1024:
+            log("warn", f"跳过过小的 ONNX（疑似 LFS 指针或截断）：{rel}")
+            continue
         files.append((f"{engine}/{code}/{rel.as_posix()}", p))
 
     inner_files = [n for n, _ in files]
@@ -239,11 +255,19 @@ def verify(out_zip: Path, engine: str, code: str,
                 if "/".join(parts[:k]) not in dirs:
                     missing.add("/".join(parts[:k]))
         names = [i.filename for i in infos]
+        sizes = {i.filename: i.file_size for i in infos if not i.is_dir()}
         checks = {
             "top_config": "config.yaml" in files,
             "config_first": names[:1] == ["config.yaml"],
             "engines_second": len(names) > 1 and names[1] == "engines.yaml",
             "has_onnx": any(n.endswith(".onnx") for n in files),
+            # 主模型必须是真模型（>1 MiB）：只有 .onnx 后缀的 133 字节 LFS
+            # 指针也能让 has_onnx 为真，但手机加载必失败。
+            "model_size_ok": any(
+                n.startswith(f"{engine}/{code}/") and n.endswith("model.onnx")
+                and sizes.get(n, 0) > 1024 * 1024
+                for n in files
+            ),
             "has_tokens": any(n.endswith("tokens.txt") for n in files),
             "dir_entries_complete": not missing and bool(dirs),
             # 目录条目 = 以 "/" 结尾；带路径的文件 = 不以 "/" 结尾且含 "/"
@@ -258,6 +282,18 @@ def verify(out_zip: Path, engine: str, code: str,
             "no_noise": not any(".download_complete" in n or "__MACOSX" in n for n in files),
             "model_under_engine": any(n.startswith(f"{engine}/{code}/") and n.endswith(".onnx") for n in files),
         }
+        # 端侧算子兼容（2026-12-12 真机 ConvInteger 崩溃）：本地 ORT 有该
+        # kernel、手机 sherpa-onnx 1.12.10 没有，光看「本地能合成」不够。
+        unsafe_detail = ""
+        main_onnx = next((n for n in files
+                          if n.startswith(f"{engine}/{code}/")
+                          and n.endswith("model.onnx")), None)
+        if main_onnx:
+            from mtts_engine.onnx_compat import describe, unsafe_ops_from_bytes
+            bad = unsafe_ops_from_bytes(z.read(main_onnx))
+            checks["no_unsafe_ops"] = not bad
+            if bad:
+                unsafe_detail = describe(bad)
         if expect_params:
             cfg_text = z.read("config.yaml").decode("utf-8") if "config.yaml" in files else ""
             got = _parse_param_from_config(cfg_text) or {}
@@ -269,7 +305,8 @@ def verify(out_zip: Path, engine: str, code: str,
             )
         return {"ok": all(checks.values()), "checks": checks,
                 "missing_dirs": sorted(missing), "entries": len(infos),
-                "dirs": sorted(dirs), "files": files, "order": names[:4]}
+                "dirs": sorted(dirs), "files": files, "order": names[:4],
+                "unsafe_detail": unsafe_detail}
 
 
 def main() -> int:
@@ -288,6 +325,18 @@ def main() -> int:
     ap.add_argument("--source", default="index",
                     choices=["index", "gsv", "breeze", "reference"],
                     help="音色来源；finetune 需要带文本的 TTS 语料，故默认 index")
+    ap.add_argument("--source-mode", default="real_first",
+                    choices=["auto", "tts_first", "real_first", "real_only"],
+                    help="素材策略（默认 real_first）：auto/tts_first=平台 TTS 语料+"
+                         "真声混训；real_first=真声≥real-min-seconds 时只用真声，"
+                         "否则 TTS 补齐；real_only=只用真声切片（需 ASR）")
+    ap.add_argument("--real-ratio", type=float, default=0.7,
+                    help="真声在微调集中的目标占比（0.1~0.9，默认 0.7）")
+    ap.add_argument("--real-min-seconds", type=float, default=180.0,
+                    help="real_first 判定为「真声足够」的有效时长（秒，默认 180）")
+    ap.add_argument("--provider", default="auto",
+                    choices=["auto", "cuda", "dml", "coreml", "cpu"],
+                    help="ONNX Runtime 执行提供器：auto 优先 GPU；cpu 强制 CPU（排障用）")
     ap.add_argument("--epochs", type=int, default=0,
                     help="微调轮数；0（默认）= 按语料量与音区难度自适应（推荐，"
                          "高音目标实测需 30~50 轮）。显式指定时作为下限，实测不足仍会上调并告警")
@@ -296,6 +345,14 @@ def main() -> int:
                          "30 句只够『初步成形』）")
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--iterations", type=int, default=200)
+    ap.add_argument("--allow-degrade", action="store_true",
+                    help="允许 finetune 在底模不支持时降级为 adapt（产物只会是底模本人，"
+                         "不是目标音色；默认拒绝，避免误以为做成了克隆）")
+    ap.add_argument("--force", action="store_true",
+                    help="音色质量裁定不达标时仍导出（不推荐；默认停止导出）")
+    ap.add_argument("--quantize", action="store_true",
+                    help="体积优先：交付静态 int8（约 39 MB）。默认 fp32（约 157 MB，"
+                         "噪声底更好）；int8 会先过噪声底质量门，不达标自动回退 fp32")
     ap.add_argument("--out", default=None, help="输出 zip 路径")
     args = ap.parse_args()
 
@@ -328,10 +385,37 @@ def main() -> int:
         "encoder_cache": str(data / "models" / "spkrec"),
         "ref_audio": str(audio),
         "source": {"kind": args.source},
+        "source_mode": args.source_mode,
+        "real_ratio": args.real_ratio,
+        "real_min_seconds": args.real_min_seconds,
+        "provider": args.provider,
         "iterations": args.iterations,
         "top_k": 8,
         "include_rule_far": True,
+        "allow_degrade": bool(args.allow_degrade),
+        # 2026-12-12 Phase 0：默认 fp32；int8 必须显式开启并过质量门。
+        "quantize": bool(args.quantize),
     })
+
+    opt = meta.get("optimization") or {}
+    verdict = meta.get("verdict") or opt.get("verdict") or ""
+    pitch = meta.get("pitch")
+    similarity_z = meta.get("similarity_z")
+    # 质量门禁前移（2026-12-11）：旧实现先打包再告警，用户拿到的是一个
+    # 「已生成」的底模原声包。现在不达标默认**不导出**，避免把错误产物
+    # 发到手机上；确有需要（诊断/对比）才用 --force。
+    if not verdict_ok(verdict, pitch=pitch, similarity_z=similarity_z,
+                      calibration=meta.get("calibration"),
+                      spectral_ok=meta.get("spectral_ok"),
+                      quality_ok=meta.get("quality_ok")):
+        msg = f"音色质量不达标：{verdict or '（无裁定）'}"
+        if pitch and not pitch.get("reachable", True):
+            msg += f"；{pitch.get('verdict', '')}"
+        if not args.force:
+            fail(msg + "。已停止导出（避免产出与目标无关的包）；"
+                      "确需诊断请加 --force")
+            return 3
+        log("warn", msg + "；已按 --force 继续导出")
 
     stage("pack", "正在按真机解压规则打包…")
     synth_params = meta.get("synth_params") or {}
@@ -343,7 +427,8 @@ def main() -> int:
     stage("verify", "正在自检产出包…")
     v = verify(out_zip, args.engine, code, expect_params=synth_params or None)
     if not v["ok"]:
-        fail(f"自检未通过：{v}")
+        # 端侧算子不兼容时，整段 checks dump 会淹没真正原因，优先单独说。
+        fail(v.get("unsafe_detail") or f"自检未通过：{v}")
         return 2
     if synth_params:
         log("info", f"包内 param 与标定值一致：noiseScale={synth_params['noise_scale']} / "
@@ -353,18 +438,6 @@ def main() -> int:
     log("info", f"包体积：{out_zip.stat().st_size / 2**20:.1f} MiB")
     log("info", f"目录条目 {len(v['dirs'])} 个：{v['dirs']}")
 
-    opt = meta.get("optimization") or {}
-    verdict = meta.get("verdict") or opt.get("verdict") or ""
-    pitch = meta.get("pitch")
-    similarity_z = meta.get("similarity_z")
-    # 如实告警：音区或相似度不达标时不能让用户以为"做得很好"。
-    # 判定改用数值门槛（与 build.py 双门槛同源），verdict 子串仅作回退。
-    if not verdict_ok(verdict, pitch=pitch, similarity_z=similarity_z):
-        log("warn", f"音色质量裁定：{verdict}")
-        if pitch and not pitch.get("reachable", True):
-            log("warn", pitch.get("verdict", ""))
-            log("warn", "建议：换用音区更接近的参考音频，或改用 finetune 微调路线（见文档 §6.1）")
-
     done(out_zip=str(out_zip), model_dir=meta["model_dir"], speaker_id=meta["speaker_id"],
          sample_rate=meta["sample_rate"], n_speakers=meta["n_speakers"],
          score=opt.get("score", 0.0), seconds=meta.get("seconds", 0.0), verify=v,
@@ -372,7 +445,10 @@ def main() -> int:
          verdict=verdict, pitch=pitch, calibration=meta.get("calibration"),
          target_f0=meta.get("target_f0"), verification=meta.get("verification"))
     print(f"\n✅ 离线语音包已生成：{out_zip}", file=sys.stderr)
-    if not verdict_ok(verdict, pitch=pitch, similarity_z=similarity_z):
+    if not verdict_ok(verdict, pitch=pitch, similarity_z=similarity_z,
+                      calibration=meta.get("calibration"),
+                      spectral_ok=meta.get("spectral_ok"),
+                      quality_ok=meta.get("quality_ok")):
         print(f"⚠️  但音色质量不达标：{verdict}", file=sys.stderr)
     print("   传到手机 → MultiTTS「⋮ → 导入数据」选这个 zip（不要解压）", file=sys.stderr)
     return 0

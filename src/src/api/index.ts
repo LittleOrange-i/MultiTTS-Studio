@@ -123,6 +123,12 @@ export interface EngineStatus {
   weights_size_mb: number | null;
   /** **推理可用**的权重是否就绪（ONNX 路线要求目录里真的有 .onnx 图） */
   inference_weights_ready: boolean;
+  /**
+   * **微调训练权重**是否就绪（仅 offline 有意义）：melo checkpoint.pth +
+   * config.json 落在 models/melo-train/ 或 offline 权重目录内。
+   * 与推理 ONNX 是两份独立资产；其它引擎恒 false。
+   */
+  train_weight_ready: boolean;
   /** 权重情况的人话说明（如"已有权重但缺少 ONNX 图"） */
   weights_note: string;
   /** 检测依据说明（人话，展示给用户"凭什么叫未安装"） */
@@ -309,6 +315,41 @@ export interface TorchBuild {
   cuda: string | null;
 }
 
+/** GPU 推理加速（ONNX Runtime · CUDA 13）的下载入口 */
+export interface GpuAccelLinks {
+  driver: string;
+  cuda_toolkit: string;
+  cuda_toolkit_direct: string;
+  cudnn: string;
+  cudnn_direct: string;
+  onnxruntime_gpu: string;
+  torch_cu130: string;
+}
+
+/**
+ * GPU 推理加速引导。
+ *
+ * 只描述**怎么装**，不假装已装：ORT 是否真的启用 CUDA EP 由引擎侧
+ * `python -m mtts_engine gpu-check` 实测（available ≠ usable）。
+ */
+export interface GpuAccelGuide {
+  cuda_version: string;
+  cudnn_version: string;
+  ort_gpu_version: string;
+  ort_gpu_spec: string;
+  torch_cu130_spec: string;
+  driver_min: number;
+  /** nvidia-smi 实测驱动版本；无 N 卡 / 不可用时 null */
+  driver_version: string | null;
+  driver_ok: boolean;
+  has_nvidia: boolean;
+  links: GpuAccelLinks;
+  /** 按顺序执行的安装步骤（命令 + 验证） */
+  steps: string[];
+  /** 需要用户知道的边界与坑 */
+  notes: string[];
+}
+
 /** 单个引擎环境（隔离与共用情况） */
 export interface EngineEnvInfo {
   id: string;
@@ -416,6 +457,36 @@ export const EMPTY_ENV_STATUS: EngineEnvStatus = {
   note: "",
 };
 
+/**
+ * GPU 加速引导的浏览器态占位：版本/链接与后端常量保持一致
+ * （`runtime.rs` 与 `engine/mtts_engine/gpu.py` 是同一组事实）。
+ */
+export const EMPTY_GPU_ACCEL_GUIDE: GpuAccelGuide = {
+  cuda_version: "13.0",
+  cudnn_version: "9.29.0.40",
+  ort_gpu_version: "1.31.0",
+  ort_gpu_spec: "onnxruntime-gpu[cuda,cudnn]==1.31.0",
+  torch_cu130_spec: "torch==2.9.1+cu130 torchaudio==2.9.1+cu130",
+  driver_min: 580,
+  driver_version: null,
+  driver_ok: false,
+  has_nvidia: false,
+  links: {
+    driver: "https://www.nvidia.cn/Download/index.aspx?lang=cn",
+    cuda_toolkit:
+      "https://developer.nvidia.com/cuda-13-0-0-download-archive?target_os=Windows&target_arch=x86_64&target_version=11&target_type=exe_local",
+    cuda_toolkit_direct:
+      "https://developer.download.nvidia.com/compute/cuda/13.0.0/local_installers/cuda_13.0.0_windows.exe",
+    cudnn: "https://developer.nvidia.com/cudnn-downloads",
+    cudnn_direct:
+      "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.29.0.40_cuda13-archive.zip",
+    onnxruntime_gpu: "https://pypi.org/project/onnxruntime-gpu/1.31.0/",
+    torch_cu130: "https://download.pytorch.org/whl/cu130",
+  },
+  steps: [],
+  notes: [],
+};
+
 // ============================================================
 // 对外 API
 // ============================================================
@@ -423,6 +494,11 @@ export const EMPTY_ENV_STATUS: EngineEnvStatus = {
 /** 采集完整硬件快照（真实 GPU/CPU/内存/磁盘检测） */
 export function fetchHardwareInfo(): Promise<HardwareInfo> {
   return call<HardwareInfo>("get_hardware_info", undefined, EMPTY_HARDWARE);
+}
+
+/** GPU 推理加速引导（ONNX Runtime · CUDA 13）：版本、驱动实测、下载链接、安装步骤 */
+export function fetchGpuAccelGuide(): Promise<GpuAccelGuide> {
+  return call<GpuAccelGuide>("gpu_accel_guide", undefined, EMPTY_GPU_ACCEL_GUIDE);
 }
 
 /** 轻量资源占用轮询：[cpuUsage%, memTotalMB, memUsedMB] */
@@ -606,7 +682,7 @@ export async function downloadEngineWeights(
   await callStrict<null>("download_engine_weights", { engineId, taskId, onEvent: channel }, null);
 }
 
-/** 只补齐离线微调训练权重 G_AISHELL.pth（约 477MB），复用下载进度事件 */
+/** 只补齐 melo 微调训练权重（checkpoint.pth + config.json，约 208MB → models/melo-train/），复用下载进度事件 */
 export async function fetchOfflineTrainingWeight(
   taskId: string,
   onEvent: (e: DownloadEvent) => void,
@@ -679,6 +755,8 @@ export interface PackRequest {
   sample_rate: number;
   /** 多说话人模型里的 sid；声纹适配包必须传（新音色烘焙在最后一行） */
   speaker_id?: string | null;
+  /** 构建质量门禁结果；false 时后端拒绝打包（2026-12-12 Phase 0） */
+  quality_ok?: boolean | null;
   /** 性别 0 女 / 1 男 */
   gender: number;
   /** 描述（可选） */
@@ -713,6 +791,11 @@ export interface ImportedVoice {
   code: string;
   engine_code: string;
   gender: number;
+  /**
+   * 采样率；0 = 读 model.onnx metadata `sample_rate`。
+   * 第三方底模没有该 metadata 时必须显式传值 —— 后端会拒绝打包，
+   * 不再静默按 8000 处理（否则手机端慢/快数倍）。
+   */
   sample_rate: number;
   desc: string | null;
   /** 解包后模型目录的绝对路径（可用于重新打包） */
@@ -966,6 +1049,25 @@ export interface VoiceBuildSpec {
   corpus_size?: number;
   /** 是否把参考音频切片经 ASR 转写后混入微调集（默认开；ASR 未就绪时后端自动跳过） */
   use_reference?: boolean;
+  /** 素材策略：真声优先/纯真声/TTS 为主（2026-12-11） */
+  source_mode?: "auto" | "tts_first" | "real_first" | "real_only";
+  /** 真声在微调集中的目标占比（0.1~0.9，默认 0.7） */
+  real_ratio?: number;
+  /**
+   * 两阶段微调（2026-12-12 P2）：阶段 1 学克隆分布（合成语料 + 真声锚点），
+   * 阶段 2 从阶段 1 权重 resume、真声为主低 lr 收尾（混 1× 合成防遗忘）。
+   * 针对「真声+克隆混合训练的分布折中」（同域对照实验达成率 96%、混合
+   * 只有 ~75%）。默认关闭，真声+TTS 混合素材建议开启。
+   */
+  two_stage?: boolean;
+  /** real_first 判定「真声足够」的有效时长（秒，默认 180） */
+  real_min_seconds?: number;
+  /** ONNX Runtime 执行提供器：auto 优先 GPU；cpu 强制 CPU（排障用） */
+  provider?: "auto" | "cuda" | "dml" | "coreml" | "cpu";
+  /** 微调不可用时是否允许静默降级为声纹适配（默认 false；降级产物只会是底模原声） */
+  allow_degrade?: boolean;
+  /** 体积优先：交付静态 int8（默认 false = fp32，噪声底更好；int8 会过质量门） */
+  quantize?: boolean;
 }
 
 export type BuildEvent =
@@ -1002,6 +1104,8 @@ export type BuildEvent =
       seconds: number;
       verdict?: string;
       pitch?: PitchReport;
+      /** 统一质量门禁（音区 + 相似度 + 绝对谱形 + 噪声底）；旧引擎无此字段 */
+      quality_ok?: boolean;
     }
   | { type: "error"; message: string; traceback?: string };
 
@@ -1048,6 +1152,8 @@ export interface BuildResult {
   best_base_cos?: number | null;
   /** 交付态模型对目标声纹的余弦中位数（与上两项同口径） */
   similarity_cos?: number | null;
+  /** 统一质量门禁（音区 + 相似度 + 绝对谱形 + 噪声底）；null/undefined = 旧引擎 */
+  quality_ok?: boolean | null;
   /** 本次构建的日志文件路径（`logs/build/*.jsonl`）；不可用时为 null */
   log_path?: string | null;
 }

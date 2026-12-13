@@ -46,6 +46,13 @@ pub struct EngineStatus {
     /// 与 `weights_installed` 区分开——否则用户下成 PyTorch 权重时会误以为"已就绪"
     /// 而看不到下载入口。
     pub inference_weights_ready: bool,
+    /// **微调训练权重**是否就绪（当前仅 offline 有意义）：melo 系要求
+    /// `models/melo-train/`（或 offline 权重目录内）存在 `checkpoint.pth` +
+    /// `config.json`。与推理 ONNX 是两份独立资产——UI 据此区分显示
+    /// 「推理权重 ✓ / 训练权重 ✗」，而不是让按钮恒显「补齐」。
+    /// 其它引擎无训练权重概念，恒 false（UI 只在 offline 卡消费它）。
+    #[serde(default)]
+    pub train_weight_ready: bool,
     /// 权重情况的人话说明（如"检测到的是 PyTorch 权重"）
     pub weights_note: String,
     /// 检测方式说明（诚实告知用户"依据什么判断"）
@@ -197,6 +204,13 @@ fn has_onnx_file(dir: &Path, depth: u8) -> bool {
             .file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase().ends_with(".onnx"))
             .unwrap_or(false)
+            // 只看扩展名会把 Git LFS 指针（133 字节）或下载中断的残片当成
+            // 「权重已就绪」。VITS 图最小也有几十 MB，用 1 MiB 做下限；
+            // 与 packager::validate_model_dir、VitsModel 的坏文件门同口径。
+            && path
+                .metadata()
+                .map(|m| m.len() > 1024 * 1024)
+                .unwrap_or(false)
         {
             return true;
         }
@@ -389,6 +403,27 @@ fn detect_engine(spec: &EngineSpec) -> EngineStatus {
     } else {
         "权重已下载".to_string()
     };
+    // 微调训练权重（仅 offline 消费）：melo checkpoint 与推理 ONNX 是两份
+    // 独立资产。判定口径与引擎侧 `build._find_melo_train` 一致：
+    // 「models/melo-train/{checkpoint.pth, config.json}」或 offline 权重目录
+    // 内同套文件，且 checkpoint > 1 MiB（防下载中断的半截文件）。
+    let train_weight_ready = if spec.id == "offline" {
+        let mut roots: Vec<PathBuf> = vec![weights_dir("offline").join("melo-train")];
+        if let Some(wp) = &weights_path {
+            let wp_dir = PathBuf::from(wp);
+            roots.push(wp_dir.join("melo-train"));
+            roots.push(wp_dir);
+        }
+        roots.iter().any(|d| {
+            let ck = d.join("checkpoint.pth");
+            let cfg = d.join("config.json");
+            ck.is_file()
+                && cfg.is_file()
+                && ck.metadata().map(|m| m.len() > 1 << 20).unwrap_or(false)
+        })
+    } else {
+        false
+    };
 
     // 引擎**代码**目录（本项目的引擎多为随环境安装的 Python 包，此处仅兼容
     // 「用户手动放入引擎源码」的历史形态，故通常为空）
@@ -419,16 +454,25 @@ fn detect_engine(spec: &EngineSpec) -> EngineStatus {
         ),
     };
 
-    // 侦测依据：说清楚"凭什么叫已安装/未安装"
+    // 侦测依据：说清楚"凭什么叫已安装/未安装"。
+    // P1 复审文案修正：本项目的引擎多为「权重资产 + 运行环境安装的 Python
+    // 包」，`engines/<id>` 源码目录通常是缺省形态而不是异常 —— 纯权重资产
+    // （offline / asr）上「未放置引擎源码目录」是噪音。改按资产语义描述：
+    // 说清权重在哪、依据什么判定，不再拿"源码目录缺席"当第一信息。
     let detection = match (&code_dir, weights_installed) {
         (Some(dir), _) => format!(
             "检测到引擎目录 engines/{}；{weights_note}",
             dir.file_name().unwrap_or_default().to_string_lossy()
         ),
-        (None, true) => format!("未放置引擎源码目录；模型权重已就绪（{weights_note}）"),
+        (None, true) => format!(
+            "权重目录 {}；{weights_note}",
+            weights_path
+                .as_deref()
+                .unwrap_or("models（完成标记 + 权重文件齐备）")
+        ),
         (None, false) => format!(
-            "未在 {} 下找到引擎目录；{weights_note}",
-            root.to_string_lossy()
+            "权重未下载（将安装到 {}）",
+            weights_dir(spec.id).to_string_lossy()
         ),
     };
 
@@ -446,6 +490,7 @@ fn detect_engine(spec: &EngineSpec) -> EngineStatus {
         weights_path,
         weights_size_mb,
         inference_weights_ready,
+        train_weight_ready,
         weights_note,
         detection,
         cpu_capable: spec.cpu_capable,

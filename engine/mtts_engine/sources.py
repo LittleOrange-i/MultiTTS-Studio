@@ -433,11 +433,28 @@ def main():
             if a.engine_dir not in sys.path:
                 sys.path.insert(0, a.engine_dir)
             from mtts_engine.speaker import SpeakerEncoder as _SE
-            timbre_enc = _SE(prefer="cepstral")
+            timbre_enc = _SE(prefer=os.environ.get("MTTS_SPEAKER_PREFER", "auto"))
             _rx, _rsr = sf.read(ref, dtype="float64", always_2d=True)
             timbre_ref = timbre_enc.embed(_rx.mean(axis=1), _rsr, model_sr=8000)
             timbre_gate = _tg
-            print("[mt] 音色门开启：门限 %.3f（锚 = 净化参考）" % timbre_gate)
+            if timbre_enc.kind != "cepstral":
+                # 全带宽声纹（campplus）的余弦分布与倒谱完全不同：同人跨录音
+                # 带 ≥0.64、异人 ≤0.18，克隆输出落在同人带（典型 0.5~0.8）。
+                # 2026-12-12 e2e 实测修正：首版「参考切 3s 块自测 mu−3σ」的
+                # 参照错了 —— 同一段录音切半两两余弦天然 ≥0.9（说话人+信道+
+                # 内容风格全同），拿它当门限会把 0.740 的合格克隆句全杀
+                # （60 句语料大面积误弃）。门限改回固定带：默认 0.45（拦异人
+                # 级漂移、不误杀同人克隆），MTTS_TIMBRE_GATE_CAMPPLUS 可覆盖。
+                try:
+                    timbre_gate = float(os.environ.get(
+                        "MTTS_TIMBRE_GATE_CAMPPLUS", "0.45"))
+                except ValueError:
+                    timbre_gate = 0.45
+                print("[mt] 音色门（%s）：门限 %.3f（同人跨录音带 ≥0.64 / "
+                      "异人 ≤0.18；克隆输出落在同人带）"
+                      % (timbre_enc.kind, timbre_gate))
+            print("[mt] 音色门开启：门限 %.3f（锚 = 净化参考，编码器 = %s）"
+                  % (timbre_gate, timbre_enc.kind))
         except Exception as e:  # noqa: BLE001
             print("[mt] 音色门不可用，跳过逐句音色校验：" + str(e)[:120])
 
@@ -658,25 +675,26 @@ def main():
                 except OSError:
                     pass
             if ok:
-                # 产物后处理：去直流/低频轰鸣、修削波、轻度谱门（与试听同一口径）
+                # 训练语料后处理（P1-5 规格）：只做去直流/低频轰鸣、修削波、
+                # 轻度谱门；保留句首句尾静音与自然换气。`post_clean_wav`
+                # 只服务试听链路，不再作用于训练语料（会重拉段间电平）。
                 if denoise_on:
                     try:
-                        dn.denoise_wav(tmp, None, stage="output")
+                        dn.denoise_wav(tmp, None, stage="output", preserve_prosody=True)
                     except Exception as e:  # noqa: BLE001
                         print("[mt] denoise output failed (raw wav kept): %s" % e)
                 # 音色对齐：以净化后的参考音频为目标做零相位限幅 EQ，
                 # 让整批语料的厚度/明亮度/共振特征与参考一致（不改变基频与时长）。
                 if timbre_on:
                     try:
-                        tm.match_file(tmp, ref)
+                        _tinfo = tm.match_file(tmp, ref)
+                        # P1 验收：语料 LTAS 100–8000 与参考差 >2 dB 时如实提示
+                        # （EQ 已尽力；仍超标说明素材/参考谱形差太大）。
+                        _lt = _tinfo.get("ltas_100_8000_after_db")
+                        if _lt is not None and _lt > 2.0:
+                            print("[mt] 语料 LTAS 100–8000 距参考 %.2f dB（>2.0）" % _lt)
                     except Exception as e:  # noqa: BLE001
                         print("[mt] timbre EQ failed (raw wav kept): %s" % e)
-                # EQ 后收尾：再查一遍残余气声并重新对齐段电平（静态 EQ 会拉开段间电平）
-                if denoise_on and dn is not None:
-                    try:
-                        dn.post_clean_wav(tmp)
-                    except Exception as e:  # noqa: BLE001
-                        print("[mt] post clean failed (kept EQ result): %s" % e)
                 os.replace(tmp, out)
                 print(json.dumps({"i": i, "ok": True}, ensure_ascii=False), flush=True)
             else:
@@ -961,11 +979,25 @@ def main():
             if a.engine_dir not in sys.path:
                 sys.path.insert(0, a.engine_dir)
             from mtts_engine.speaker import SpeakerEncoder as _SE
-            timbre_enc = _SE(prefer="cepstral")
+            timbre_enc = _SE(prefer=os.environ.get("MTTS_SPEAKER_PREFER", "auto"))
             _rx, _rsr = sf.read(ref, dtype="float64", always_2d=True)
             timbre_ref = timbre_enc.embed(_rx.mean(axis=1), _rsr, model_sr=8000)
             timbre_gate = _tg
-            print("[mt] 音色门开启：门限 %.3f（锚 = 净化参考）" % timbre_gate)
+            if timbre_enc.kind != "cepstral":
+                # 全带宽声纹门限（与 IndexTTS 脚本同口径，2026-12-12 e2e 修正）：
+                # 固定 0.45——同人跨录音带 ≥0.64、异人 ≤0.18，克隆输出落在
+                # 同人带；同源切半自测的 mu−3σ 会算出 ≥0.9（参照错误，已废弃，
+                # 实测把 0.740 的合格克隆句全杀）。MTTS_TIMBRE_GATE_CAMPPLUS 覆盖。
+                try:
+                    timbre_gate = float(os.environ.get(
+                        "MTTS_TIMBRE_GATE_CAMPPLUS", "0.45"))
+                except ValueError:
+                    timbre_gate = 0.45
+                print("[mt] 音色门（%s）：门限 %.3f（同人跨录音带 ≥0.64 / "
+                      "异人 ≤0.18；克隆输出落在同人带）"
+                      % (timbre_enc.kind, timbre_gate))
+            print("[mt] 音色门开启：门限 %.3f（锚 = 净化参考，编码器 = %s）"
+                  % (timbre_gate, timbre_enc.kind))
         except Exception as e:  # noqa: BLE001
             print("[mt] 音色门不可用，跳过逐句音色校验：" + str(e)[:120])
 
@@ -1111,22 +1143,23 @@ def main():
                         ("%.3f" % cos) if cos is not None else "未测"))
                     _remove_quietly(tmp)
             if not err:
-                # 产物后处理：去直流/低频轰鸣、修削波、轻度谱门（与试听同一口径）
+                # 训练语料后处理（P1-5 规格）：只做轻量谱门，保留首尾静音；
+                # `post_clean_wav` 只在试听链路用，不作用于训练语料。
                 if denoise_on:
                     try:
-                        dn.denoise_wav(tmp, None, stage="output")
+                        dn.denoise_wav(tmp, None, stage="output", preserve_prosody=True)
                     except Exception as e:  # noqa: BLE001
                         print("[mt] denoise output failed (raw wav kept): %s" % e)
                 if timbre_on:
                     try:
-                        tm.match_file(tmp, ref)
+                        _tinfo = tm.match_file(tmp, ref)
+                        # P1 验收：语料 LTAS 100–8000 与参考差 >2 dB 时如实提示
+                        # （EQ 已尽力；仍超标说明素材/参考谱形差太大）。
+                        _lt = _tinfo.get("ltas_100_8000_after_db")
+                        if _lt is not None and _lt > 2.0:
+                            print("[mt] 语料 LTAS 100–8000 距参考 %.2f dB（>2.0）" % _lt)
                     except Exception as e:  # noqa: BLE001
                         print("[mt] timbre EQ failed (raw wav kept): %s" % e)
-                if denoise_on and dn is not None:
-                    try:
-                        dn.post_clean_wav(tmp)
-                    except Exception as e:  # noqa: BLE001
-                        print("[mt] post clean failed (kept EQ result): %s" % e)
                 os.replace(tmp, out)
                 ok = True
                 print(json.dumps({"i": i, "ok": True}, ensure_ascii=False), flush=True)
@@ -1210,9 +1243,30 @@ def cleaned_reference_wav(ref_audio: str | Path, out_path: str | Path) -> str:
     if not dn.enabled():
         return str(ref)
     dst = Path(out_path)
+    _tmp_in: Path | None = None
     try:
-        info = dn.denoise_wav(ref, dst, stage="reference", ref_select=False)
-        # 素材干净时谱门自适应关闭（只做高通 / 爆发与气声抑制），文案如实说明
+        readable: str | Path = ref
+        # denoise 模块只用 soundfile；m4a/aac/wma 等 libsndfile 不认。
+        # 先用引擎统一的 ffmpeg 解码成 44100Hz 单声道 WAV（Phase 1：与
+        # melo 底模同采样率，保留 11–22 kHz），再走净化；否则会整段退回
+        # 原始音频、噪声直接进训练集（2026-12-12 端到端实测踩到）。
+        try:
+            import soundfile as _sf
+            with _sf.SoundFile(str(ref)) as _f:
+                if _f.frames <= 0:
+                    raise RuntimeError("文件里没有音频帧")
+        except Exception as _e:  # noqa: BLE001 —— 读不了就走 ffmpeg
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            _tmp_in = dst.parent / f".{dst.stem}.denoise_in.wav"
+            # Phase 1：解码到 44.1 kHz（与 melo 底模同采样率），不再降到 22.05k。
+            save_wav(_tmp_in, decode(ref, 44100), 44100)
+            readable = _tmp_in
+            log("info", "参考音频格式 libsndfile 不支持（"
+                        + " ".join(str(_e).split()) + "），已用 ffmpeg 转为 "
+                        "44100Hz WAV 再净化")
+        info = dn.denoise_wav(readable, dst, stage="reference", ref_select=False,
+                              preserve_prosody=True)
+        # 素材干净时谱门自适应关闭（只做高通/谱门，保留换气与停顿），文案如实说明
         _gate = info.get("reference", info).get("gate", {})
         log("info", "参考音频已%s（真声切片/声纹锚点共用）：噪声底 "
                     f"{info['before']['noise_floor_dbfs']} → "
@@ -1222,16 +1276,49 @@ def cleaned_reference_wav(ref_audio: str | Path, out_path: str | Path) -> str:
     except Exception as e:  # noqa: BLE001
         log("warn", f"参考音频净化失败（退回原始音频，噪声可能进训练集）：{e}")
         return str(ref)
+    finally:
+        if _tmp_in is not None:
+            try:
+                _tmp_in.unlink()
+            except OSError:
+                pass
 
 
-def _log_slice_quality(report: dict, n_slices: int) -> None:
+def _log_slice_quality(report: dict, n_slices: int, *,
+                       clips: list | None = None, sr: int = 44100) -> None:
     """切片质检提示：素材不可用时升为 warn —— 此前是 info 级，用户几乎
-    不会注意，而垃圾素材会一路跑完整个构建并产出"与目标无关"的音色。"""
+    不会注意，而垃圾素材会一路跑完整个构建并产出"与目标无关"的音色。
+
+    P1 验收（2026-12-12）：额外报告真声切片 **11–16 kHz 能量占比**。
+    44.1k 链路只有在源素材本身有 11k 以上内容时才有高频可学；22.05k
+    源（或电话录音）上采样到 44.1k 后该段恒为 0，产物只能靠 vocoder 猜，
+    听感即「沙沙/发闷」。这里如实告警，避免用户以为升采样就获得了高频。
+    """
     msg = f"参考音频切出 {n_slices} 段有效人声；质检：{report['hint']}"
     if report.get("usable"):
         log("info", msg)
     else:
         log("warn", msg + "（素材可用性不达标，音色结果可能不可信）")
+    if not clips:
+        return
+    try:
+        x = np.concatenate([np.asarray(c, dtype=np.float64).reshape(-1)
+                            for c in clips])
+        if x.size < sr // 2:
+            return
+        x = x * np.hanning(x.size)
+        p = np.abs(np.fft.rfft(x)) ** 2
+        f = np.fft.rfftfreq(x.size, 1.0 / sr)
+        total = float(p.sum()) + 1e-18
+        hf = float(p[(f >= 11000.0) & (f < 16000.0)].sum()) / total
+        if hf < 0.001:
+            log("warn", f"真声切片 11–16 kHz 能量仅 {hf:.4%}：参考音频上限可能 "
+                        "≤22.05 kHz（或为电话/低码率录音），44.1 kHz 链路没有高频"
+                        "可学，产物高频只能由 vocoder 外推（沙沙/发闷的根因之一）")
+        else:
+            log("info", f"真声切片 11–16 kHz 能量 {hf:.2%}（44.1 kHz 高频可用）")
+    except Exception as e:  # noqa: BLE001 —— 诊断失败不阻断构建
+        log("warn", f"真声切片高频诊断失败（不影响构建）：{e}")
 
 
 class ReferenceSource(CorpusSource):
@@ -1249,13 +1336,14 @@ class ReferenceSource(CorpusSource):
         # 先净化再切片：切片会进训练集 / 目标声纹 / F0 锚点，必须与克隆
         # 路径同一净化口径（P1-B）
         ref_for_slices = cleaned_reference_wav(ref_audio, root / ".ref_clean.wav")
-        clips, report = slice_reference(ref_for_slices, sr=16000)
+        # Phase 1：与 melo 底模同采样率 44.1 kHz；22.05k 会让 11 kHz 以上无监督。
+        clips, report = slice_reference(ref_for_slices, sr=44100)
         out = root / "reference"
         paths = []
         for i, c in enumerate(clips):
-            paths.append(save_wav(out / f"ref-{i:03d}.wav", c, 16000))
+            paths.append(save_wav(out / f"ref-{i:03d}.wav", c, 44100))
             progress_fn(i + 1, len(clips), f"切分参考人声 {i+1}/{len(clips)}")
-        _log_slice_quality(report, len(paths))
+        _log_slice_quality(report, len(paths), clips=clips)
         return paths
 
 
@@ -1319,6 +1407,9 @@ class IndexTtsSource(CorpusSource):
                     model = str(c)
                     break
         self.model_dir = model
+        # 环境隔离的可观测性：IndexTTS 必须跑在 py310 venv（torch 2.8+cu128），
+        # 不能与引擎的 CUDA 13 环境混用；把实际解释器写进构建日志。
+        log("info", f"IndexTTS 解释器：{self.python}")
 
     def check(self) -> dict:
         py, src, md = self.python, self.src_dir, self.model_dir

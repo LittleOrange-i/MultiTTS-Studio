@@ -480,12 +480,17 @@ def _noise_profile(mag: np.ndarray, sr: int, hop: int,
 def denoise_array(x: np.ndarray, sr: int, *, stage: str = "reference",
                   strength: float | None = None, floor: float | None = None,
                   declip: bool = True, noise_scale: float | None = None,
-                  exponent: float = 2.0, profile_pct: float | None = None) -> tuple[np.ndarray, dict]:
+                  exponent: float = 2.0, profile_pct: float | None = None,
+                  preserve_prosody: bool = False) -> tuple[np.ndarray, dict]:
     """降噪核心；输入输出均为 float64 单声道，长度不变。
 
     `noise_scale` / `exponent` / `profile_pct` 用于按素材调强度：
     gain = 1 - strength * ((noise_scale * noise) / mag) ** exponent。
     参数缺省时按 stage 取 `DEFAULT_*`（默认开启路径只传 stage）。
+
+    2026-12-12 Phase 1（P1-5）：`preserve_prosody=True` 跳过气声抑制、
+    分段响度对齐与首尾裁剪 —— 训练语料需要保留自然停顿/换气/动态，
+    否则模型学到的是「一口气、等音量、无停顿」。谱门/高通/削波修复仍执行。
     """
     if stage not in DEFAULT_STRENGTH:
         raise ValueError(f"stage 必须是 reference/output，当前 {stage!r}")
@@ -531,11 +536,12 @@ def denoise_array(x: np.ndarray, sr: int, *, stage: str = "reference",
         y = x
 
     # 3) 气声抑制：换气/喘息/娇喘会被模型当成音色与韵律克隆，先在源头压掉
-    if breath_enabled():
+    #    P1-5：训练语料保留自然换气（preserve_prosody），试听/克隆参考仍压。
+    if breath_enabled() and not preserve_prosody:
         y, binfo = suppress_breaths(y, sr)
         info["breath"] = binfo
     # 4) 分段响度对齐：只针对合成产物（参考音频要保持自然动态）
-    if stage == "output" and level_even_enabled():
+    if stage == "output" and level_even_enabled() and not preserve_prosody:
         y, linfo = level_even(y, sr)
         info["level"] = linfo
 
@@ -557,10 +563,14 @@ def denoise_array(x: np.ndarray, sr: int, *, stage: str = "reference",
     info["noise_floor_gain_db"] = round(
         info["before"]["noise_floor_dbfs"] - info["after"]["noise_floor_dbfs"], 2)
     # 7) 首尾静音/换气裁剪：气声压掉后常留下 0.4 s 空白，试听会显得「迟迟不说话」
-    y, tinfo = trim_edges(
-        y, sr, exclude=[(e["start"], e["end"])
-                        for e in info.get("breath", {}).get("events", [])])
-    info["trim"] = tinfo
+    #    P1-5：训练语料保留首尾停顿（preserve_prosody），让 dp 学到自然停顿。
+    if preserve_prosody:
+        info["trim"] = {"skipped": True, "reason": "preserve_prosody"}
+    else:
+        y, tinfo = trim_edges(
+            y, sr, exclude=[(e["start"], e["end"])
+                            for e in info.get("breath", {}).get("events", [])])
+        info["trim"] = tinfo
     # 非语音的极短首尾留一点淡入淡出，避免 ISTFT 边界「咔哒」
     fade = min(int(0.008 * sr), len(y) // 8)
     if fade > 1:
@@ -570,35 +580,43 @@ def denoise_array(x: np.ndarray, sr: int, *, stage: str = "reference",
     return y, info
 
 
-def post_clean_array(x: np.ndarray, sr: int, *, level: bool = True) -> tuple[np.ndarray, dict]:
+def post_clean_array(x: np.ndarray, sr: int, *, level: bool = True,
+                     preserve_prosody: bool = False) -> tuple[np.ndarray, dict]:
     """音色 EQ **之后**的收尾清理：再查一遍残余气声 + 重新对齐段电平。
 
     为什么需要第二遍：
     - EQ 是静态滤波，各段频谱成分不同 → 增益后段间电平会重新拉开（实测残留 5.8 dB）；
     - 个别气声在 EQ 前低于门限、EQ 后进入可闻区（实测残留 0.26 s 换气）。
     这一遍只做「气声 + 电平」，不再跑谱门，避免二次降噪损伤音色。
+
+    P1-5：训练语料传 `preserve_prosody=True`，跳过气声/电平，仅保留峰值保护。
     """
     x = np.asarray(x, dtype=np.float64).copy()
     info: dict = {}
     y = x
-    if breath_enabled():
-        y, binfo = suppress_breaths(y, sr)
-        info["breath"] = binfo
-    if level and level_even_enabled():
-        y, linfo = level_even(y, sr)
-        info["level"] = linfo
+    if preserve_prosody:
+        info["skipped"] = "preserve_prosody"
+    else:
+        if breath_enabled():
+            y, binfo = suppress_breaths(y, sr)
+            info["breath"] = binfo
+        if level and level_even_enabled():
+            y, linfo = level_even(y, sr)
+            info["level"] = linfo
     peak = float(np.max(np.abs(y)))
     if peak > 0.97:
         y *= 0.97 / peak
     return y, info
 
 
-def post_clean_wav(path: str | Path, *, level: bool = True) -> dict:
+def post_clean_wav(path: str | Path, *, level: bool = True,
+                   preserve_prosody: bool = False) -> dict:
     """原地收尾清理（原子写）；返回检出/对齐信息。"""
     p = Path(path)
     x, sr = sf.read(str(p), always_2d=True)
     mono = x.mean(axis=1).astype(np.float64)
-    y, info = post_clean_array(mono, sr, level=level)
+    y, info = post_clean_array(mono, sr, level=level,
+                               preserve_prosody=preserve_prosody)
     tmp = p.with_name(p.name + ".pc.tmp.wav")
     sf.write(str(tmp), y, sr, subtype="PCM_16")
     os.replace(tmp, p)
@@ -1073,17 +1091,22 @@ def denoise_wav(src: str | Path, dst: str | Path | None = None, *,
                 floor: float | None = None, declip: bool = True,
                 noise_scale: float | None = None, exponent: float = 2.0,
                 profile_pct: float | None = None,
-                ref_select: bool | None = None) -> dict:
+                ref_select: bool | None = None,
+                preserve_prosody: bool = False) -> dict:
     """读 wav/mp3 → 降噪 → 写 PCM_16 wav；`dst=None` 表示原地覆盖（原子替换）。
 
     `stage="reference"` 默认额外做「取净段」（`MTTS_REF_SELECT=0` 可关）：
     谱门压不掉笑声 / BGM / 多人声，必须在克隆前把它们从参考音频里裁掉。
+
+    `preserve_prosody=True`（P1-5）：训练语料/真声切片保留换气、动态与首尾
+    停顿；谱门/高通/削波修复仍执行。试听与克隆参考不要打开。
     """
     src = Path(src)
     x, sr = sf.read(str(src), always_2d=True)
     mono = x.mean(axis=1).astype(np.float64)
     kw = dict(strength=strength, floor=floor, declip=declip,
-              noise_scale=noise_scale, exponent=exponent, profile_pct=profile_pct)
+              noise_scale=noise_scale, exponent=exponent, profile_pct=profile_pct,
+              preserve_prosody=preserve_prosody)
     use_select = stage == "reference" and (
         ref_select_enabled() if ref_select is None else bool(ref_select))
     if use_select:

@@ -33,7 +33,9 @@ def _strip_orig_mod(state_dict):
 
 def load_checkpoint(checkpoint_path, model, optimizer=None):
   assert os.path.isfile(checkpoint_path)
-  checkpoint_dict = torch.load(checkpoint_path, map_location='cpu')
+  # torch>=2.6 默认 weights_only=True；本地训练产物含 optimizer 状态时会
+  # UnpicklingError。可信来源，显式关闭（与 engine/vendor 同一份实现同口径）。
+  checkpoint_dict = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
   iteration = checkpoint_dict['iteration']
   learning_rate = checkpoint_dict['learning_rate']
   if optimizer is not None:

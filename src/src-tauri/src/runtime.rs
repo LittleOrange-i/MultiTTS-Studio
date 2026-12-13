@@ -73,10 +73,11 @@ pub const ENV_SPECS: &[EnvSpec] = &[EnvSpec {
     engines: &["index"],
     cli: "",
     // 日语 G2P：IndexTTS-2.5 构造时无条件初始化，缺了连中文都合成不了（见字段注释）。
-    // sherpa-onnx：本地 ASR（Paraformer-zh）运行时 —— 转译时给参考音频切片补转写，
-    // 让真声混进微调集（engine/mtts_engine/asr.py）。清单变化经内容校验标记触发补装，
-    // 旧环境不会因"入口脚本已存在"而短路漏装。
-    extra_packages: &["fugashi>=1.2.0", "unidic-lite>=1.0.0", "sherpa-onnx>=1.10.30"],
+    // sherpa-onnx：本地 ASR（Paraformer-zh）运行时。**ASR 实际跑在引擎进程**
+    // （`engine/mtts_engine/asr.py`），这里预装是为了让「引擎若使用该 venv」也能
+    // 转写；同时钉 `<3`：2026-12-12 实测 2.0.3 的 from_paraformer 仍兼容，但
+    // 不设上限时 `>=1.10.30` 会随上游大版本漂移（该环境已从 1.x 漂到 2.0.3）。
+    extra_packages: &["fugashi>=1.2.0", "unidic-lite>=1.0.0", "sherpa-onnx>=1.10.30,<3"],
 }, EnvSpec {
     id: "pytorch-tts-dots-py310",
     label: "PyTorch TTS 环境（dots.tts）",
@@ -113,6 +114,9 @@ const PYTHON_MIRROR: &str =
 /// 用 **cu128**：index-tts v2.5.0 官方 pyproject 的 `[[tool.uv.index]] pytorch-cuda`
 /// 指向 `download.pytorch.org/whl/cu128`，且明确要求 `torch==2.8.*` ——
 /// torch 从 2.6 起不再发布 cu121 构建，旧的 cu121 镜像里根本没有 2.8 的轮子。
+///
+/// **只管 IndexTTS 环境**：torch 2.8 没有 cu130 轮子，这里不能升；mtts 引擎侧的
+/// 推理/微调走 CUDA 13（torch +cu130），见下方「GPU 推理（ONNX Runtime · CUDA 13）」。
 const TORCH_MIRROR_ALIYUN: &str = "https://mirrors.aliyun.com/pytorch-wheels/cu128/";
 /// PyTorch 官方 CUDA 索引（与官方 pyproject 一致；国内通常很慢，仅作兜底）
 const TORCH_INDEX_OFFICIAL: &str = "https://download.pytorch.org/whl/cu128/";
@@ -129,6 +133,44 @@ const UV_URL: &str = "https://github.com/astral-sh/uv/releases/latest/download/u
 /// uv 下载的国内代理（直连失败时回退）
 const UV_URL_PROXY: &str =
     "https://gh-proxy.org/https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip";
+
+// ============================================================
+// GPU 推理（ONNX Runtime · CUDA 13）
+// ============================================================
+//
+// 为什么推理走 CUDA 13、而 torch 仍是 cu128：
+// - onnxruntime-gpu 自 **1.27** 起，PyPI 默认包就是 CUDA 13.0 + cuDNN 9.x 构建；
+//   1.31/1.24 在 CUDA 12.6 下创建 CUDA EP 会失败并静默回退 CPU（本机实测）。
+// - IndexTTS 官方 pyproject 钉死 `torch==2.8.*`，而 torch 2.8 没有 cu130 轮子；
+//   它是**独立 venv / 独立进程**，继续用 cu128 不受影响（CUDA 驱动向后兼容）。
+// - 但 mtts 引擎在**同一进程**里 import torch + onnxruntime，两者都带
+//   `cudnn64_9.dll`，Windows 按模块基名去重 —— 主版本不一致会互相抢 DLL。
+//   所以引擎侧（系统 Python）的 torch 要换 **+cu130**，与 ORT 同主版本。
+//
+// 版本/链接与 `engine/mtts_engine/gpu.py` 必须保持一致（两处都是单一事实来源：
+// Python 给 CLI/构建日志用，Rust 给设置页用；改版本时一起改）。
+pub const CUDA_TOOLKIT_VERSION: &str = "13.0";
+pub const CUDA_TOOLKIT_URL: &str = "https://developer.nvidia.com/cuda-13-0-0-download-archive?target_os=Windows&target_arch=x86_64&target_version=11&target_type=exe_local";
+/// 官方直链（2.3 GB，已校验 HTTP 200；国内 301 到 developer.download.nvidia.cn）
+pub const CUDA_TOOLKIT_DIRECT_URL: &str = "https://developer.download.nvidia.com/compute/cuda/13.0.0/local_installers/cuda_13.0.0_windows.exe";
+pub const CUDNN_VERSION: &str = "9.29.0.40";
+pub const CUDNN_URL: &str = "https://developer.nvidia.com/cudnn-downloads";
+/// cuDNN 9.x for CUDA 13（zip，解压后把 bin 加入 PATH）
+pub const CUDNN_DIRECT_URL: &str = "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.29.0.40_cuda13-archive.zip";
+pub const ORT_GPU_VERSION: &str = "1.31.0";
+/// extras 会拉 nvidia-cuda-runtime~=13.0 / nvidia-cudnn-cu13~=9.0（Windows 有轮子）
+pub const ORT_GPU_SPEC: &str = "onnxruntime-gpu[cuda,cudnn]==1.31.0";
+pub const ORT_GPU_URL: &str = "https://pypi.org/project/onnxruntime-gpu/1.31.0/";
+pub const ORT_GPU_INSTALL_CMD: &str =
+    "pip uninstall -y onnxruntime onnxruntime-gpu && pip install \"onnxruntime-gpu[cuda,cudnn]==1.31.0\"";
+pub const TORCH_CUDA13_INDEX: &str = "https://download.pytorch.org/whl/cu130";
+pub const TORCH_CUDA13_SPEC: &str = "torch==2.9.1+cu130 torchaudio==2.9.1+cu130";
+pub const TORCH_CUDA13_INSTALL_CMD: &str =
+    "pip install --index-url https://download.pytorch.org/whl/cu130 \
+     torch==2.9.1+cu130 torchaudio==2.9.1+cu130";
+/// CUDA 13.x 要求驱动 >= 580
+pub const NVIDIA_DRIVER_MIN: u32 = 580;
+pub const NVIDIA_DRIVER_URL: &str = "https://www.nvidia.cn/Download/index.aspx?lang=cn";
 
 // ============================================================
 // 目录与可执行文件路径
@@ -237,6 +279,117 @@ pub struct EngineEnvStatus {
     pub torch: Option<TorchBuild>,
     /// 人话状态说明
     pub note: String,
+}
+
+/// GPU 推理（ONNX Runtime · CUDA 13）的下载入口。
+#[derive(Debug, Clone, Serialize)]
+pub struct GpuAccelLinks {
+    pub driver: String,
+    pub cuda_toolkit: String,
+    pub cuda_toolkit_direct: String,
+    pub cudnn: String,
+    pub cudnn_direct: String,
+    pub onnxruntime_gpu: String,
+    pub torch_cu130: String,
+}
+
+/// GPU 推理加速引导（设置页「GPU 加速」卡片）。
+///
+/// 只描述**怎么装**，不假装已装：ORT 是否真的启用 CUDA EP 由引擎侧
+/// `python -m mtts_engine gpu-check` 实测（available ≠ usable）。
+#[derive(Debug, Clone, Serialize)]
+pub struct GpuAccelGuide {
+    pub cuda_version: String,
+    pub cudnn_version: String,
+    pub ort_gpu_version: String,
+    pub ort_gpu_spec: String,
+    pub torch_cu130_spec: String,
+    pub driver_min: u32,
+    /// nvidia-smi 实测驱动版本；无 N 卡 / 不可用时 None
+    pub driver_version: Option<String>,
+    pub driver_ok: bool,
+    pub has_nvidia: bool,
+    pub links: GpuAccelLinks,
+    /// 按顺序执行的安装步骤（命令 + 验证）
+    pub steps: Vec<String>,
+    /// 需要用户知道的边界与坑
+    pub notes: Vec<String>,
+}
+
+/// 生成本机 GPU 加速引导（版本、驱动实测、下载链接、安装步骤）。
+pub fn gpu_accel_guide() -> GpuAccelGuide {
+    let has_nvidia = has_nvidia_gpu_cached();
+    let driver_version = crate::hardware::nvidia_driver_version();
+    let driver_major = driver_version
+        .as_deref()
+        .and_then(|v| v.split('.').next())
+        .and_then(|s| s.parse::<u32>().ok());
+    let driver_ok = driver_major.is_some_and(|m| m >= NVIDIA_DRIVER_MIN);
+
+    let steps = vec![
+        format!(
+            "安装 GPU 版 ONNX Runtime（CUDA {CUDA_TOOLKIT_VERSION}）：{ORT_GPU_INSTALL_CMD}"
+        ),
+        format!(
+            "把引擎侧 torch 统一到 cu130（同进程 DLL 不打架）：{TORCH_CUDA13_INSTALL_CMD}"
+        ),
+        "验证：python -m mtts_engine gpu-check（会真实创建一个 CUDA 会话）".to_string(),
+    ];
+    let notes = vec![
+        "不装系统 CUDA Toolkit 也可以：onnxruntime-gpu 的 [cuda,cudnn] extras 自带 \
+         CUDA 13 运行时（Windows x64 有轮子）。需要完整工具链/调试时再装 Toolkit。"
+            .to_string(),
+        "IndexTTS 的 py310 环境是独立进程，继续用 cu128（官方 pyproject 钉死），\
+         不需要升 cu130；CUDA 驱动向后兼容。"
+            .to_string(),
+        format!(
+            "CUDA 13 要求 NVIDIA 驱动 ≥ {NVIDIA_DRIVER_MIN}；本机：{}",
+            match (&driver_version, driver_ok) {
+                (Some(v), true) => format!("{v}（满足）"),
+                (Some(v), false) => format!("{v}（低于要求，请先更新驱动）"),
+                (None, _) => "未检测到（nvidia-smi 不可用）".to_string(),
+            }
+        ),
+        "CPU 包与 GPU 包会写同一个 onnxruntime 目录，必须二选一；装好 GPU 版后\
+         不要再跑 `pip install -r engine/requirements.txt`（里面的 onnxruntime \
+         会覆盖 GPU 包），补装依赖请单独 pip install。"
+            .to_string(),
+        "IndexTTS 必须用 py310 venv 跑：系统 Python 的 torchaudio ≥2.9 会走 TorchCodec，\
+         缺 DLL 时每句合成失败（sources.py 已有同样注释）。不要把 venv 删掉让它回退系统 Python。"
+            .to_string(),
+        "Windows PowerShell 5.1 不支持 `&&`：安装命令请分两条执行（先 `pip uninstall` \
+         再 `pip install`）；cmd 或 PowerShell 7 可直接整条粘贴。"
+            .to_string(),
+        "引擎默认使用系统 Python（3.12）；自定义解释器用 MTTS_PYTHON，但不要指向 \
+         IndexTTS 的 py310 venv（torch 2.8+cu128 与 CUDA 13 会抢 cudnn64_9.dll）。"
+            .to_string(),
+        "是否已启用 CUDA EP 以 `python -m mtts_engine gpu-check` 或构建日志里的 \
+         `ORT=CUDAExecutionProvider` 为准；本卡片只负责版本与安装引导。"
+            .to_string(),
+    ];
+
+    GpuAccelGuide {
+        cuda_version: CUDA_TOOLKIT_VERSION.to_string(),
+        cudnn_version: CUDNN_VERSION.to_string(),
+        ort_gpu_version: ORT_GPU_VERSION.to_string(),
+        ort_gpu_spec: ORT_GPU_SPEC.to_string(),
+        torch_cu130_spec: TORCH_CUDA13_SPEC.to_string(),
+        driver_min: NVIDIA_DRIVER_MIN,
+        driver_version,
+        driver_ok,
+        has_nvidia,
+        links: GpuAccelLinks {
+            driver: NVIDIA_DRIVER_URL.to_string(),
+            cuda_toolkit: CUDA_TOOLKIT_URL.to_string(),
+            cuda_toolkit_direct: CUDA_TOOLKIT_DIRECT_URL.to_string(),
+            cudnn: CUDNN_URL.to_string(),
+            cudnn_direct: CUDNN_DIRECT_URL.to_string(),
+            onnxruntime_gpu: ORT_GPU_URL.to_string(),
+            torch_cu130: TORCH_CUDA13_INDEX.to_string(),
+        },
+        steps,
+        notes,
+    }
 }
 
 /// 单个环境的信息（供 UI 展示"谁在共用这个环境"）

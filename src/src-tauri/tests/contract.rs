@@ -59,7 +59,8 @@ fn engine_status_field_names_match_frontend() {
         size_mb: None, path: None, license: "MIT".into(),
         recommend_vram_gb: 6, detection: "x".into(),
         weights_installed: false, weights_path: None, weights_size_mb: None,
-        inference_weights_ready: false, weights_note: "权重未下载".into(),
+        inference_weights_ready: false, train_weight_ready: false,
+        weights_note: "权重未下载".into(),
         cpu_capable: true, cpu_note: "支持 CPU 推理".into(),
     };
     let k = keys(&serde_json::to_value(&e).unwrap());
@@ -67,7 +68,7 @@ fn engine_status_field_names_match_frontend() {
         "id", "installed", "code_installed", "running", "size_mb", "path", "license",
         "recommend_vram_gb",
         "weights_installed", "weights_path", "weights_size_mb",
-        "inference_weights_ready", "weights_note", "detection",
+        "inference_weights_ready", "train_weight_ready", "weights_note", "detection",
         // v4.2 新增：CPU 可用性标识（前端「引擎中心」据此显示「支持 CPU」徽标）
         "cpu_capable", "cpu_note",
     ] {

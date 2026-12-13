@@ -30,8 +30,12 @@ def find_asr_model(data_dir: str | Path | None) -> Path | None:
         d = Path(data_dir) / rel
         if not (d / "tokens.txt").is_file():
             continue
-        if (d / "model.int8.onnx").is_file() or (d / "model.onnx").is_file():
-            return d
+        # 过小文件不是模型（Git LFS 指针 / 下载中断）；ASR 图约 230MB，
+        # 1 MiB 下限不会误杀，但能避免选中坏文件后报难懂的加载错误。
+        for name in ("model.int8.onnx", "model.onnx"):
+            p = d / name
+            if p.is_file() and p.stat().st_size > 1 << 20:
+                return d
     return None
 
 

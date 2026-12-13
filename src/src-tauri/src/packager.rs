@@ -642,19 +642,25 @@ fn probe_model_dir(dir: &Path) -> ModelProbe {
         return p;
     };
     let mut names: Vec<String> = Vec::new();
+    let mut sizes: Vec<u64> = Vec::new();
     for e in entries.flatten() {
         let n = e.file_name().to_string_lossy().to_string();
         // 只统计一层 + dict 子目录存在性（模型目录是扁平结构）
         if e.path().is_dir() && n == "dict" {
             p.dict_dir = true;
         }
+        sizes.push(e.metadata().map(|m| m.len()).unwrap_or(0));
         names.push(n);
     }
     let lower: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
 
     for (i, l) in lower.iter().enumerate() {
         if l.ends_with(".onnx") {
-            p.onnx_files.push(names[i].clone());
+            // 过小的 .onnx 不是模型：Git LFS 指针（133 字节）/ 下载中断残片
+            // 不能计入「多个 .onnx」判定，也不该被打进包（与 assets/validate 同口径）。
+            if sizes.get(i).copied().unwrap_or(0) > 1024 * 1024 {
+                p.onnx_files.push(names[i].clone());
+            }
         }
         if l == "tokens.txt" {
             p.tokens = true;
@@ -707,6 +713,31 @@ fn probe_model_dir(dir: &Path) -> ModelProbe {
     p
 }
 
+/// 手机端（MultiTTS 1.8.3 / sherpa-onnx 1.12.10）不支持、且动态量化会产出的
+/// ONNX 算子。
+///
+/// 2026-12-12 真机崩溃实证：`quantize_dynamic` 把 Conv 换成 `ConvInteger`，
+/// 桌面 ORT 1.31 有这个 kernel（本地烟测全绿），手机端没有 ——
+/// `OfflineTts_newFromFile: Could not find an implementation for
+/// ConvInteger(10) node with name '/sdp/cond/Conv_quant'`，导入即闪退。
+///
+/// ONNX 是 protobuf，op_type 以明文字符串存放，直接扫字节即可（170 MB 约 0.1 s）。
+const UNSAFE_ONNX_OPS: &[&str] = &["ConvInteger"];
+
+fn onnx_unsafe_ops(path: &Path) -> Vec<&'static str> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    UNSAFE_ONNX_OPS
+        .iter()
+        .filter(|op| {
+            let needle = op.as_bytes();
+            bytes.len() >= needle.len() && bytes.windows(needle.len()).any(|w| w == needle)
+        })
+        .copied()
+        .collect()
+}
+
 /// 校验一个**离线包目录**（已解包的形态：config.yaml + 模型目录）。
 ///
 /// `package_dir` 下应有：`config.yaml`，以及若干模型目录（`voice/<code>/` 或 `<code>/`）。
@@ -719,7 +750,9 @@ pub fn validate_model_dir(dir: &Path) -> ValidationReport {
     let mut items: Vec<CheckItem> = Vec::new();
     let onnx = dir.join("model.onnx");
     match std::fs::metadata(&onnx) {
-        Ok(m) if m.len() > 1024 => items.push(CheckItem {
+        // 1 MiB 下限：1024 字节会把 Git LFS 指针（133 字节）以外的截断残片
+        // 也放进「存在」分支。VITS 图最小几十 MB，这个门不会误杀正常模型。
+        Ok(m) if m.len() > 1024 * 1024 => items.push(CheckItem {
             id: "model.onnx".into(),
             severity: Severity::Error,
             message: format!("model.onnx 存在（{:.1} MiB）", m.len() as f64 / 1048576.0),
@@ -728,7 +761,10 @@ pub fn validate_model_dir(dir: &Path) -> ValidationReport {
         Ok(m) => items.push(CheckItem {
             id: "model.onnx".into(),
             severity: Severity::Error,
-            message: format!("model.onnx 只有 {} 字节 —— 导出可能不完整，请重新转译", m.len()),
+            message: format!(
+                "model.onnx 只有 {} 字节 —— 疑似 Git LFS 指针或导出不完整，请重新转译/下载",
+                m.len()
+            ),
             passed: false,
         }),
         Err(_) => items.push(CheckItem {
@@ -752,6 +788,30 @@ pub fn validate_model_dir(dir: &Path) -> ValidationReport {
             message: "缺少 meta.json（仅提示，不影响打包）".into(),
             passed: false,
         }),
+    }
+    // 端侧算子兼容：只在主模型存在且够大时扫（LFS 指针没有扫描价值）。
+    if std::fs::metadata(&onnx).map(|m| m.len() > 1024 * 1024).unwrap_or(false) {
+        let bad = onnx_unsafe_ops(&onnx);
+        if bad.is_empty() {
+            items.push(CheckItem {
+                id: "model.ops".into(),
+                severity: Severity::Error,
+                message: "模型算子与手机端 sherpa-onnx 兼容".into(),
+                passed: true,
+            });
+        } else {
+            items.push(CheckItem {
+                id: "model.ops".into(),
+                severity: Severity::Error,
+                message: format!(
+                    "模型含手机端不支持的算子 {} —— MultiTTS 1.8.3（sherpa-onnx 1.12.10）\
+                     会在加载时抛 OfflineTts_newFromFile 并闪退；请用 fp32 交付\
+                     （构建 spec 里 quantize=false）",
+                    bad.join("、")
+                ),
+                passed: false,
+            });
+        }
     }
     items.push(CheckItem {
         id: "layout.note".into(),
@@ -1197,6 +1257,60 @@ pub enum PackEvent {
     },
 }
 
+/// 从模型目录向上找 build meta（`work_dir/model_meta-*.json`），读 `quality_ok`。
+///
+/// 标准布局：`work_dir/models/<code>` → `work_dir/model_meta-<code>.json`。
+/// 2026-12-12 Phase 0：UI 手动选目录时没有 `buildResult`，`req.quality_ok`
+/// 为 None；如果只信请求字段，用户重选目录即可绕过门禁。Rust 边界再从
+/// 磁盘 meta 兜一层：找到且为 false 就拒绝。
+fn quality_ok_from_build_meta(model_root: &std::path::Path, voice_code: &str) -> Option<bool> {
+    let expected = format!("model_meta-{voice_code}.json");
+    let mut dirs: Vec<std::path::PathBuf> = vec![model_root.to_path_buf()];
+    if let Some(p) = model_root.parent() {
+        dirs.push(p.to_path_buf());
+        if let Some(pp) = p.parent() {
+            dirs.push(pp.to_path_buf());
+        }
+    }
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name != expected {
+                continue;
+            }
+            let Ok(txt) = std::fs::read_to_string(&p) else { continue };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else { continue };
+            if let Some(q) = v.get("quality_ok").and_then(|x| x.as_bool()) {
+                return Some(q);
+            }
+        }
+    }
+    None
+}
+
+/// P1 复审：build meta JSON 不在目录链上时（手动指定模型目录的最常见形态），
+/// 从目录内 `model.onnx` 的 metadata `mtts_quality_ok` 兜底读取质量门禁结论。
+///
+/// 引擎侧在构建收尾把门禁结论固化进交付模型（`build._patch_quality_meta`），
+/// 与 `mtts_noise_scale` 等键同一机制。只有显式 `false` 才拒绝：旧底模
+/// （手工摆放/三方底模）没有该键，保持「未知不拦」的历史行为。
+fn quality_ok_from_onnx_meta(model_root: &std::path::Path) -> Option<bool> {
+    let onnx = model_root.join("model.onnx");
+    if !onnx.is_file() {
+        // 组包器接受的 onnx 可能不止 model.onnx（probe_model_dir 扫描）；
+        // 兜底只认主模型名，其余形态回退 build meta 路径。
+        return None;
+    }
+    let meta = onnx_metadata(&onnx);
+    match meta.get("mtts_quality_ok").map(|s| s.as_str()) {
+        Some("false") => Some(false),
+        Some("true") => Some(true),
+        _ => None,
+    }
+}
+
 /// 一次打包的输入
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct PackRequest {
@@ -1210,7 +1324,9 @@ pub struct PackRequest {
     pub model_dir: String,
     /// 头像文件（绝对路径，可选）
     pub avatar_path: Option<String>,
-    /// 采样率（跟随模型）。传 0 时从 model.onnx 的 metadata `sample_rate` 自动读取。
+    /// 采样率（跟随模型）。传 0 时从 model.onnx 的 metadata `sample_rate` 自动读取；
+    /// 若模型也没有该 metadata（第三方底模），**必须显式传值**，否则拒绝打包
+    /// （P2-4：旧实现静默回退 8000，会让 22.05k/24k/44.1k 模型慢 5.5 倍）。
     #[serde(default)]
     pub sample_rate: u32,
     /// 多说话人模型里的 sid。省略时从 ONNX metadata 自动推断（见 `resolve_speaker_id`）。
@@ -1219,6 +1335,11 @@ pub struct PackRequest {
     /// 旧版硬编码 "0" 会让手机端永远播底模第 0 号音色。
     #[serde(default)]
     pub speaker_id: Option<String>,
+    /// 构建质量门禁（build meta 的 `quality_ok`）。Some(false) 时拒绝打包 ——
+    /// 2026-12-12 Phase 0：旧实现 UI 组包完全不看裁定，用户看到「质量不达标」
+    /// 仍能导出 cos 0.9455 的包；CLI 会拦、UI 不拦是结构性漏洞。
+    #[serde(default)]
+    pub quality_ok: Option<bool>,
     /// 性别 0 女 / 1 男
     pub gender: u8,
     /// 描述（可选）
@@ -1338,10 +1459,14 @@ impl SynthParams {
 /// 解析本次打包应写入的实际参数：sample_rate、speaker_id、n_speakers、
 /// 模型导出时记录的 `mtts_speaker_id`（用于一致性校验），以及**按音色标定**
 /// 的交付态采样参数（`mtts_noise_scale` 等键；第三方底模缺省为 None）。
+///
+/// 采样率缺失时**不再静默回退 8000**（P2-4）：8000 只对 AISHELL3 老底模成立，
+/// 第三方 22.05k/24k/44.1k 模型按 8000 打包会让手机端以错误采样率播放
+/// （慢/快 5.5 倍，且听感严重失真）。必须由调用方显式传 sample_rate。
 fn resolve_speaker_params(
     req: &PackRequest,
     model_root: &std::path::Path,
-) -> (u32, String, Option<u32>, Option<String>, SynthParams) {
+) -> Result<(u32, String, Option<u32>, Option<String>, SynthParams), String> {
     let mut sample_rate = req.sample_rate;
     let mut n_speakers: Option<u32> = None;
     let mut recorded_sid: Option<String> = None;
@@ -1396,9 +1521,17 @@ fn resolve_speaker_params(
         }
     }
     if sample_rate == 0 {
-        sample_rate = 8000;
+        // P2-4：不再静默回退 8000。手机端 config.yaml 的 sampleRate 决定
+        // 播放器按什么速率解码；错误采样率会让 22.05k/24k/44.1k 模型慢 5.5×
+        // 或快若干倍。模型没写 metadata 时只能要求调用方显式给出。
+        return Err(
+            "无法确定模型采样率：model.onnx 缺 `sample_rate` metadata，且组包请求未显式传 \
+             sample_rate。第三方底模请在组包时传入实际采样率（如 22050 / 24000 / 44100）；\
+             静默按 8000 打包会让手机端以错误速率播放。"
+                .to_string(),
+        );
     }
-    (sample_rate, speaker_id, n_speakers, recorded_sid, synth_params)
+    Ok((sample_rate, speaker_id, n_speakers, recorded_sid, synth_params))
 }
 
 /// README.txt 内容 —— 手机端三步图文（文档 §5 Step 5 要求"自动附一份"）
@@ -1481,6 +1614,16 @@ fn collect_files(root: &Path) -> Result<Vec<(PathBuf, PathBuf, u64)>, String> {
                 if is_packaging_noise(&rel) {
                     continue;
                 }
+                // 过小的 .onnx（LFS 指针/截断残片）不打进包：手机端若扫描到
+                // 这份「模型」会直接加载失败。真正的主模型由 probe_model_dir
+                // 的 1 MiB 门保证存在。
+                if rel
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("onnx"))
+                    && meta.len() <= 1024 * 1024
+                {
+                    continue;
+                }
                 out.push((rel, p, meta.len()));
             }
         }
@@ -1542,6 +1685,19 @@ pub fn pack_offline_package(
     if req.voice_name.trim().is_empty() {
         return Err("音色名称不能为空".to_string());
     }
+    // 2026-12-12 Phase 0：质量门禁必须在 Rust 边界生效。UI 的 packReady 只是
+    // 第一道；这里拒绝 Some(false)，并回读磁盘 meta 兜底手动选目录的绕过。
+    // P1 复审：meta JSON 不在目录链上时，再从 ONNX metadata 的
+    // `mtts_quality_ok` 兜一层（引擎构建收尾固化，与标定参数同机制）。
+    let mut meta_quality = quality_ok_from_build_meta(&model_root, &req.voice_code);
+    if meta_quality.is_none() {
+        meta_quality = quality_ok_from_onnx_meta(&model_root);
+    }
+    if req.quality_ok == Some(false) || meta_quality == Some(false) {
+        return Err("构建质量门禁未通过（音色相似度 / 谱形 / 噪声底不达标）：\
+                    已拒绝打包。请重新转译、提高参考音频时长与质量，或显式确认后再导出。"
+            .to_string());
+    }
     let files = collect_files(&model_root)?;
     if files.is_empty() {
         return Err("模型目录是空的，没有可打包的文件".to_string());
@@ -1570,6 +1726,23 @@ pub fn pack_offline_package(
             probe.onnx_files.join("、")
         ));
     }
+    // 端侧算子兼容：动态量化（QOperator）会把 Conv 换成 ConvInteger，
+    // 桌面 ORT 有该 kernel、手机 sherpa-onnx 1.12.10 没有 —— 2026-12-12
+    // 真机实测导入即闪退：
+    //   OfflineTts_newFromFile: Could not find an implementation for
+    //   ConvInteger(10) node with name '/sdp/cond/Conv_quant'
+    // 本地 CPU 烟测能出声，所以必须在组包这一层拦住。
+    for name in &probe.onnx_files {
+        let bad = onnx_unsafe_ops(&model_root.join(name));
+        if !bad.is_empty() {
+            fatal_msgs.push(format!(
+                "{name} 含手机端不支持的算子 {} —— MultiTTS 1.8.3（sherpa-onnx 1.12.10）\
+                 会在加载时抛 OfflineTts_newFromFile 并闪退；请用 fp32 交付\
+                 （构建 spec 里 quantize=false）",
+                bad.join("、")
+            ));
+        }
+    }
     if !fatal_msgs.is_empty() {
         return Err(format!("模型目录未通过校验：{}", fatal_msgs.join("；")));
     }
@@ -1577,7 +1750,7 @@ pub fn pack_offline_package(
     // ── 阶段 2：生成 config.yaml ──
     send_stage("config", "正在生成 config.yaml…");
     let (sample_rate, speaker_id, n_speakers, recorded_sid, synth_params) =
-        resolve_speaker_params(req, &model_root);
+        resolve_speaker_params(req, &model_root)?;
     // 音色参数一致性：调用方显式传入的 speakerId 必须与模型导出时记录的
     // 实际训练行一致。不一致时宁可拒绝打包，也不产出“能导入但播放错误
     // 说话人”的包（本地试听正常、手机上音色完全不对，极难排查）。
@@ -1604,6 +1777,10 @@ pub fn pack_offline_package(
     sp.gender = req.gender;
     sp.sample_rate = sample_rate;
     sp.desc = req.desc.clone();
+    // pitch: 1.0（2026-12-12 对齐参考包字段集）：可用包样本（BDeTTS 105 条）
+    // 每个 Speaker 都带 `pitch: 1.0`，缺字段在端侧反序列化时落到引擎默认值
+    // —— 显式写出，不赌默认行为。
+    sp.pitch = Some(1.0);
     // 头像文件名 = <code>.<ext>，写进 config.yaml 的 avatar 字段
     // （用 `if let` 而非 `is_some() + unwrap()`：后者在 clippy 里是冗余且易错的写法）
     if let Some(ap) = &req.avatar_path {
@@ -2134,13 +2311,23 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut buf = b"\x0a\x0dir_model".to_vec(); // graph field，最小占位
-        entry(&mut buf, "sample_rate", "8000");
+        let mut buf = b"\x0a\x08ir_model".to_vec(); // graph field，最小占位
+        // ⚠️ 长度必须是 8（"ir_model" 的实际字节数）：旧值 0x0d 多吞 5 字节，
+        // 恰好对齐到第二条 metadata 把 sample_rate 漏掉 —— 旧代码靠 8000
+        // 静默回退掩盖了这个 fixture 错误（P2-4 回归时暴露）。
+        entry(&mut buf, "sample_rate", "22050");
         entry(&mut buf, "n_speakers", "175");
         entry(&mut buf, "mtts_speaker_id", "174");
         entry(&mut buf, "mtts_noise_scale", "0.8");
         entry(&mut buf, "mtts_noise_scale_w", "0.9");
         entry(&mut buf, "mtts_length_scale", "1.15");
+        // 尺寸门要求 >1 MiB：重复写合法的 metadata_props 条目把体积撑大，
+        // 比补零安全（补零会变成非法 protobuf 字段）。
+        let pad = "x".repeat(100);
+        for _ in 0..10_000 {
+            entry(&mut buf, "pad", &pad);
+        }
+        assert!(buf.len() > 1024 * 1024);
         std::fs::write(dir.join("model.onnx"), &buf).unwrap();
         let req = PackRequest {
             voice_name: "t".into(),
@@ -2150,11 +2337,14 @@ mod tests {
             avatar_path: None,
             sample_rate: 0,
             speaker_id: None,
+            quality_ok: None,
             gender: 0,
             desc: None,
             out_dir: dir.to_string_lossy().into_owned(),
         };
-        let (_sr, sid, n, rec, sp) = resolve_speaker_params(&req, &dir);
+        let (sr, sid, n, rec, sp) =
+            resolve_speaker_params(&req, &dir).expect("metadata 完整时应成功解析");
+        assert_eq!(sr, 22050, "sample_rate 必须来自 metadata（22050，不是 8000 兜底）");
         assert_eq!(sid, "174");
         assert_eq!(n, Some(175));
         assert_eq!(rec.as_deref(), Some("174"));
@@ -2176,6 +2366,60 @@ mod tests {
         assert_eq!(ns, 0.667);
         assert_eq!(nsw, 0.8);
         assert_eq!(ls, 1.0);
+    }
+
+    /// P2-4：模型缺 `sample_rate` metadata 时不得静默按 8000 打包。
+    ///
+    /// 8000 只对 AISHELL3 老底模成立；第三方 22.05k/24k/44.1k 模型按 8000
+    /// 打包会让手机端以错误速率播放（慢 5.5 倍）。必须要求调用方显式传值。
+    #[test]
+    fn missing_sample_rate_is_rejected() {
+        fn entry(buf: &mut Vec<u8>, key: &str, val: &str) {
+            let mut sub = Vec::new();
+            for (n, s) in [(1u32, key), (2u32, val)] {
+                sub.push((n << 3 | 2) as u8);
+                sub.push(s.len() as u8);
+                sub.extend_from_slice(s.as_bytes());
+            }
+            buf.push((14u32 << 3 | 2) as u8);
+            assert!(sub.len() < 128);
+            buf.push(sub.len() as u8);
+            buf.extend_from_slice(&sub);
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "mtts-test-nosr-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut buf = b"\x0a\x08ir_model".to_vec();
+        entry(&mut buf, "n_speakers", "1");
+        let pad = "x".repeat(100);
+        for _ in 0..10_000 {
+            entry(&mut buf, "pad", &pad);
+        }
+        assert!(buf.len() > 1024 * 1024);
+        std::fs::write(dir.join("model.onnx"), &buf).unwrap();
+        let mut req = PackRequest {
+            voice_name: "t".into(),
+            voice_code: "t".into(),
+            engine_code: "sherpa".into(),
+            model_dir: dir.to_string_lossy().into_owned(),
+            avatar_path: None,
+            sample_rate: 0,
+            speaker_id: None,
+            quality_ok: None,
+            gender: 0,
+            desc: None,
+            out_dir: dir.to_string_lossy().into_owned(),
+        };
+        let err = resolve_speaker_params(&req, &dir)
+            .expect_err("缺 sample_rate 必须报错，不能回退 8000");
+        assert!(err.contains("sample_rate"), "错误应点名 sample_rate：{err}");
+        // 显式传采样率时正常通过（第三方底模的唯一正确用法）。
+        req.sample_rate = 24000;
+        let (sr, ..) = resolve_speaker_params(&req, &dir).expect("显式 sample_rate 应通过");
+        assert_eq!(sr, 24000);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// 定位仓库根的 fixtures 目录。
@@ -2460,7 +2704,7 @@ mod tests {
         if let Some(code) = model {
             let md = base.join(code);
             std::fs::create_dir_all(&md).unwrap();
-            std::fs::write(md.join("model.onnx"), b"fake").unwrap();
+            std::fs::write(md.join("model.onnx"), vec![0u8; 2 * 1024 * 1024]).unwrap();
             std::fs::write(md.join("tokens.txt"), b"fake").unwrap();
         }
         base
@@ -2508,7 +2752,7 @@ mod tests {
         let base = std::env::temp_dir().join("mts-pkg-test-notokens");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("m")).unwrap();
-        std::fs::write(base.join("m").join("model.onnx"), b"x").unwrap();
+        std::fs::write(base.join("m").join("model.onnx"), vec![0u8; 2 * 1024 * 1024]).unwrap();
         let cfg = "sherpaonnx:\n- !!org.nobody.multitts.tts.speaker.Speaker\n  code: m\n  name: M\n  param: '{\"modelDir\":\"m\"}'\n";
         std::fs::write(base.join("config.yaml"), cfg).unwrap();
 
@@ -2850,13 +3094,131 @@ engineB:
         tauri::ipc::Channel::new(|_msg| Ok(()))
     }
 
+    /// 真实出包（2026-12-12 realvoice）：用真实组包器打包两阶段微调产物。
+    /// `#[ignore]` 手动跑：`cargo test pack_realvoice_e2e -- --ignored --nocapture`
+    /// 与 UI「导出离线语音包」走同一条 `pack_offline_package` 路径。
+    #[test]
+    #[ignore]
+    fn pack_realvoice_e2e() {
+        let model_dir = std::path::PathBuf::from(
+            r"C:\Users\LY\Desktop\MultiTTS-Studio\build\realvoice\models\realvoice",
+        );
+        if !model_dir.is_dir() {
+            panic!("模型目录不存在：{}", model_dir.display());
+        }
+        let out_dir = std::path::PathBuf::from(
+            r"C:\Users\LY\Desktop\MultiTTS-Studio\outputs",
+        );
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let req = PackRequest {
+            voice_name: "真实音色演示".into(),
+            voice_code: "realvoice".into(),
+            engine_code: "sherpa".into(),
+            model_dir: model_dir.to_string_lossy().into_owned(),
+            avatar_path: None,
+            sample_rate: 44100,
+            speaker_id: Some("256".into()),
+            quality_ok: Some(true),
+            gender: 0,
+            desc: Some("两阶段微调（真声优先 + 高质量语料）· demomusic 真实素材".into()),
+            out_dir: out_dir.to_string_lossy().into_owned(),
+        };
+        let zip = pack_offline_package(
+            &req,
+            &std::sync::atomic::AtomicBool::new(false),
+            &make_channel(),
+        )
+        .expect("真实出包应成功");
+        println!("PACKED: {}", zip);
+        assert!(std::path::Path::new(&zip).is_file());
+    }
+
+    /// 官方底模对照包（2026-12-13 跳段排查）：官方 melo 图 sid=1 直接组包，
+    /// 未微调、零改动。用户端决定性判别——若对照包听书同样跳段/吞字，
+    /// 则为 MultiTTS 对 melo 类包的长文本引擎缺陷（包侧无解，需 app 侧修
+    /// 或换底座路线）；若对照包正常，才是微调图的问题。`#[ignore]` 手动跑。
+    #[test]
+    #[ignore]
+    fn pack_official_base_e2e() {
+        let model_dir = std::path::PathBuf::from(
+            r"C:\Users\LY\Desktop\MultiTTS-Studio\build\official-base",
+        );
+        if !model_dir.is_dir() {
+            panic!("模型目录不存在：{}", model_dir.display());
+        }
+        let out_dir = std::path::PathBuf::from(
+            r"C:\Users\LY\Desktop\MultiTTS-Studio\outputs",
+        );
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let req = PackRequest {
+            voice_name: "官方底模女声-对照".into(),
+            voice_code: "officialbase".into(),
+            engine_code: "sherpa".into(),
+            model_dir: model_dir.to_string_lossy().into_owned(),
+            avatar_path: None,
+            sample_rate: 44100,
+            speaker_id: Some("1".into()),
+            quality_ok: Some(true),
+            gender: 0,
+            desc: Some("未微调官方底模 sid=1 · 跳段问题对照包".into()),
+            out_dir: out_dir.to_string_lossy().into_owned(),
+        };
+        let zip = pack_offline_package(
+            &req,
+            &std::sync::atomic::AtomicBool::new(false),
+            &make_channel(),
+        )
+        .expect("官方对照包应成功");
+        println!("PACKED: {}", zip);
+        assert!(std::path::Path::new(&zip).is_file());
+    }
+
+    /// int8 快载版（2026-12-12）：量化保护版模型（52MiB）单独成包 ——
+    /// fp32 162MB 在端侧 ORT 初始化慢（用户实测「试听卡一下 / 系统 TTS
+    /// 超时不生效」的头号嫌疑）。`#[ignore]` 手动跑，同 UI 组包路径。
+    #[test]
+    #[ignore]
+    fn pack_realvoice_fast_e2e() {
+        let model_dir = std::path::PathBuf::from(
+            r"C:\Users\LY\Desktop\MultiTTS-Studio\build\realvoice\models\realvoice-fast",
+        );
+        if !model_dir.is_dir() {
+            panic!("模型目录不存在：{}", model_dir.display());
+        }
+        let out_dir = std::path::PathBuf::from(
+            r"C:\Users\LY\Desktop\MultiTTS-Studio\outputs",
+        );
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let req = PackRequest {
+            voice_name: "真实音色演示-快载版".into(),
+            voice_code: "realvoice".into(),
+            engine_code: "sherpa".into(),
+            model_dir: model_dir.to_string_lossy().into_owned(),
+            avatar_path: None,
+            sample_rate: 44100,
+            speaker_id: Some("256".into()),
+            quality_ok: Some(true),
+            gender: 0,
+            desc: Some("int8 快载版 · 两阶段微调 · demomusic 真实素材".into()),
+            out_dir: out_dir.to_string_lossy().into_owned(),
+        };
+        let zip = pack_offline_package(
+            &req,
+            &std::sync::atomic::AtomicBool::new(false),
+            &make_channel(),
+        )
+        .expect("int8 快载出包应成功");
+        println!("PACKED: {}", zip);
+        assert!(std::path::Path::new(&zip).is_file());
+    }
+
     /// 造一个真实模型目录（含 onnx + tokens + lexicon + fst + dict，模拟 VITS 产物）
     fn make_model_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("mts-model-{tag}")).join("xiaoming");
         let _ = std::fs::remove_dir_all(d.parent().unwrap());
         std::fs::create_dir_all(&d).unwrap();
         // 稍大内容，验证分块读取链路
-        std::fs::write(d.join("model.onnx"), vec![0u8; 200 * 1024]).unwrap();
+        std::fs::write(d.join("model.onnx"), vec![0u8; 2 * 1024 * 1024]).unwrap();
         std::fs::write(d.join("tokens.txt"), b"<blank> 0\na 1\n").unwrap();
         std::fs::write(d.join("lexicon.txt"), "你好 ni3 hao3\n").unwrap();
         std::fs::write(d.join("number.fst"), b"fst").unwrap();
@@ -2880,6 +3242,7 @@ engineB:
             avatar_path: None,
             sample_rate: 44100,
             speaker_id: None,
+            quality_ok: None,
             gender: 1,
             desc: Some("test voice".into()),
             out_dir: out_dir.to_string_lossy().to_string(),
@@ -2937,6 +3300,7 @@ engineB:
             avatar_path: Some(avatar.to_string_lossy().to_string()),
             sample_rate: 44100,
             speaker_id: None,
+            quality_ok: None,
             gender: 0,
             desc: None,
             out_dir: out_dir.to_string_lossy().to_string(),
@@ -2988,7 +3352,7 @@ engineB:
         let d = std::env::temp_dir().join("mts-model-bad").join("bad");
         let _ = std::fs::remove_dir_all(d.parent().unwrap());
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("model.onnx"), b"x").unwrap(); // 只 onnx，无 tokens
+        std::fs::write(d.join("model.onnx"), vec![0u8; 2 * 1024 * 1024]).unwrap(); // 只 onnx，无 tokens
 
         let req = PackRequest {
             voice_name: "bad".into(),
@@ -2998,6 +3362,7 @@ engineB:
             avatar_path: None,
             sample_rate: 44100,
             speaker_id: None,
+            quality_ok: None,
             gender: 0,
             desc: None,
             out_dir: std::env::temp_dir().join("mts-pack-bad-out").to_string_lossy().to_string(),
@@ -3024,6 +3389,7 @@ engineB:
             avatar_path: None,
             sample_rate: 44100,
             speaker_id: None,
+            quality_ok: None,
             gender: 0,
             desc: None,
             out_dir: out_dir.to_string_lossy().to_string(),
@@ -3084,6 +3450,7 @@ engineB:
             avatar_path: None,
             sample_rate: 44100,
             speaker_id: None,
+            quality_ok: None,
             gender: 0,
             desc: None,
             out_dir: out_dir.to_string_lossy().to_string(),
@@ -3152,6 +3519,7 @@ engineB:
             avatar_path: None,
             sample_rate: 0, // 强制走 ONNX metadata 自动读取
             speaker_id: Some(speaker_id.clone()),
+            quality_ok: None,
             gender: 0,
             desc: Some("由参考音频经声纹适配生成的专属离线音色".into()),
             out_dir: out_dir.clone(),
@@ -3236,7 +3604,8 @@ engineB:
         let d = std::env::temp_dir().join("mts-model-warning").join("m");
         let _ = std::fs::remove_dir_all(d.parent().unwrap());
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("model.onnx"), vec![0u8; 2048]).unwrap();
+        // 必须大于 1 MiB 的模型尺寸门（Git LFS 指针/截断残片会被判 Error）
+        std::fs::write(d.join("model.onnx"), vec![0u8; 2 * 1024 * 1024]).unwrap();
         let r = validate_model_dir(&d);
         assert!(r.ok, "只有 Warning 时 ok 应为 true：{:?}", r.items);
         assert!(r.items.iter().any(|i| i.id == "meta.json"
@@ -3245,10 +3614,70 @@ engineB:
         let _ = std::fs::remove_dir_all(d.parent().unwrap());
     }
 
+    /// 133 字节的 Git LFS 指针不能被当成有效模型（2026-12-12 实测数据目录里
+    /// 就有这样一个 `model.int8.onnx`，旧实现只看「文件存在」会误判就绪）。
+    #[test]
+    fn model_dir_rejects_lfs_pointer() {
+        let d = std::env::temp_dir().join("mts-model-lfs").join("m");
+        let _ = std::fs::remove_dir_all(d.parent().unwrap());
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("model.onnx"), vec![0u8; 133]).unwrap();
+        let r = validate_model_dir(&d);
+        assert!(!r.ok, "LFS 指针不应通过校验：{:?}", r.items);
+        assert!(r.items.iter().any(|i| i.id == "model.onnx"
+            && !i.passed
+            && i.message.contains("LFS")));
+        let _ = std::fs::remove_dir_all(d.parent().unwrap());
+    }
+
+    /// 打包链路：过小的 .onnx 既不能计入「多个模型」，也不能被打进包。
+    #[test]
+    fn packer_ignores_small_onnx_sidecar() {
+        let d = std::env::temp_dir().join("mts-model-sidecar").join("m");
+        let _ = std::fs::remove_dir_all(d.parent().unwrap());
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("model.onnx"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(d.join("model.int8.onnx"), vec![0u8; 133]).unwrap();
+        std::fs::write(d.join("tokens.txt"), b"a\n").unwrap();
+
+        let p = probe_model_dir(&d);
+        assert_eq!(p.onnx_files, vec!["model.onnx".to_string()],
+                   "133 字节指针不应计入模型数：{:?}", p.onnx_files);
+
+        let files = collect_files(&d).unwrap();
+        assert!(
+            files.iter().all(|(rel, _, _)| rel
+                .file_name()
+                .and_then(|s| s.to_str())
+                != Some("model.int8.onnx")),
+            "LFS 指针不应被打进包：{:?}",
+            files
+        );
+        assert!(files.iter().any(|(rel, _, _)| rel
+            .file_name()
+            .and_then(|s| s.to_str())
+            == Some("model.onnx")));
+        let _ = std::fs::remove_dir_all(d.parent().unwrap());
+    }
+
+    /// ConvInteger 是动态量化的产物，手机 sherpa-onnx 1.12.10 无该 kernel
+    /// （真机 `OfflineTts_newFromFile` 闪退）；组包前必须能识别出来。
+    #[test]
+    fn onnx_unsafe_ops_flags_conv_integer() {
+        let d = std::env::temp_dir().join("mts-unsafe-ops").join("m.onnx");
+        let _ = std::fs::remove_dir_all(d.parent().unwrap());
+        std::fs::create_dir_all(d.parent().unwrap()).unwrap();
+        // ONNX 是 protobuf，op_type 以明文字符串存放
+        std::fs::write(&d, b"\x0a\x03abcConvInteger\x12\x00").unwrap();
+        assert_eq!(onnx_unsafe_ops(&d), vec!["ConvInteger"]);
+        std::fs::write(&d, vec![0u8; 4096]).unwrap();
+        assert!(onnx_unsafe_ops(&d).is_empty(), "干净模型不应误报");
+        let _ = std::fs::remove_dir_all(d.parent().unwrap());
+    }
+
     /// 组包入口必须拒绝空/非法引擎代号，而不是产出坏 YAML。
     #[test]
-    fn pack_rejects_invalid_engine_code() {
-        let model_dir = make_model_dir("bad-engine");
+    fn pack_rejects_invalid_engine_code() {        let model_dir = make_model_dir("bad-engine");
         let req = PackRequest {
             voice_name: "bad".into(),
             voice_code: "bad".into(),
@@ -3257,6 +3686,7 @@ engineB:
             avatar_path: None,
             sample_rate: 0,
             speaker_id: None,
+            quality_ok: None,
             gender: 0,
             desc: None,
             out_dir: std::env::temp_dir().join("mts-pack-bad-engine").to_string_lossy().to_string(),
@@ -3270,11 +3700,126 @@ engineB:
         assert!(err.contains("引擎代号"), "错误应说明引擎代号：{err}");
     }
 
+    /// Phase 0：build meta 的 quality_ok=false 必须在 Rust 边界拒绝打包，
+    /// 不能只靠前端提示（旧实现 UI 完全不校验裁定）。
+    #[test]
+    fn pack_rejects_quality_ok_false() {
+        let model_dir = make_model_dir("quality-gate");
+        let req = PackRequest {
+            voice_name: "bad-quality".into(),
+            voice_code: "badquality".into(),
+            engine_code: "sherpa".into(),
+            model_dir: model_dir.to_string_lossy().to_string(),
+            avatar_path: None,
+            sample_rate: 0,
+            speaker_id: None,
+            quality_ok: Some(false),
+            gender: 0,
+            desc: None,
+            out_dir: std::env::temp_dir()
+                .join("mts-pack-quality-gate")
+                .to_string_lossy()
+                .to_string(),
+        };
+        let err = pack_offline_package(
+            &req,
+            &std::sync::atomic::AtomicBool::new(false),
+            &make_channel(),
+        )
+        .expect_err("quality_ok=false 必须被拒绝");
+        assert!(err.contains("质量门禁"), "错误应说明质量门禁：{err}");
+    }
+
+    /// P1 复审：build meta JSON 不在目录链上（手动选目录）时，从 ONNX
+    /// metadata `mtts_quality_ok` 兜底拦截 —— 门禁不再可通过换目录绕过。
+    #[test]
+    fn pack_rejects_quality_ok_false_from_onnx_meta() {
+        // 构造带 mtts_quality_ok=false 的最小 ONNX（与
+        // synth_params_read_from_onnx_metadata 同一套 protobuf 布局）
+        fn entry(buf: &mut Vec<u8>, key: &str, val: &str) {
+            let mut sub = Vec::new();
+            for (n, s) in [(1u32, key), (2u32, val)] {
+                sub.push((n << 3 | 2) as u8);
+                sub.push(s.len() as u8);
+                sub.extend_from_slice(s.as_bytes());
+            }
+            buf.push((14u32 << 3 | 2) as u8);
+            assert!(sub.len() < 128);
+            buf.push(sub.len() as u8);
+            buf.extend_from_slice(&sub);
+        }
+        let model_dir = make_model_dir("quality-onnx");
+        let mut buf = b"\x0a\x08ir_model".to_vec();
+        entry(&mut buf, "sample_rate", "22050");
+        entry(&mut buf, "mtts_quality_ok", "false");
+        let pad = "x".repeat(100);
+        for _ in 0..10_000 {
+            entry(&mut buf, "pad", &pad);
+        }
+        std::fs::write(model_dir.join("model.onnx"), &buf).unwrap();
+
+        let req = PackRequest {
+            voice_name: "bad-quality-onnx".into(),
+            voice_code: "badqualityonnx".into(),
+            engine_code: "sherpa".into(),
+            model_dir: model_dir.to_string_lossy().to_string(),
+            avatar_path: None,
+            sample_rate: 22050,
+            speaker_id: Some("0".into()),
+            quality_ok: None,
+            gender: 0,
+            desc: None,
+            out_dir: std::env::temp_dir()
+                .join("mts-pack-quality-onnx")
+                .to_string_lossy()
+                .to_string(),
+        };
+        let err = pack_offline_package(
+            &req,
+            &std::sync::atomic::AtomicBool::new(false),
+            &make_channel(),
+        )
+        .expect_err("ONNX metadata quality_ok=false 必须被拒绝");
+        assert!(err.contains("质量门禁"), "错误应说明质量门禁：{err}");
+    }
+
+    /// Phase 0：请求里没带 quality_ok（手动选目录）时，Rust 仍要从磁盘
+    /// build meta 读到 false 并拒绝，堵住「重选目录绕过门禁」。
+    #[test]
+    fn pack_rejects_quality_ok_false_from_meta() {
+        let model_dir = make_model_dir("quality-meta");
+        let meta = model_dir.parent().unwrap().join("model_meta-badqualitymeta.json");
+        std::fs::write(&meta, r#"{"quality_ok": false, "verdict": "x"}"#).unwrap();
+        let req = PackRequest {
+            voice_name: "bad-quality-meta".into(),
+            voice_code: "badqualitymeta".into(),
+            engine_code: "sherpa".into(),
+            model_dir: model_dir.to_string_lossy().to_string(),
+            avatar_path: None,
+            sample_rate: 0,
+            speaker_id: None,
+            quality_ok: None,
+            gender: 0,
+            desc: None,
+            out_dir: std::env::temp_dir()
+                .join("mts-pack-quality-meta")
+                .to_string_lossy()
+                .to_string(),
+        };
+        let err = pack_offline_package(
+            &req,
+            &std::sync::atomic::AtomicBool::new(false),
+            &make_channel(),
+        )
+        .expect_err("磁盘 meta quality_ok=false 必须被拒绝");
+        assert!(err.contains("质量门禁"), "错误应说明质量门禁：{err}");
+    }
+
     /// 多 ONNX 目录必须拒绝，避免手机端加载到旧模型。
     #[test]
     fn pack_rejects_multiple_onnx() {
         let model_dir = make_model_dir("multi-onnx");
-        std::fs::write(model_dir.join("old.onnx"), b"old").unwrap();
+        std::fs::write(model_dir.join("old.onnx"), vec![0u8; 2 * 1024 * 1024]).unwrap();
         let req = PackRequest {
             voice_name: "multi".into(),
             voice_code: "multi".into(),
@@ -3283,6 +3828,7 @@ engineB:
             avatar_path: None,
             sample_rate: 0,
             speaker_id: None,
+            quality_ok: None,
             gender: 0,
             desc: None,
             out_dir: std::env::temp_dir().join("mts-pack-multi-onnx").to_string_lossy().to_string(),

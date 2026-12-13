@@ -1,6 +1,7 @@
 """命令行入口：JSONL 进度协议，供 Tauri 子进程调用，也可独立使用。
 
     python -m mtts_engine probe  --data-dir <dir>
+    python -m mtts_engine gpu-check [--json]
     python -m mtts_engine sources --spec '<json>'
     python -m mtts_engine build  --spec '<json>' | --spec-file <path>
     python -m mtts_engine synth  --spec '<json>'
@@ -84,24 +85,73 @@ def cmd_probe(args) -> None:
         info["ffmpeg"] = find_ffmpeg()
     except Exception as e:
         info["ffmpeg"] = f"MISSING: {e}"
+    # ORT 执行提供器（2026-12-12：CUDA 目标升到 13）。旧实现只报「有没有 GPU
+    # EP」，用户看到 available 却仍在跑 CPU 时无从下手。这里把版本、驱动、
+    # DLL、torch 主版本与下载链接一并上报，诊断口径与 `gpu-check` 完全同源。
     try:
-        from .build import _find_base_model, _train_weight
+        from . import gpu as _gpu
+        _d = _gpu.diagnose(probe_ep=False)
+        _prov = _d["onnxruntime"]["providers"]
+        info["ort"] = {
+            "version": _d["onnxruntime"]["version"],
+            "providers": _prov,
+            "gpu": any(p in _prov for p in (
+                "CUDAExecutionProvider", "DmlExecutionProvider",
+                "CoreMLExecutionProvider")),
+            "cuda_required": _d["cuda_required"],
+            "cudnn_required": _d["cudnn_required"],
+            "packages": _d["packages"],
+            "provider_dll": _d["provider_dll"],
+            "driver": _d["driver"],
+            "torch": _d["torch"],
+            "dlls": {"found": _d["dlls"]["found"],
+                     "missing": _d["dlls"]["missing"],
+                     "suspect": _d["dlls"].get("suspect") or {}},
+            "issues": _d["issues"],
+            "links": _d["links"],
+            "install": _d["install"],
+        }
+    except Exception as e:  # noqa: BLE001
+        info["ort"] = {"error": f"{type(e).__name__}: {e}", "gpu": False}
+    try:
+        from .build import _find_base_model, _train_weight_file
         d, p = _find_base_model({"data_dir": args.data_dir, "base_model_dir": args.base_model_dir})
         import onnxruntime as ort
-        s = ort.InferenceSession(str(p), providers=["CPUExecutionProvider"])
+        from .vits import _pick_providers
+        _provs, _ = _pick_providers("auto")
+        s = ort.InferenceSession(str(p), providers=_provs)
         # 顺带报告微调所需训练权重是否就位（finetune 路线的前置；缺则只能走
-        # adapt/match）。G_*.pth 通配：兼容 16kHz 备选底模（zh-ll 等）的命名。
-        g_pth = _train_weight(d)
+        # adapt/match）。vendor 系 G_*.pth / melo 系 checkpoint.pth 统一发现。
+        g_pth = _train_weight_file(d, args.data_dir)
         info["base_model"] = {
             "dir": str(d), "onnx": p.name,
             "train_weight": g_pth is not None,
             "train_weight_file": g_pth.name if g_pth else None,
             "train_weight_mb": round(g_pth.stat().st_size / 2**20, 1) if g_pth else 0.0,
             "meta": dict(s.get_modelmeta().custom_metadata_map),
+            # 实际启用的 EP（available ≠ usable：CUDA/cuDNN 不匹配会回退 CPU）
+            "ort_providers": s.get_providers(),
         }
+        if "ort" in info and isinstance(info["ort"], dict):
+            info["ort"]["active"] = (s.get_providers() or ["CPUExecutionProvider"])[0]
+            info["ort"]["gpu"] = info["ort"]["active"] != "CPUExecutionProvider"
     except Exception as e:  # noqa: BLE001
         info["base_model"] = {"ok": False, "error": str(e)}
     done(probe=info)
+
+
+def cmd_gpu_check(args) -> None:
+    """GPU 推理链路诊断：版本、驱动、DLL、torch 主版本 + 下载链接。
+
+    默认输出人读报告；`--json` 输出与 probe 同源的 JSONL（供前端/脚本消费）。
+    会真实创建一个 1 节点 CUDA 会话，确认「CUDA EP 能不能用」而不是「包里有」。
+    """
+    from . import gpu
+    d = gpu.diagnose(probe_ep=True)
+    if getattr(args, "json", False):
+        done(gpu=d)
+        return
+    print(gpu.format_report(d))
 
 
 def cmd_sources(args) -> None:
@@ -122,12 +172,13 @@ def cmd_synth(args) -> None:
     from .audio_io import save_wav
     from .vits import TextFrontend, VitsModel
     spec = _parse_spec(args)
-    model = VitsModel(spec["model"])
+    model = VitsModel(spec["model"], provider=spec.get("provider", "auto"))
     base = Path(spec["model"]).parent
     frontend = TextFrontend(
         spec.get("model_dir") or base,
         punctuation=model.meta.get("punctuation"),
         add_blank=model.add_blank,
+        model_meta=model.meta,
     )
     # encode 同时产出音素与声调序列（melo 系 7 输入底模需要 tones；
     # theresa/aishell3 系 tones=None，行为与旧前端一致）
@@ -177,12 +228,16 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="mtts_engine", parents=[common])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("probe", parents=[common])
+    p = sub.add_parser("gpu-check", parents=[common])
+    p.add_argument("--json", action="store_true",
+                   help="输出 JSONL（默认人读报告）；含 CUDA EP 真实初始化结果")
     p = sub.add_parser("sources", parents=[common]); p.add_argument("--spec", default="{}"); p.add_argument("--spec-file")
     p = sub.add_parser("build", parents=[common]); p.add_argument("--spec", default="{}"); p.add_argument("--spec-file")
     p = sub.add_parser("synth", parents=[common]); p.add_argument("--spec", default="{}"); p.add_argument("--spec-file")
     args = ap.parse_args(argv)
     try:
-        {"probe": cmd_probe, "sources": cmd_sources, "build": cmd_build, "synth": cmd_synth}[args.cmd](args)
+        {"probe": cmd_probe, "gpu-check": cmd_gpu_check, "sources": cmd_sources,
+         "build": cmd_build, "synth": cmd_synth}[args.cmd](args)
         return 0
     except Exception as e:  # noqa: BLE001
         fail(f"{type(e).__name__}: {e}", traceback=traceback.format_exc(limit=6))

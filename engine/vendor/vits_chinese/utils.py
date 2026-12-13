@@ -17,7 +17,10 @@ logger = logging
 
 def load_checkpoint(checkpoint_path, model, optimizer=None):
   assert os.path.isfile(checkpoint_path)
-  checkpoint_dict = torch.load(checkpoint_path, map_location='cpu')
+  # torch>=2.6 的 torch.load 默认 weights_only=True，checkpoint 里的 optimizer
+  # 状态等非纯张量对象会触发 UnpicklingError。这是本地训练产物（可信来源），
+  # 显式关掉 weights_only 与项目内其他加载点（finetune.py / melo_finetune.py）同口径。
+  checkpoint_dict = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
   iteration = checkpoint_dict['iteration']
   learning_rate = checkpoint_dict['learning_rate']
   if optimizer is not None:

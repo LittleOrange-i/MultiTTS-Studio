@@ -71,8 +71,9 @@ export interface PlatformMeta {
    * 旧「离线语音包」向导用**单段参考音频直接出包**（声纹适配路线），
    * 实测音色质量完全不达标（音区/相似度都不在可用范围，见 2026-11-06 记忆文档第五轮）。
    * 离线包的**唯一**制作路线改为：三大模型克隆音色 → 合成语料 → VITS 微调转译 → 打包。
-   * 但 `offline` 这个引擎**本身仍是资产**：它是转译所需的 AISHELL3 VITS 底模
-   * （引擎中心继续提供权重下载），故保留在 PLATFORMS 里、只摘掉创作入口。
+   * 但 `offline` 这个引擎**本身仍是资产**：它是转译所需的 VITS 底模
+   * （当前为 MeloTTS 中文 44.1kHz 单音色导出版，引擎中心继续提供权重
+   * 下载），故保留在 PLATFORMS 里、只摘掉创作入口。
    */
   creation?: boolean;
   /** 建议显存（GB）：性能建议值，**非准入门槛**——低于该值仍可运行，只是较慢 */
@@ -95,7 +96,7 @@ export const PLATFORMS: PlatformMeta[] = [
   {
     id: "offline",
     name: "离线包底模（VITS）",
-    tagline: "三大模型转译离线包所需的 AISHELL3 VITS 底模 · 在引擎中心下载",
+    tagline: "离线包转译底模（MeloTTS 中文 44.1kHz）· 在引擎中心下载",
     // 不再是创作平台：仅作为引擎中心的底模资产出现
     creation: false,
     recommendVram: 6,

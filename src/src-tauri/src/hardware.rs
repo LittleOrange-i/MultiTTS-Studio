@@ -151,21 +151,60 @@ fn output_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::proce
     rx.recv_timeout(timeout).ok().and_then(|r| r.ok())
 }
 
+/// `nvidia-smi` 的候选路径（PATH → System32 → NVSMI 安装目录）。
+///
+/// 抽成公共函数：GPU 显存检测与「CUDA 13 驱动版本」查询必须走同一组候选，
+/// 否则会出现「设备信息页认得出 N 卡、GPU 加速页却说没驱动」的矛盾。
+fn nvidia_smi_candidates() -> Vec<PathBuf> {
+    let mut v = vec![PathBuf::from("nvidia-smi")];
+    if cfg!(windows) {
+        if let Ok(sysroot) = std::env::var("SystemRoot") {
+            v.push(PathBuf::from(format!(r"{sysroot}\System32\nvidia-smi.exe")));
+        }
+        v.push(PathBuf::from(
+            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe",
+        ));
+    }
+    v
+}
+
+/// NVIDIA 驱动版本（如 "616.92"）；无 N 卡 / nvidia-smi 不可用时 None。
+///
+/// 用于 GPU 加速引导：CUDA 13 要求驱动 **>= 580**，设置页需要如实显示
+/// 「本机驱动够不够」，而不是让用户自己去看 nvidia-smi。
+pub fn nvidia_driver_version() -> Option<String> {
+    for exe in nvidia_smi_candidates() {
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--query-gpu=driver_version",
+            "--format=csv,noheader,nounits",
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let Some(out) = output_with_timeout(cmd, Duration::from_secs(5)) else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        if let Some(v) = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+        {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
 /// L1：`nvidia-smi` —— NVIDIA 专用，可拿到显存总量与实时占用。
 fn detect_gpus_nvidia_smi() -> Vec<GpuInfo> {
     // Windows 下 nvidia-smi 常不在 PATH（默认位于 System32 或 NVSMI 目录），逐一尝试
-    let candidates: Vec<PathBuf> = {
-        let mut v = vec![PathBuf::from("nvidia-smi")];
-        if cfg!(windows) {
-            if let Ok(sysroot) = std::env::var("SystemRoot") {
-                v.push(PathBuf::from(format!(r"{sysroot}\System32\nvidia-smi.exe")));
-            }
-            v.push(PathBuf::from(
-                r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe",
-            ));
-        }
-        v
-    };
+    let candidates = nvidia_smi_candidates();
 
     for exe in candidates {
         let mut cmd = Command::new(&exe);

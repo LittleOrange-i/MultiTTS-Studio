@@ -95,7 +95,7 @@ def main() -> int:
     print(f"使用模型：{onnx_path.name}")
     m = VitsModel(onnx_path)
     fe = TextFrontend(base, punctuation=m.meta.get("punctuation"),
-                      add_blank=m.add_blank)
+                      add_blank=m.add_blank, model_meta=m.meta)
     print(f"底模：{m.n_speakers} 说话人 / {m.sample_rate} Hz / add_blank={m.add_blank}")
 
     # ── 1. 参考音频音高 ──

@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 
@@ -20,6 +21,7 @@ import onnx
 import onnxruntime as ort
 from onnx import TensorProto, helper, numpy_helper
 
+from . import gpu
 from .util import log
 
 EMB_NAME_HINT = "emb_g.weight"
@@ -177,6 +179,7 @@ class TextFrontend:
         punctuation: str | None = None,
         add_blank: bool = False,
         jieba: bool | None = None,
+        model_meta: dict | None = None,
     ):
         d = Path(model_dir)
         self.tokens = read_tokens(d / "tokens.txt")
@@ -204,13 +207,48 @@ class TextFrontend:
         self.lexicon_tones = ({w: tn for w, tn in lex_tones.items()
                                if w in self.lexicon}
                               if lex_tones is not None else None)
-        # jieba 分词开关：底模目录带 dict/（cppjieba 词典）即 sherpa 的分词路径
-        #（theresa 系 metadata 也标 jieba=1）。显式传参可覆盖该文件级探测。
+        # jieba 分词开关（P2-7）：解析顺序 = 显式参数 → ONNX metadata →
+        # 目录 dict/ 探测。metadata 是手机端 sherpa 的权威开关：`jieba=1`
+        # 时端侧走 JiebaLexicon，Python 前端必须同路径分词。旧实现只看
+        # `dict/` 是否存在，目录缺失时**静默**退化为逐字 —— 多音字与词边界
+        # 和手机分叉，且日志里没有任何提示。
+        # 调用方有 VitsModel 时应传 model_meta（build/synth/quantize 均已传），
+        # 这里不再自行加载 ONNX：前端构造频繁，170MB 解析会拖慢训练且占内存。
+        meta = dict(model_meta or {})
+        _meta_jieba: bool | None = None
+        _raw_jieba = meta.get("jieba")
+        if _raw_jieba is not None:
+            _s = str(_raw_jieba).strip().lower()
+            if _s in ("1", "true", "yes", "on"):
+                _meta_jieba = True
+            elif _s in ("0", "false", "no", "off"):
+                _meta_jieba = False
+        has_dict = (d / "dict").is_dir()
         if jieba is None:
-            jieba = (d / "dict").is_dir()
+            if _meta_jieba is not None:
+                jieba = _meta_jieba
+                self.jieba_source = "metadata"
+            else:
+                jieba = has_dict
+                self.jieba_source = "dict-dir"
+        else:
+            self.jieba_source = "explicit"
+        self.jieba_dict_missing = bool(jieba and not has_dict)
         self._jieba_dict_dir = d / "dict" if jieba else None
         self.use_jieba = bool(jieba)
         self._jieba = None
+        if self.jieba_dict_missing:
+            log("warn", "底模 metadata 标 jieba=1，但目录缺 dict/（jieba.dict.utf8）："
+                        "手机端 JiebaLexicon 无法加载该词典；前端只能用 jieba 默认词典"
+                        "（未装 jieba 包则退化为逐字），多音字/词边界与手机端不一致。"
+                        "请补齐底模 dict/ 后再构建")
+        elif (_meta_jieba is None and not has_dict
+              and "sil" not in self.tokens):
+            # 没有 metadata 可查、目录又没有 dict/，且是 plain（词表分词）模型：
+            # 无法确认手机端是否走 JiebaLexicon，不能静默按逐字处理。
+            log("warn", "底模既无 jieba metadata 也无 dict/：无法确认手机端分词路径，"
+                        "前端按逐字处理；多音字/词边界可能与手机分叉。"
+                        "请使用带 metadata 的完整底模目录")
         if self.use_jieba:
             try:
                 import jieba as _jieba_mod
@@ -478,20 +516,46 @@ class TextFrontend:
         return ids
 
 
+def _pick_providers(prefer: str = "auto") -> tuple[list, str]:
+    """ONNX Runtime 执行提供器：有 GPU 就优先 GPU，缺包/缺驱动时回退 CPU。
+
+    2026-12-12：CUDA 目标版本升到 **13**（onnxruntime-gpu 1.27+ 的 PyPI 默认
+    构建就是 CUDA 13.0 + cuDNN 9.x）。版本、下载链接、DLL 预加载与诊断统一
+    收敛到 `mtts_engine/gpu.py`，这里只保留旧调用点需要的薄封装。
+    """
+    return gpu.pick_providers(prefer)
+
+
 class VitsModel:
     """持有原始 ONNX + 一个「说话人表可替换」的推理会话。"""
 
-    def __init__(self, onnx_path: str | Path, threads: int = 4):
+    def __init__(self, onnx_path: str | Path, threads: int = 4,
+                 provider: str = "auto"):
         self.path = Path(onnx_path)
         if not self.path.is_file():
             raise FileNotFoundError(f"VITS ONNX 不存在：{self.path}")
+        # 133 字节的 Git LFS 指针 / 下载中断的文件也是「存在」，但 onnx.load
+        # 只会报一句难懂的 "Wire format was corrupt"。VITS 图最小也有几十 MB，
+        # 低于 1 MiB 一律按坏文件处理，直接说清原因。
+        _size = self.path.stat().st_size
+        if _size < 1 << 20:
+            raise RuntimeError(
+                f"VITS ONNX 只有 {_size} 字节（疑似 Git LFS 指针或下载中断）："
+                f"{self.path}。请重新下载完整权重。")
+        # CUDA 13 运行时 DLL 预加载（只做一次）：把 torch/lib 或 pip 的
+        # nvidia-*-cu13 目录加进搜索路径，否则 CUDA EP 会因缺 cudart/cudnn 回退。
+        _pre = gpu.preload_dlls()
+        for _note in _pre.get("notes") or []:
+            log("info", f"ORT GPU 预加载：{_note}")
+        self.providers, self.provider = _pick_providers(provider)
         so = ort.SessionOptions()
         so.inter_op_num_threads = 1
         so.intra_op_num_threads = max(1, int(threads))
         so.log_severity_level = 3
         self.ort_opts = so
         # 只用一个临时会话读 metadata；读完立即释放，避免常驻两个 ORT 会话
-        # （每个会话都会持有完整模型权重，内存接近翻倍）。
+        # （每个会话都会持有完整模型权重，内存接近翻倍）。metadata 与设备无关，
+        # 固定用 CPU：否则 GPU 上会先把整份权重加载一遍再丢弃，白占显存。
         probe_session = ort.InferenceSession(str(self.path), sess_options=so,
                                              providers=["CPUExecutionProvider"])
         self.meta = dict(probe_session.get_modelmeta().custom_metadata_map)
@@ -554,7 +618,19 @@ class VitsModel:
                                                               [None, self.gin]))
         self.dyn_blob = model.SerializeToString()
         self.session = ort.InferenceSession(self.dyn_blob, sess_options=so,
-                                            providers=["CPUExecutionProvider"])
+                                            providers=self.providers)
+        # 以**会话实际启用的 EP** 为准：onnxruntime-gpu 即使列出
+        # CUDAExecutionProvider，CUDA/cuDNN 版本不匹配时也会静默回退 CPU
+        # （实测 1.31 需 CUDA 13，CUDA 12.6 下回退）。旧实现只记录“想用”
+        # 的 EP，日志会误报 GPU。
+        _actual = self.session.get_providers()
+        if _actual:
+            if self.provider != "cpu" and _actual[0] == "CPUExecutionProvider":
+                # CUDA 13 的确定性诊断：缺包/缺 DLL/驱动过旧/torch 主版本冲突
+                # 都会走到这里，直接给出对应修法与下载链接，别让用户猜。
+                log("warn", f"ORT 请求 {self.provider} 但会话回退 CPU："
+                            + gpu.fallback_hint())
+            self.provider = _actual[0]
         # 输入签名自适应（2026-11-26 注释修正）：两类导出都存在 ——
         # jackyqs/vendor 系导出是 x/x_length + 三个独立 scale（theresa 实测
         # 就是这一类）；sherpa 官方另有一类打包 scales 的导出。按会话实际
@@ -568,7 +644,8 @@ class VitsModel:
             self.add_blank = True
             log("warn", f"{self.path.name} metadata 缺 add_blank 但带 tones 输入"
                         "（melo 系）：按 MeloTTS 训练口径 add_blank=true 处理")
-        log("info", f"VITS 已加载：{self.model_type} / {self.n_speakers} 说话人 / {self.sample_rate}Hz / gin={self.gin}")
+        log("info", f"VITS 已加载：{self.model_type} / {self.n_speakers} 说话人 / "
+                    f"{self.sample_rate}Hz / gin={self.gin} / ORT={self.provider}")
 
     def _split_sentences(self, ids: list[int]) -> list[list[int]]:
         """按句边界切分 AddBlank 后的 token 序列。
@@ -620,6 +697,35 @@ class VitsModel:
                                     else np.ascontiguousarray(table, dtype=np.float32))
         y = self.session.run(None, feeds)[0]
         return np.asarray(y, dtype=np.float32).reshape(-1)
+
+    def _join_pieces(self, pieces: list[np.ndarray]) -> np.ndarray:
+        """逐句波形拼接（P1 复审补句间交叉淡化）。
+
+        旧实现直接 `np.concatenate`：句边界处前一句尾样本与后一句首样本
+        硬接，采样值不连续就是「咔」一声切音感。这里对相邻句做 **10ms 线性
+        交叉淡化**（不改变时长与基频；句间自然停顿原样保留）。端侧 sherpa
+        没有这一步 —— 手机包不受影响，本函数只作用于本地探针/试听/交付
+        验证。`MTTS_JOIN_XFADE_MS=0` 可关闭（回到逐样本硬接）。
+        """
+        try:
+            ms = int(float(os.environ.get("MTTS_JOIN_XFADE_MS", "10")))
+        except ValueError:
+            ms = 10
+        n = max(0, min(ms, 50)) * max(1, int(self.sample_rate)) // 1000
+        out = list(pieces)
+        if n <= 0 or len(out) < 2:
+            return np.concatenate(out) if out else np.zeros(0, np.float32)
+        buf = np.asarray(out[0], np.float32).copy()
+        for nxt in out[1:]:
+            nxt = np.asarray(nxt, np.float32)
+            k = min(n, buf.size, nxt.size)
+            if k <= 0:
+                buf = np.concatenate([buf, nxt])
+                continue
+            fade = np.linspace(0.0, 1.0, k, dtype=np.float32)
+            buf[-k:] = buf[-k:] * (1.0 - fade) + nxt[:k] * fade
+            buf = np.concatenate([buf, nxt[k:]])
+        return buf.astype(np.float32, copy=False)
 
     def synth(
         self,
@@ -678,7 +784,7 @@ class VitsModel:
                                noise_scale_w=noise_scale_w,
                                length_scale=length_scale, tones=ct)
                 for c, ct in zip(chunks, chunk_tones)]
-        return np.concatenate(outs)
+        return self._join_pieces(outs)
 
     def synth_with_row(self, ids, row: np.ndarray, **kw) -> np.ndarray:
         table = np.vstack([self.table, np.asarray(row, np.float32).reshape(1, self.gin)])

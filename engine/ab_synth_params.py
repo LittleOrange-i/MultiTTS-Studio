@@ -91,7 +91,7 @@ def main() -> int:
     model = VitsModel(args.model)
     fe = TextFrontend(args.base_dir,
                       punctuation=model.meta.get("punctuation"),
-                      add_blank=model.add_blank)
+                      add_blank=model.add_blank, model_meta=model.meta)
     nss = [float(x) for x in args.noise_scales.split(",") if x.strip()]
     lss = [float(x) for x in args.length_scales.split(",") if x.strip()]
 

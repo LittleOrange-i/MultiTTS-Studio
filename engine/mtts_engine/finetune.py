@@ -1312,6 +1312,13 @@ def finetune(
     torch.save(_ckpt, str(g_path))
     log("info", f"微调权重已保存：{g_path}（实际 {ep} 轮"
                 + ("，含判别器状态" if net_d is not None else "") + "）")
+    # 训练结束释放显存缓存，给后续 ONNX 验收（GPU）让路（2026-12-11 P0）
+    try:
+        if str(dev).startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            log("info", "已释放训练显存缓存（torch.cuda.empty_cache）")
+    except Exception:  # noqa: BLE001
+        pass
     return {
         "g_pth": str(g_path),
         "n_speakers": n_new,

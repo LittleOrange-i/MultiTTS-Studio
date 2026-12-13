@@ -1,5 +1,8 @@
-# 离线音色引擎依赖（Python 3.10+；本机实测 3.12.10 / torch 2.9.1+cu126）
+# 离线音色引擎依赖（Python 3.10+；本机实测 3.12.10 / torch 2.9.1）
 # 安装：pip install -r engine/requirements.txt
+#
+# GPU 推理（ONNX Runtime · CUDA 13）不在这里装：见文件末尾「可选：GPU 推理」段，
+# 需要先卸 CPU 版 onnxruntime、再把引擎侧 torch 换 +cu130（同进程 DLL 不打架）。
 #
 # 说明：可选降级 —— transformers / torch 缺失时声纹编码器会自动退化为
 # mel 统计量（见 mtts_engine/speaker.py），功能仍可用但音色匹配精度下降。
@@ -8,13 +11,48 @@ scipy>=1.10
 soundfile>=0.12
 librosa>=0.10
 onnx>=1.14
-onnxruntime>=1.16
-transformers>=4.40
+onnxruntime>=1.16,<2
+transformers>=4.40,<5
 torch>=2.0
 # jieba：theresa 系底模（metadata jieba=1，目录带 dict/）的手机端 sherpa
 # 走 cppjieba 分词路径，文本前端需要同名分词对齐（缺失时前端自动退回逐字，
 # 多音字上下文可能与手机端不一致，见 vits.py TextFrontend）
 jieba>=0.42
+
+# ── 可选：GPU 推理（ONNX Runtime · CUDA 13）────────────────────────────
+# 默认装的是 CPU 版 onnxruntime。要启用显卡推理，**先卸 CPU 包再装 GPU 包**
+# （两个包写同一目录，后装的覆盖先装的，同时存在时无法确定 import 到哪个）：
+#
+#   pip uninstall -y onnxruntime onnxruntime-gpu
+#   pip install "onnxruntime-gpu[cuda,cudnn]==1.31.0"
+#
+# ⚠️ 装好 GPU 版后，**不要再跑 `pip install -r engine/requirements.txt`**：
+# 本文件第 14 行的 `onnxruntime`（CPU 包）会重新覆盖同目录的 GPU 包。
+# 需要补装其他依赖时单独 `pip install <包>`，装完用
+# `python -m mtts_engine gpu-check` 确认 CUDA EP 还在。
+#
+# onnxruntime-gpu 自 1.27 起 PyPI 默认包就是 CUDA 13.0 + cuDNN 9.x 构建；
+# extras 会拉 nvidia-cuda-runtime~=13.0 / nvidia-cudnn-cu13~=9.0（Windows x64
+# 有轮子），无需系统安装 CUDA Toolkit。要求 NVIDIA 驱动 >= 580。
+#
+# 同一进程里还要 import torch（声纹/微调）。torch 与 ORT 的 CUDA 主版本必须
+# 一致，否则会抢同名 cudnn64_9.dll —— 引擎侧请用 cu130 构建：
+#
+#   pip install --index-url https://download.pytorch.org/whl/cu130 torch==2.9.1+cu130 torchaudio==2.9.1+cu130
+#
+# IndexTTS 的 py310 环境是独立进程，继续用 cu128（官方 pyproject 钉死）即可。
+#
+# 诊断 / 查看下载链接：
+#   python -m mtts_engine gpu-check
+#
+# 官方下载：
+#   CUDA Toolkit 13.0  https://developer.nvidia.com/cuda-13-0-0-download-archive
+#   cuDNN 9.29 (CUDA 13) https://developer.nvidia.com/cudnn-downloads
+#   onnxruntime-gpu     https://pypi.org/project/onnxruntime-gpu/1.31.0/
+#   NVIDIA 驱动         https://www.nvidia.cn/Download/index.aspx
+# 直链（校验过 HTTP 200）：
+#   https://developer.download.nvidia.com/compute/cuda/13.0.0/local_installers/cuda_13.0.0_windows.exe
+#   https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.29.0.40_cuda13-archive.zip
 
 # 外部工具：ffmpeg（必需，用于解码任意音频）
 # Windows 可通过环境变量 MTTS_FFMPEG 指向 ffmpeg.exe；

@@ -104,19 +104,19 @@ const isModelPlatform = computed(() =>
 const wizards: Record<string, { steps: string[]; uploadHint: string }> = {
   gsv: {
     steps: ["上传参考音频", "试听预览", "命名与头像", "导出离线包"],
-    uploadHint: "上传 3~10 秒干净人声 + 对应文字 —— GSV 零样本克隆需要参考文本",
+    uploadHint: "试听：3~10 秒干净人声 + 对应文字。导出离线包建议 3~10 分钟本人朗读——3~10 秒只能做近似，做不出完整克隆",
   },
   index: {
     steps: ["上传参考音频", "试听预览", "命名与头像", "导出离线包"],
-    uploadHint: "3~10 秒的参考音频即可开始零样本克隆",
+    uploadHint: "试听：3~10 秒即可零样本克隆。导出离线包建议 3~10 分钟本人朗读——素材越短，离线包越只能「像」而不能「是」",
   },
   dots: {
     steps: ["上传参考音频", "试听预览", "命名与头像", "导出离线包"],
-    uploadHint: "3~10 秒的参考音频即可开始零样本克隆（dots.tts 无需参考文本）",
+    uploadHint: "试听：3~10 秒即可零样本克隆（dots.tts 无需参考文本）。导出离线包建议 3~10 分钟本人朗读",
   },
   breeze: {
     steps: ["描述声音", "试听预览", "命名与头像", "导出离线包"],
-    uploadHint: "用一句话描述你想要的声音；当前转译链路还需要一段参考音频作为音色样本",
+    uploadHint: "用一句话描述你想要的声音；导出离线包还需要一段本人朗读（建议 3~10 分钟）作为音色样本",
   },
 };
 
@@ -336,15 +336,18 @@ async function removeMaterial(id: string) {
 let unlistenDrop: (() => void) | null = null;
 onMounted(async () => {
   unlistenDrop = await onFileDrop(onNativeDrag);
-  // 刷新试听引擎（IndexTTS）的环境状态：用户可能刚在设置页装完回来
-  void store.loadEngineEnvOf("index").catch(() => null);
+  // 刷新试听引擎的环境状态：用户可能刚在设置页装完回来。
+  // P1 复审修正：此前写死 "index"，dots 平台的试听状态从未被加载 ——
+  // dots 向导的 previewEnv 取 envStatusOf("dots") 恒为 null，
+  // 界面永远显示「试听暂不可用 · 状态未知」。按当前平台加载。
+  void store.loadEngineEnvOf(previewEngine.value).catch(() => null);
   void loadVoiceEngine().catch(() => null);
 });
 // KeepAlive 缓存的页面不会重跑 onMounted：从设置页装完环境切回来时，
 // 必须在"恢复可见"这个时机重新拉一次试听环境状态，否则一直显示
 // 挂载时的旧快照（曾实测：设置页"引擎已就绪"，向导却提示"未就绪"）
 onActivated(() => {
-  void store.loadEngineEnvOf("index").catch(() => null);
+  void store.loadEngineEnvOf(previewEngine.value).catch(() => null);
 });
 onUnmounted(() => {
   unlistenDrop?.();
@@ -412,11 +415,36 @@ const previewSupported = computed(() =>
   platform.value === "index" || platform.value === "dots",
 );
 
-/** 试听引擎（已接入本地推理的引擎）的环境状态 */
-const previewEnv = computed(() => store.envStatusOf(platform.value === "index" || platform.value === "dots" ? platform.value : "index"));
+/** 试听实际使用的引擎 id（收口：标题/警示文案/环境加载共用，不再各自硬编码） */
+const previewEngine = computed(() =>
+  platform.value === "index" || platform.value === "dots" ? platform.value : "index",
+);
 
-/** 试听是否可用（IndexTTS 运行环境就绪） */
+/** 试听引擎的展示名（旧模板在标题写三元、警示框硬编码「IndexTTS」，
+ *  dots 平台的提示会指错引擎 —— 统一从这一个 computed 出） */
+const previewEngineLabel = computed(() =>
+  previewEngine.value === "dots" ? "dots.tts" : "IndexTTS",
+);
+
+/** 试听引擎（已接入本地推理的引擎）的环境状态 */
+const previewEnv = computed(() => store.envStatusOf(previewEngine.value));
+
+/** 试听是否可用（对应引擎的运行环境就绪） */
 const previewReady = computed(() => previewEnv.value?.ready ?? false);
+
+/** 试听环境缺什么（按安装链路顺序）：「暂不可用」必须说清缺的是哪层，
+ *  否则用户分不清「没装运行环境」和「权重没下」——两者的修法完全不同。 */
+const previewMissingText = computed(() => {
+  const st = previewEnv.value;
+  if (!st) return "状态未知（尚未完成检测）";
+  const missing: string[] = [];
+  if (!st.uv_ready) missing.push("uv 组件");
+  if (!st.python_ready) missing.push("自带 Python");
+  if (!st.venv_ready) missing.push("引擎环境");
+  if (!st.deps_ready) missing.push("推理依赖");
+  if (!st.weights_ready) missing.push("模型权重");
+  return missing.length ? missing.join("、") : "未知项";
+});
 
 /** 参考音频自动降噪（默认开启，设置页可关；与离线包语料共用同一开关） */
 const denoiseOn = computed(() => store.settings.denoise_enabled);
@@ -776,10 +804,11 @@ const buildMode = ref<VoiceBuildMode>("finetune");
 /** 转译档位：影响微调轮数（时间与质量的取舍，全部如实标注预估耗时） */
 type BuildTier = "fast" | "standard" | "quality";
 const buildTier = ref<BuildTier>("standard");
-// 预估按设备分档：GPU 实测标准档全程 6 分 36 秒（30 句语料 + 12 epochs），
-// 旧的"1~2 小时"是 CPU 时代的数据 —— 估算必须跟设备走，否则就是误导。
-// 语料分档（2026-11-08）：历史实验证明高音女声达标需 ≥100 句 + 30~50 epochs，
-// 极速档维持 30 句做快速验证，高质量档给足 100 句全量语料。
+/** 体积优先：交付静态 int8（默认关；fp32 噪声底更好，Phase 0 起默认 fp32） */
+const quantize = ref(false);
+// 预估按设备分档：历史 GPU 实测 6 分 36 秒是「30 句 + 12 epochs」的旧档位；
+// Phase 1 规格把标准档提到 100 句、高质量档 200 句，实际耗时显著更长，
+// 不要沿用旧数字。语料分档（2026-12-12）：fast 30 / standard 100 / quality 200。
 const TIERS: Record<
   BuildTier,
   { epochs: number; corpusSize: number; hint: { gpu: string; cpu: string } }
@@ -794,7 +823,8 @@ const TIERS: Record<
   },
   standard: {
     epochs: 12,
-    corpusSize: 60,
+    // P1 规格：标准档 60 → 100 句；5–10 分钟真声 + 100 句是「很像」的最低配置
+    corpusSize: 100,
     hint: {
       gpu: "标准转译 · 日常使用推荐 · 高音区目标会自动延长训练（耗时随之增加）",
       cpu: "标准转译 · CPU 很慢 · 日常使用推荐 · 高音区目标会自动延长训练",
@@ -802,7 +832,8 @@ const TIERS: Record<
   },
   quality: {
     epochs: 40,
-    corpusSize: 100,
+    // P1 规格：高质量档 100 → 200 句
+    corpusSize: 200,
     hint: {
       gpu: "高质量 · 全量语料 · 音色最接近试听（耗时最长）",
       cpu: "高质量 · CPU 很慢 · 音色最接近试听",
@@ -811,6 +842,32 @@ const TIERS: Record<
 };
 /** 是否把参考音频（真声）经 ASR 转写后混入微调集（ASR 未就绪时后端自动跳过） */
 const useReference = ref(true);
+/** 素材策略（2026-12-11）：真声优先/纯真声/TTS 为主；后端按此决定语料来源。
+ *  2026-12-12 Phase 1：默认改 real_first —— 真声是唯一身份来源，TTS 只补覆盖。 */
+type SourceMode = "auto" | "tts_first" | "real_first" | "real_only";
+const sourceMode = ref<SourceMode>("real_first");
+
+/** 各策略的说明（P1 复审：随下拉联动，不再恒显 real_first 的文案 ——
+ *  旧版选「纯真声」时用户看不到该模式的代价，uuu 实测 123s 纯真声构建
+ *  15 分钟后崩在可懂度回验）。 */
+const SOURCE_MODE_HINTS: Record<SourceMode, string> = {
+  real_first:
+    "推荐：有效人声 ≥3 分钟时只用真声；不足时用当前平台 TTS 补齐语料覆盖。5–10 分钟真声 + 100 句语料是「很像」的最低配置；3 分钟以下只能「有点像」。",
+  real_only:
+    "只用真声切片 + ASR 转写训练，不生成 TTS 语料。语料量完全取决于素材：有效人声 <3 分钟时切片偏少，对训练集外文本发音泛化差，可懂度门禁很可能不通过 —— 仅建议 5 分钟以上朗读素材使用。",
+  auto: "平台 TTS 克隆语料 + 真声切片混训（真声占比 70%）。素材短时的兜底路线，音色贴合度以克隆质量为上限。",
+  tts_first:
+    "以平台 TTS 克隆语料为主，真声只做声纹/F0 锚点：适合素材极短（<1 分钟）但有清晰参考的场景。",
+};
+/** 真声在微调集中的目标占比（仅 auto/tts_first/real_first 生效） */
+const realRatio = ref(0.7);
+/**
+ * 两阶段微调（2026-12-12 P2）：阶段 1 学克隆分布、阶段 2 真声收尾。
+ * 混合素材（真声优先/auto）下默认开启——同域对照实验证明管线无损耗
+ * （96% 达成率），混合训练的分布折中是真实素材相似度的最大损失项；
+ * 纯真声模式没有克隆分布问题，两阶段无意义（后端自动跳过）。
+ */
+const twoStage = ref(true);
 const sourceOptions = ref<VoiceSourceOption[]>([]);
 const engineProbe = ref<VoiceEngineProbe | null>(null);
 /** 微调训练权重是否就位（null = 旧版探测未返回该字段，不阻断） */
@@ -871,6 +928,39 @@ const engineReady = computed(() => {
 /** 底座不含训练权重（theresa 系）：微调不可用，构建自动降级为声纹适配 */
 const finetuneDegraded = computed(() => trainWeightReady.value === false);
 
+/**
+ * 底模身份信息（P1 复审）：来自真实探测的 ONNX metadata，不再写死
+ * 「AISHELL-3」。旧文案会误导（melo 底模 256 行预留表里只有 1 行真实
+ * 训练过，显示「256 位说话人」是错的）。
+ */
+const baseModelInfo = computed(() => {
+  const bm = engineProbe.value?.probe?.base_model as
+    | Record<string, unknown>
+    | undefined;
+  if (!bm || bm.ok === false || bm.error) return null;
+  const meta = (bm.meta as Record<string, string> | undefined) || {};
+  const modelType = String(meta.model_type || "vits");
+  const isMelo = modelType.includes("melo");
+  return {
+    name: isMelo
+      ? "MeloTTS 中文（44.1kHz 单音色底模）"
+      : modelType === "vits"
+        ? "VITS 底模"
+        : modelType,
+    sampleRate: Number(meta.sample_rate || 0),
+    /** melo 系：预留表只训练过 speaker_id 一行；其余底座按 metadata 计 */
+    trainedSpeakers: isMelo ? 1 : Number(meta.n_speakers || 0),
+    isMelo,
+  };
+});
+const baseModelName = computed(() => baseModelInfo.value?.name || "VITS 底模");
+const baseTrainedSpeakers = computed(() => {
+  const bi = baseModelInfo.value;
+  if (bi) return bi.trainedSpeakers;
+  const n = buildResult.value?.n_speakers || 0;
+  return Math.max(1, n - 1);
+});
+
 async function loadVoiceEngine() {
   const [probe, sources] = await Promise.all([
     probeVoiceEngine(store.appDataDir || undefined),
@@ -890,6 +980,7 @@ async function loadVoiceEngine() {
 const exportReady = computed(
   () =>
     engineReady.value &&
+    trainWeightReady.value !== false &&
     (ownSource.value?.available ?? false) &&
     (!!refAudio.value || (platform.value === "breeze" && !!voicePrompt.value.trim())),
 );
@@ -902,7 +993,14 @@ async function startBuild(): Promise<boolean> {
     return false;
   }
   if (!engineReady.value) {
-    toast.error("转译底模（AISHELL3 VITS）未就绪，请在「设置 → 引擎中心」下载离线包底模");
+    toast.error("离线包底模未就绪，请在「设置 → 引擎中心」下载离线包底模");
+    return false;
+  }
+  if (trainWeightReady.value === false) {
+    toast.error(
+      "当前底模缺训练权重（melo 需 checkpoint.pth，vendor 需 G_*.pth）：微调路线不可用。" +
+        "请到引擎中心下载训练权重，或换带训练权重的底模。",
+    );
     return false;
   }
   if (!ownSource.value?.available) {
@@ -949,7 +1047,16 @@ async function startBuild(): Promise<boolean> {
         epochs: TIERS[buildTier.value].epochs,
         corpus_size: TIERS[buildTier.value].corpusSize,
         use_reference: useReference.value,
+        source_mode: sourceMode.value,
+        real_ratio: realRatio.value,
+        two_stage: twoStage.value,
+        provider: "auto",
         include_rule_far: true,
+        // 2026-12-12 Phase 0：默认 fp32（噪声底更好）；int8 需显式开启并过质量门。
+        quantize: quantize.value,
+        // 2026-12-11：微调不可用时默认不再静默降级为声纹适配——那只会产出
+        // 底模原声。确需诊断时由后端/CLI 显式传 allow_degrade=true。
+        allow_degrade: false,
       },
       buildTaskId,
       (e: BuildEvent) => {
@@ -979,8 +1086,8 @@ async function startBuild(): Promise<boolean> {
     buildFinalText.value = `本次转译耗时 ${buildElapsedText.value}`;
     await runPrecheck();
     // 如实提示：质量不达标时不能让用户以为"转译成功"
-    if (!verdictOk(res.verdict)) {
-      toast.warning(`模型已转译，但质量裁定不达标：${res.verdict || "未知裁定"}`);
+    if (!qualityOkOf(res)) {
+      toast.warning(`模型已转译，但质量门禁未通过：${res.verdict || "未知裁定"}`);
     } else {
       toast.success(`音色已转译进离线模型（sid=${res.speaker_id}）`);
     }
@@ -1012,6 +1119,20 @@ function verdictOk(verdict: string | null | undefined): boolean {
   if (!verdict) return false;
   return verdict.includes("匹配良好") || verdict.includes("均已达目标");
 }
+
+/**
+ * 统一质量门禁（2026-12-12 Phase 0）：优先用 build meta 的 `quality_ok`
+ * （音区 + 相似度 + 绝对谱形 + 噪声底四联）；旧引擎没有该字段时回退到
+ * 裁定字符串。UI 的展示与「能否打包」都必须走这一个口径，不能再出现
+ * 「顶部显示质量不达标、底部仍能一键生成」的分裂。
+ */
+function qualityOkOf(result: BuildResult | null | undefined): boolean {
+  if (!result) return false;
+  if (result.quality_ok != null) return result.quality_ok;
+  return verdictOk(result.verdict);
+}
+
+const buildQualityOk = computed(() => qualityOkOf(buildResult.value));
 
 async function cancelBuild() {
   buildLog.stop("用户取消构建（已请求终止子进程）");
@@ -1057,11 +1178,14 @@ async function playBuildPreview() {
   }
 }
 
-const packReady = computed(
-  () => !!modelDir.value && codeValid.value && engineCodeValid.value
-    && voiceName.value.trim().length > 0
-    && !packing.value && !building.value,
-);
+const packReady = computed(() => {
+  if (!modelDir.value || !codeValid.value || !engineCodeValid.value) return false;
+  if (!voiceName.value.trim() || packing.value || building.value) return false;
+  // 2026-12-12 Phase 0：有构建结果时必须过统一质量门禁；手动选目录
+  // （无 buildResult）允许打包，由预检 + Rust 边界兜底。
+  if (buildResult.value && !buildQualityOk.value) return false;
+  return true;
+});
 
 async function startPack() {
   if (!packReady.value) return;
@@ -1082,6 +1206,8 @@ async function startPack() {
         sample_rate: buildResult.value?.sample_rate ?? 0,
         // 微调把新音色烘焙成最后一个 sid，不传会退回 0 号（底模音色）
         speaker_id: buildResult.value ? String(buildResult.value.speaker_id) : null,
+        // Phase 0：把统一质量门禁结果传给 Rust 边界；false 会被拒绝打包。
+        quality_ok: buildResult.value?.quality_ok ?? null,
         gender: voiceGender.value,
         desc: (voicePrompt.value || voiceDesc.value).trim() || null,
         out_dir: store.appDataDir ? `${store.appDataDir}\\packages` : ".",
@@ -1384,13 +1510,17 @@ void loadEngineCode();
             <Card v-if="previewSupported" class="p-4">
               <div class="space-y-3">
                 <div class="flex items-center justify-between gap-2">
-                  <div class="text-sm font-semibold text-foreground">试听预览（{{ previewSupported ? (platform === 'dots' ? 'dots.tts' : 'IndexTTS') : '' }} 本地合成）</div>
+                  <div class="text-sm font-semibold text-foreground">
+                    试听预览（{{ previewEngineLabel }} 本地合成）
+                  </div>
                   <div class="flex items-center gap-1.5">
                     <!-- 实际使用的 PyTorch 构建：GPU/CPU 一眼可见（本次运行实测优先）。
                          仅"NVIDIA 显卡机器上出现 CPU 版"才标警告色 —— AMD/Intel 独显
-                         没有官方 GPU 版 torch 轮子，CPU 版就是正确选择 -->
+                         没有官方 GPU 版 torch 轮子，CPU 版就是正确选择。
+                         P1 复审：试听环境未就绪时该徽标是探测缓存，与「暂不可用」
+                         并排出现会被读成矛盾信息 —— 不可用时隐藏。 -->
                     <Badge
-                      v-if="activeTorch"
+                      v-if="previewReady && activeTorch"
                       :variant="activeTorch.cuda || !hasNvidiaGpu ? 'success' : 'warning'"
                       :title="
                         activeTorch.cuda
@@ -1446,24 +1576,38 @@ void loadEngineCode();
                     到设置页对「PyTorch TTS 环境」点「补齐 / 重新安装」换 GPU 版（约 3.2GB），
                     装完回来重试，徽标会变成 GPU · CUDA。
                   </p>
-                  <Button size="sm" variant="outline" @click="router.push('/settings')">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    @click="router.push({ path: '/settings', query: { focus: 'runtime' } })"
+                  >
                     <Download class="size-3.5" /> 去补齐 GPU 版
                   </Button>
                 </div>
 
-                <!-- 试听环境未就绪：如实说明，并且**不阻断**后续步骤 -->
+                <!-- 试听环境未就绪：如实说明，并且**不阻断**后续步骤。
+                     P1 复审：①引擎名按平台收口（dots 不再被说成 IndexTTS）；
+                     ②给出缺失明细（uv/Python/依赖/权重哪层没就绪）；
+                     ③跳转带 ?focus=runtime，设置页自动滚动到运行环境卡 ——
+                     旧跳转落在页面顶部的权重列表，IndexTTS 卡亮着
+                     「权重已就绪」，与「无法试听」互相矛盾，用户找不到入口。 -->
                 <div
                   v-if="!previewReady"
                   class="space-y-2 rounded-[var(--radius-control)] border border-warning-line bg-warning-soft px-3 py-2"
                 >
                   <p class="text-2xs text-warning">
-                    试听环境（IndexTTS 运行时）{{ previewEnv ? "未就绪" : "状态未知" }}，
+                    试听环境（{{ previewEngineLabel }} 运行时）{{ previewEnv ? "未就绪" : "状态未知" }}，
                     <span class="font-medium">本机暂时无法试听</span>。
+                    缺少：{{ previewMissingText }}。
                     <strong>这不影响导出离线包</strong> —— 可以跳过试听直接继续，
-                    或到「设置 → 引擎中心」安装 IndexTTS 运行环境后再回来。
+                    或到「设置」安装运行环境后再回来。
                   </p>
                   <div class="flex items-center gap-2">
-                    <Button size="sm" variant="outline" @click="router.push('/settings')">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      @click="router.push({ path: '/settings', query: { focus: 'runtime' } })"
+                    >
                       <Download class="size-3.5" /> 去安装试听环境
                     </Button>
                     <Button size="sm" variant="text" @click="step = 2">
@@ -1497,15 +1641,29 @@ void loadEngineCode();
                   <p v-else class="text-2xs text-faint-foreground">
                     暂无可用参考音频：回到上一步上传，或到「素材库」导入音频后重新扫描。
                   </p>
-                  <p class="text-2xs text-faint-foreground">
+                  <!-- P1 复审：两段 120+ 字的处理说明压成一行摘要，细节进 tooltip
+                       —— 此前整卡被说明文字淹没，真正的操作项（选素材、看告警）
+                       反而不显眼。 -->
+                  <p
+                    class="text-2xs text-faint-foreground"
+                    :title="
+                      denoiseOn
+                        ? '克隆前整理：压掉笑声/喷麦等异常爆发、按质量削弱情感参考、去直流与低频轰鸣；仅当素材带连成片的背景声时才谱门（干净素材原样保留，强谱门会让音色偏离本人）。产物另做去直流、修削波、换气声抑制与分段响度对齐。若下方出现「参考音频…」橙色告警，请换 3~10 秒纯净人声。'
+                        : '自动降噪已在设置页关闭：参考音频里的背景声会被一起克隆。'
+                    "
+                  >
                     {{
                       denoiseOn
-                        ? "已默认在克隆前整理参考音频：压掉笑声/喷麦这类异常爆发、按质量削弱情感参考、去直流与低频轰鸣；只有素材带连成片的背景声时才谱门（干净素材原样保留，强谱门会让音色偏离本人）。产物另做去直流、修削波、换气声抑制与分段响度对齐。若下方出现「参考音频…」的橙色告警，请换 3~10 秒纯净人声。"
+                        ? "参考音频会在克隆前自动整理（降噪 / 修削波 / 响度对齐）；干净素材不做强谱门，避免音色偏离本人。"
                         : "自动降噪已在设置页关闭：参考音频里的背景声会被一起克隆。"
                     }}
                   </p>
-                  <p v-if="timbreOn" class="text-2xs text-faint-foreground">
-                    已默认开启音色对齐：多候选择优 + 限幅 ±4dB 零相位 EQ，厚度/明亮度/共振更贴近原声（合成会多花十几秒）。
+                  <p
+                    v-if="timbreOn"
+                    class="text-2xs text-faint-foreground"
+                    title="已默认开启音色对齐：连续合成多个候选按「包络 RMS 差 + F0 半音差 + 声纹相似度」择优，再做限幅 ±4dB 零相位 EQ，让厚度/明亮度/共振更贴近原声（合成会多花十几秒；设置页可关）。"
+                  >
+                    音色对齐已开启：多候选择优 + 限幅 EQ，更贴近原声（多花十几秒）。
                   </p>
                 </div>
 
@@ -1798,8 +1956,8 @@ void loadEngineCode();
             <Card class="space-y-3 p-4">
               <div class="flex items-center justify-between gap-2">
                 <div class="text-sm font-semibold text-foreground">① 克隆音色并转译为模型</div>
-                <Badge :variant="engineReady ? 'success' : 'warning'">
-                  {{ engineReady ? (finetuneDegraded ? "声纹适配就绪" : "转译底模就绪") : "底模待检查" }}
+                <Badge :variant="engineReady ? (finetuneDegraded ? 'warning' : 'success') : 'warning'">
+                  {{ engineReady ? (finetuneDegraded ? "底模缺训练权重" : "转译底模就绪") : "底模待检查" }}
                 </Badge>
               </div>
 
@@ -1815,16 +1973,22 @@ void loadEngineCode();
                       :class="cn('size-3 shrink-0', engineReady ? 'text-success' : 'text-warning')"
                     />
                     <span :class="engineReady ? 'text-success' : 'text-muted-foreground'">
-                      离线包底模（VITS + G2P 资源）
+                      离线包底模：{{ baseModelName
+                      }}<template v-if="baseModelInfo">
+                        · {{ baseModelInfo.sampleRate }} Hz · 有效说话人
+                        {{ baseModelInfo.trainedSpeakers }}</template
+                      >
                     </span>
                   </span>
                   <span
                     v-if="finetuneDegraded"
                     class="flex items-center gap-1 text-2xs"
                   >
-                    <Info class="size-3 shrink-0 text-muted-foreground" />
-                    <span class="text-muted-foreground">
-                      当前底座不含训练权重：构建自动走声纹适配路线（微调需自训 22050 底座）
+                    <Info class="size-3 shrink-0 text-warning" />
+                    <span class="text-warning">
+                      当前底座不含训练权重：微调路线不可用（melo 需 checkpoint.pth，
+                      vendor 需 G_*.pth）。请在引擎中心下载训练权重或换带权重的底模；
+                      声纹适配只会产出底模本人，不能替代克隆。
                     </span>
                   </span>
                   <span class="flex items-center gap-1 text-2xs">
@@ -1879,6 +2043,32 @@ void loadEngineCode();
                 </p>
               </div>
 
+              <!-- 交付体积/音质（2026-12-12 Phase 0）：默认 fp32；int8 需过噪声底质量门。 -->
+              <div
+                class="flex items-center justify-between gap-3 border-t border-border-subtle pt-2.5"
+              >
+                <div class="space-y-0.5">
+                  <div class="text-xs text-foreground">体积优先（int8 交付）</div>
+                  <div class="text-2xs text-muted-foreground">
+                    默认关闭 = fp32（约 157 MB，噪声底更好）。开启后约 39 MB；
+                    int8 会先过噪声底质量门，不达标自动回退 fp32。
+                  </div>
+                </div>
+                <button
+                  role="switch"
+                  :aria-checked="quantize"
+                  :disabled="building"
+                  class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border border-border-strong transi-feedback focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring disabled:opacity-50"
+                  :class="quantize ? 'bg-primary' : 'bg-muted'"
+                  @click="quantize = !quantize"
+                >
+                  <span
+                    class="inline-block size-3.5 rounded-full bg-card shadow-sm transition-transform duration-150"
+                    :class="quantize ? 'translate-x-[18px]' : 'translate-x-[2px]'"
+                  />
+                </button>
+              </div>
+
               <!-- 真声入训：参考音频切片经本地 ASR 转写后混进微调集。
                    语料是三大模型的"仿音"，参考音频是唯一真声 —— 2026-11-08 新增。
                    ASR 模型未下载时后端自动跳过，绝不阻断转译。 -->
@@ -1906,6 +2096,32 @@ void loadEngineCode();
                     :class="useReference ? 'translate-x-[18px]' : 'translate-x-[2px]'"
                   />
                 </button>
+              </div>
+
+              <!-- 素材策略（2026-12-11）：真声是唯一身份来源，TTS 只补覆盖。
+                   real_first：真声有效时长 ≥3 分钟时只用真声；不足时 TTS 补齐。 -->
+              <div
+                class="flex items-center justify-between gap-3 border-t border-border-subtle pt-2.5"
+              >
+                <div class="space-y-0.5">
+                  <div class="text-xs text-foreground">素材策略</div>
+                  <!-- P1 复审：说明随所选策略联动 —— 旧版恒显 real_first 的说明，
+                       选「纯真声」时用户看不到该模式的代价（语料少、可懂度门禁
+                       可能不过），uuu 实测 123s 纯真声构建 15 分钟后崩在回验。 -->
+                  <div class="text-2xs text-muted-foreground">
+                    {{ SOURCE_MODE_HINTS[sourceMode] }}
+                  </div>
+                </div>
+                <select
+                  v-model="sourceMode"
+                  :disabled="building"
+                  class="h-8 shrink-0 rounded-md border border-border-strong bg-card px-2 text-xs text-foreground disabled:opacity-50"
+                >
+                  <option value="auto">自动（TTS + 真声混训）</option>
+                  <option value="real_first">真声优先</option>
+                  <option value="real_only">纯真声</option>
+                  <option value="tts_first">TTS 为主</option>
+                </select>
               </div>
 
               <div v-if="building" class="space-y-1.5">
@@ -1937,36 +2153,58 @@ void loadEngineCode();
                 {{ buildFinalText }}
               </p>
 
-              <p v-if="buildError" class="text-2xs text-destructive">{{ buildError }}</p>
+              <!-- 构建失败：错误信息 + 日志入口（P1 复审）。
+                   长任务失败只给一行红字，用户不知道「为什么」与「接下来看哪」——
+                   完整证据在「构建日志」页，这里给出直达入口与常见原因提示。 -->
+              <div
+                v-if="buildError"
+                class="space-y-1.5 rounded-[var(--radius-control)] border border-destructive/40 bg-destructive/5 px-3 py-2.5"
+              >
+                <p class="text-2xs text-destructive">{{ buildError }}</p>
+                <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-muted-foreground">
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 underline hover:text-foreground"
+                    @click="router.push('/logs')"
+                  >
+                    查看完整构建日志
+                  </button>
+                  <span>常见原因：参考音频是唱歌/配乐（人声占比低）、有效人声不足 3 分钟、或语料转写质量差。</span>
+                </div>
+                <div class="text-2xs text-muted-foreground">
+                  若日志显示「可懂度回验未通过」，试听文件已保留在工作目录
+                  preview-*.wav —— 可先试听判断是否真的不可用，再决定重试或换素材。
+                </div>
+              </div>
 
               <div
                 v-if="buildResult"
                 class="space-y-1.5 rounded-[var(--radius-control)] border px-3 py-2.5"
                 :class="
-                  !verdictOk(buildResult.verdict)
+                  !buildQualityOk
                     ? 'border-warning-line bg-warning-soft'
                     : 'border-success-line bg-success-soft'
                 "
               >
                 <div
                   class="flex items-center gap-1.5 text-xs font-medium"
-                  :class="!verdictOk(buildResult.verdict) ? 'text-warning' : 'text-success'"
+                  :class="!buildQualityOk ? 'text-warning' : 'text-success'"
                 >
                   <component
-                    :is="!verdictOk(buildResult.verdict) ? AlertTriangle : CheckCircle2"
+                    :is="!buildQualityOk ? AlertTriangle : CheckCircle2"
                     class="size-3.5"
                   />
-                  {{ !verdictOk(buildResult.verdict)
-                    ? "模型已转译，但质量裁定不达标"
-                    : "音色已转译进离线模型并通过独立复验" }}
+                  {{ !buildQualityOk
+                    ? "模型已转译，但质量门禁未通过"
+                    : "音色已转译进离线模型并通过质量门禁" }}
                 </div>
 
                 <div
                   v-if="buildResult.verdict"
                   class="text-2xs"
-                  :class="!verdictOk(buildResult.verdict) ? 'font-medium text-warning' : 'text-success'"
+                  :class="!buildQualityOk ? 'font-medium text-warning' : 'text-success'"
                 >
-                  裁定：{{ buildResult.verdict }}
+                  门禁：{{ buildResult.verdict }}
                 </div>
 
                 <div class="text-2xs text-muted-foreground">
@@ -1974,9 +2212,14 @@ void loadEngineCode();
                   {{ buildResult.sample_rate }} Hz · 耗时 {{ buildResult.seconds.toFixed(0) }}s
                 </div>
                 <div class="text-2xs text-faint-foreground">
-                  说话人位说明：底模（AISHELL-3）自带 {{ buildResult.n_speakers - 1 }} 位说话人，
-                  由其训练集决定、固定不可增；你的音色是微调追加的第
-                  {{ buildResult.n_speakers }} 位（sid={{ buildResult.speaker_id }}）。
+                  说话人位说明：底模有效说话人 {{ baseTrainedSpeakers }} 位
+                  （{{ baseModelName }}）；你的音色是微调追加的
+                  sid={{ buildResult.speaker_id }}。
+                  <template v-if="buildResult.n_speakers - baseTrainedSpeakers > 1">
+                    其余
+                    {{ buildResult.n_speakers - baseTrainedSpeakers - 1 }}
+                    行为预留未训练行（发声为静音/噪声，端侧不会使用）。
+                  </template>
                 </div>
 
                 <!-- 音区诊断：解释"为什么还不够像" -->
@@ -2018,7 +2261,7 @@ void loadEngineCode();
                   <RefreshCw class="size-3.5" /> 刷新环境
                 </Button>
                 <Button
-                  v-if="buildResult && !verdictOk(buildResult.verdict) && buildTier !== 'quality'"
+                  v-if="buildResult && !buildQualityOk && buildTier !== 'quality'"
                   size="sm"
                   variant="outline"
                   :disabled="building"
@@ -2107,6 +2350,10 @@ void loadEngineCode();
               </div>
 
               <p v-if="packError" class="text-2xs text-destructive">{{ packError }}</p>
+              <p v-if="buildResult && !buildQualityOk" class="text-2xs text-warning">
+                质量门禁未通过：已禁用导出。请重新转译、增加参考音频时长/质量，
+                或到「构建日志」查看相似度 / 谱形 / 噪声底的具体指标。
+              </p>
 
               <!-- 产出 -->
               <div
@@ -2125,7 +2372,7 @@ void loadEngineCode();
               <div class="flex items-center gap-2">
                 <Button
                   size="sm"
-                  :disabled="(!packReady && !buildResult) || building || packing"
+                  :disabled="!packReady || building || packing"
                   @click="generatePackage"
                 >
                   <Package class="size-3.5" />

@@ -186,6 +186,15 @@ def optimize_speaker(
     # speaker_id 指向的行），下游「按 bank 行号取 E 行 / 按 sid 合成」必须经
     # 它翻译；theresa 系 bank 覆盖全表，恒等映射行为不变。
     bank_sids = list(bank_sids) if bank_sids else list(range(W.shape[0]))
+    # 单音色底模（melo zh_en 等）没有可搜索的音色空间：凸组合仍是那一行，
+    # 优化结果只能是底模本人。旧实现会「成功」产出底模原声包，用户以为
+    # 做成了克隆（2026-12-11 审计：best_from=rerank:cos:sid1、improvement=0）。
+    # 这里如实拒绝，把选择权交给调用方（微调路线 / 换多说话人底模）。
+    if len(W) < 2:
+        raise RuntimeError(
+            f"底模声纹库只有 {len(W)} 个训练音色，声纹适配（adapt）没有可搜索的"
+            "音色空间，产物只会是底模本人。请改用微调（finetune）路线，或换用"
+            "多说话人底模（theresa / fanchen-C 等）。")
 
     # 底模自身 F0 范围：优先用声纹库自带的逐 sid F0（build_bank v2，全量）；
     # 旧缓存没有时退回抽样（12 sid）。
@@ -219,7 +228,10 @@ def optimize_speaker(
             if int(sid) not in pool:
                 pool.append(int(sid))
     top = np.asarray(pool, dtype=int)
-    Ek = E[top]
+    # ⚠️ top 是**bank 行号**，不是模型 sid：melo 系 bank 只采 speaker_id 指向
+    # 的真实行（bank_sids=[1]），直接 E[top] 会取到未训练行 0。所有「按行号
+    # 取 E 行」的地方都必须经 bank_sids 翻译（2026-12-11 审计修复）。
+    Ek = E[[int(bank_sids[int(i)]) for i in top]]
 
     # 线性代理解（在声纹空间里逼近目标），作为优化的起点之一
     try:
@@ -288,7 +300,9 @@ def optimize_speaker(
 
     baseline_z, baseline_cos0, baseline_f0 = evaluate(
         None, row_direct=E[bank_sids[baseline_sid]])
-    best_z, best_row = baseline_z, E[baseline_sid].copy()
+    # best_row 初值同样必须用**真实 sid 行**：旧实现 E[baseline_sid] 在 melo
+    # 上等于未训练行 0，若后续没有候选超过 baseline，烘焙进去的就是垃圾行。
+    best_z, best_row = baseline_z, E[bank_sids[baseline_sid]].copy()
     best_cos, best_f0 = baseline_cos0, baseline_f0
     best_alpha, best_desc = None, f"sid={baseline_sid}"
     total = len(candidates) + iterations
@@ -560,7 +574,7 @@ def optimize_speaker(
         "pitch": pitch,
         "f0_generated": round(float(best_f0), 1),
         "verdict": verdict,
-        "top_sids": [int(x) for x in order[:10]],
+        "top_sids": [int(bank_sids[int(x)]) for x in order[:10]],
         "top_cosines": [round(float(sims[x]), 4) for x in order[:10]],
         "evaluations": len(eval_cache),
         "best_from": best_desc,
@@ -573,7 +587,8 @@ def verify_model(model_path: str | Path, frontend: TextFrontend, encoder: Speake
                  target: np.ndarray, sid: int, sample_rate: int,
                  *, calibration: BankCalibration | None = None,
                  target_f0: float = 0.0,
-                 synth_params: dict | None = None) -> dict:
+                 synth_params: dict | None = None,
+                 provider: str = "auto") -> dict:
     """用**交付态** model.onnx（已烘焙）独立复验，杜绝"优化时用动态表、交付时对不上"。
 
     2026-11-21 复核轮（P2-2）：相似度终审不再建立在单句上 —— 单句长期平均谱
@@ -598,7 +613,7 @@ def verify_model(model_path: str | Path, frontend: TextFrontend, encoder: Speake
     _nsw = float(sp.get("noise_scale_w", 0.0))
     _ls = float(sp.get("length_scale", 1.0))
     _draws = 3 if sp else 1
-    s = VitsModel(model_path)
+    s = VitsModel(model_path, provider=provider)
     # ── 多句取中位（2026-11-21 复核轮，P2-2）────────────────────────────
     # 全部校准句逐句合成，余弦/F0/RMS 各取中位数，压掉单句方差；
     # 交付参数下再叠 3 抽签中位，压掉随机抽签方差（与重排/preview 同口径）。

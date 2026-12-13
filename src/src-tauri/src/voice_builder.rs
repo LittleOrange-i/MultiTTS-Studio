@@ -72,6 +72,10 @@ pub enum BuildEvent {
         /// 避免不达标构建被当成功）
         #[serde(skip_serializing_if = "Option::is_none")]
         similarity_z: Option<f64>,
+        /// 统一质量门禁（音区 + 相似度 + 绝对谱形 + 噪声底）。
+        /// None = 旧版引擎未上报；false = 明确不达标，UI/组包器必须拒绝导出。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        quality_ok: Option<bool>,
     },
     Error {
         message: String,
@@ -101,6 +105,9 @@ pub struct BuildResult {
     pub pitch: Option<serde_json::Value>,
     /// 交付态音色相似度 z 分数（全部路线；≥2.5 视为音色达标）
     pub similarity_z: Option<f64>,
+    /// 统一质量门禁（音区 + 相似度 + 绝对谱形 + 噪声底）。
+    /// None = 旧版引擎未上报；false = 不达标，UI/组包器必须拒绝导出。
+    pub quality_ok: Option<bool>,
     /// 本次构建的日志文件（`logs/build/*.jsonl`）；日志不可用时为 None。
     /// 前端据此直接跳转「构建日志」页定位问题。
     pub log_path: Option<String>,
@@ -151,7 +158,10 @@ fn resolve_python(data: &Path) -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("MTTS_PYTHON") {
         candidates.push(PathBuf::from(p));
     }
-    candidates.push(data.join("runtimes/envs/pytorch-tts-py310/Scripts/python.exe"));
+    // **不自动使用 IndexTTS 的 py310 环境**：该环境 torch 被官方钉死
+    // 2.8+cu128，而引擎的 ORT GPU 走 CUDA 13；同一进程会抢同名
+    // cudnn64_9.dll。环境隔离必须是代码强制的，而不是靠日志提醒。
+    // 确实要复用它时，只能由用户显式设置 MTTS_PYTHON（上面已加入候选）。
     // uv 安装的 Python 补丁版本会变化，按目录发现而不是硬编码 3.10.22。
     if let Ok(entries) = std::fs::read_dir(data.join("runtimes").join("python")) {
         for e in entries.flatten() {
@@ -189,7 +199,10 @@ fn resolve_python(data: &Path) -> Result<PathBuf, String> {
             return Ok(c);
         }
     }
-    Err("找不到带齐依赖（numpy/scipy/soundfile/onnx/onnxruntime/transformers/torch/librosa）的 Python。请设置 MTTS_PYTHON 指向解释器。".into())
+    Err("找不到带齐依赖（numpy/scipy/soundfile/onnx/onnxruntime/transformers/torch/librosa）的 Python。\
+         引擎不会自动使用 IndexTTS 的 py310 环境（torch 2.8+cu128 与 ORT CUDA 13 会抢 cudnn64_9.dll）；\
+         请设置 MTTS_PYTHON 指向系统 Python，并在其中安装 engine/requirements.txt。"
+        .into())
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -386,6 +399,7 @@ fn event_from_json(v: &serde_json::Value) -> Option<BuildEvent> {
             verdict: v.get("verdict").and_then(|x| x.as_str()).map(String::from),
             pitch: v.get("pitch").cloned(),
             similarity_z: v.get("similarity_z").and_then(|x| x.as_f64()),
+            quality_ok: v.get("quality_ok").and_then(|x| x.as_bool()),
         }),
         _ => None,
     }
@@ -448,6 +462,22 @@ pub async fn build_voice_model(
             "task_id": task_id,
         })),
     );
+    // IndexTTS 的 venv 是 torch 2.8+cu128（官方钉死）。引擎若跑在这里，
+    // 与 ORT CUDA 13 会抢 cudnn64_9.dll；且绝不能建议升级该 venv 的 torch。
+    if python
+        .to_string_lossy()
+        .to_lowercase()
+        .contains("pytorch-tts-py310")
+    {
+        log.push(
+            "warn",
+            "lifecycle",
+            "引擎正在使用 IndexTTS 的 py310 环境（torch 2.8+cu128）。若要用 CUDA 13 \
+             GPU 推理，请设置 MTTS_PYTHON 指向系统 Python；不要升级该 venv 的 torch\
+             （会破坏 IndexTTS）。",
+            None,
+        );
+    }
     // 把数据目录、work_dir、编码器缓存补成绝对路径，避免 Python 侧相对路径歧义
     if spec.get("data_dir").is_none() {
         spec["data_dir"] = serde_json::json!(data.to_string_lossy());
@@ -601,7 +631,7 @@ pub async fn build_voice_model(
                 }
                 if let BuildEvent::Done { model_dir, meta_path, speaker_id, sample_rate,
                                          n_speakers, score, preview_wav, seconds,
-                                         verdict, pitch, similarity_z } = &ev {
+                                         verdict, pitch, similarity_z, quality_ok } = &ev {
                     final_result = Some(BuildResult {
                         model_dir: model_dir.clone(), meta_path: meta_path.clone(),
                         speaker_id: *speaker_id, sample_rate: *sample_rate,
@@ -609,6 +639,7 @@ pub async fn build_voice_model(
                         preview_wav: preview_wav.clone(), seconds: *seconds,
                         verdict: verdict.clone(), pitch: pitch.clone(),
                         similarity_z: *similarity_z,
+                        quality_ok: *quality_ok,
                         log_path: log_path.clone(),
                     });
                     log.push(
@@ -622,6 +653,7 @@ pub async fn build_voice_model(
                             "n_speakers": n_speakers,
                             "score": score,
                             "similarity_z": similarity_z,
+                            "quality_ok": quality_ok,
                             "verdict": verdict,
                             "seconds": seconds,
                         })),
