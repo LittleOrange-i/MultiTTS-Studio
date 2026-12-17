@@ -881,6 +881,12 @@ def _intelligibility_probe(model: VitsModel, frontend: TextFrontend,
 
 def run_build(spec: dict) -> dict:
     t_start = time.time()
+    # 数据目录透传给 SpeakerEncoder/ASR 的发现逻辑：Rust 编排层启动引擎时
+    # 会显式注入 MTTS_DATA_DIR（voice_builder.rs），但 CLI `--data-dir`
+    # 走的是本函数——此前未同步到环境，导致 models/offline/speaker/ 下的
+    # CAM++ 被静默跳过、退化 cepstral（声纹选模/音色损失精度下降）。
+    if spec.get("data_dir"):
+        os.environ.setdefault("MTTS_DATA_DIR", str(spec["data_dir"]))
     mode = spec.get("mode", "adapt")
     if mode not in ("match", "adapt", "finetune"):
         raise ValueError(f"未知构建模式：{mode}（支持 match / adapt / finetune）")
@@ -1419,6 +1425,25 @@ def run_build(spec: dict) -> dict:
         stage("finetune", f"微调 MeloTTS（{epochs} epochs，44.1kHz）…")
         _probe_texts = list(CALIB_SENTENCES) + [
             (corpus_texts[0] if corpus_texts else CALIB_SENTENCES[0])]
+        # 交付口径：sdp_ratio / bake_length_scale 统一由 spec（或 env）决定，
+        # 训练探针与最终导出共用同一组值。旧实现两处都不传 —— 文档定版配方
+        # 的 sdp_ratio=0 / bake_length_scale=1.35 实际从未进入主流程，手机端
+        # 又忽略 param.lengthScale，语速只能靠默认值。
+        _melo_sdp_ratio = spec.get("melo_sdp_ratio", spec.get("sdp_ratio"))
+        if _melo_sdp_ratio is not None:
+            _melo_sdp_ratio = float(_melo_sdp_ratio)
+        _melo_bake_ls = spec.get("melo_bake_length_scale",
+                                 spec.get("bake_length_scale"))
+        if _melo_bake_ls is None:
+            _env_bake = os.environ.get("MTTS_MELO_BAKE_LENGTH_SCALE")
+            if _env_bake not in (None, ""):
+                try:
+                    _melo_bake_ls = float(_env_bake)
+                except ValueError:
+                    log("warn", f"MTTS_MELO_BAKE_LENGTH_SCALE 非数字"
+                                f"（{_env_bake}），已忽略")
+        if _melo_bake_ls is not None:
+            _melo_bake_ls = float(_melo_bake_ls)
         _ft_common = dict(
             base_model_dir=base_dir,
             checkpoint=train["checkpoint"],
@@ -1433,6 +1458,12 @@ def run_build(spec: dict) -> dict:
             asr_data_dir=spec.get("data_dir"),
             probe_texts=_probe_texts,
             freeze_dp=bool(spec.get("freeze_dp", False)),
+            # 单阶段可按 spec 显式冻结 emb_g；两阶段阶段 2 默认冻结（见下）。
+            freeze_emb=bool(spec.get("freeze_emb", False)),
+            speaker_loss_weight=spec.get("speaker_loss_weight"),
+            early_stop_min_spk=spec.get("early_stop_min_spk"),
+            sdp_ratio=_melo_sdp_ratio,
+            bake_length_scale=_melo_bake_ls,
             # melo 默认**关 GAN**（2026-12-12 对照实测）：同语料同轮数，
             # use_gan=True 的产物噪声底 −51.6 dBFS、8–11k 20.9%、LTAS 3.31；
             # 关掉后 −56.8 dBFS、15.9%、2.72（参考 11.74%）。小语料下 MPD
@@ -1467,18 +1498,23 @@ def run_build(spec: dict) -> dict:
                 except OSError:
                     pass
             # 阶段 2：真声为主收尾（resume、低 lr、少轮、防遗忘混样）。
-            # lr / freeze_dp 覆盖经字典合并传入（_ft_common 已含同名键）。
+            # lr / freeze_dp / freeze_emb 覆盖经字典合并传入（_ft_common 已含同名键）。
             # freeze_dp=True（2026-12-12 realvoice 听感修正）：真声切片文本来自
             # ASR 转写、**没有标点**，阶段 2 解冻 dp 时时长预测器被带向
             # 「无停顿、连读快」的朗诵节奏（用户实测语速偏快、基本无停顿）。
-            # 冻结 dp/sdp 后节奏锚定在阶段 1 的带标点合成语料上，阶段 2 只
-            # 收敛音色（emb_g/flow/dec）。
+            # 冻结 dp/sdp 后节奏锚定在阶段 1 的带标点合成语料上。
+            # freeze_emb=True（定版配方）：emb_g 是音色主承载且学习率 ×3，
+            # 真声收尾阶段继续更新容易把阶段 1 学到的音色拉漂（文档“音色
+            # 漂移”根因）；默认冻结 emb_g，只让 flow/dec 收敛细节。需要旧
+            # 行为可传 spec.freeze_emb_stage2=false。
             _s2_rows = _s2_real + _s2_synth
             _s2_epochs = max(12, epochs // 4)
+            _s2_freeze_emb = bool(spec.get("freeze_emb_stage2", True))
             _s2_kw = {**_ft_common, "lr": float(spec.get("lr", 1e-4)) * 0.5,
-                      "freeze_dp": True}
+                      "freeze_dp": True, "freeze_emb": _s2_freeze_emb}
             stage("finetune", f"两阶段 · 阶段 2：真声收尾（{_s2_epochs} epochs，"
-                              f"lr×0.5）…")
+                              f"lr×0.5，"
+                              f"{'冻结 emb_g' if _s2_freeze_emb else '继续训练 emb_g'}）…")
             ft2 = do_melo_finetune(
                 corpus_wavs=[w for w, _ in _s2_rows],
                 corpus_texts=[t for _, t in _s2_rows],
@@ -1505,14 +1541,21 @@ def run_build(spec: dict) -> dict:
         speaker_id = int(ft["new_sid"])
         n_speakers = int(ft["n_speakers"])
         stage("export", "从 melo 微调权重导出 ONNX（sherpa 同 schema）…")
+        if _melo_bake_ls is None:
+            log("info", "melo 导出未设置 bake_length_scale：端侧忽略 "
+                        "param.lengthScale，语速将由图内默认值决定；需要锁速请"
+                        "在 spec 传 bake_length_scale 或设 MTTS_MELO_BAKE_LENGTH_SCALE")
         exp = melo_export_onnx(
             g_pth=ft["g_pth"], config_path=train["config"],
             out_path=out_onnx, speaker_id=speaker_id,
             sample_rate=model.sample_rate,
+            sdp_ratio=_melo_sdp_ratio,
+            bake_length_scale=_melo_bake_ls,
         )
         log("info", f"melo 导出：{exp['bytes']/2**20:.1f} MiB，"
                     f"n_speakers={exp['n_speakers']}，sid={speaker_id}，"
-                    f"sr={model.sample_rate}")
+                    f"sr={model.sample_rate}，sdp_ratio={exp.get('sdp_ratio')}，"
+                    f"bake_length_scale={exp.get('bake_length_scale')}")
 
         # 交付态 F0 / 底模 F0 分布：在**量化前**的 fp32 上测，避免量化误差
         # 影响音区标定；交付模型随后替换为 int8（手机已验证可加载）。

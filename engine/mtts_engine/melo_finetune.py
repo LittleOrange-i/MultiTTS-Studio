@@ -62,6 +62,31 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _plateau(vals: list[float], *, lower_is_better: bool, eps: float,
+             need: int = 3) -> bool:
+    """最近 need 个探针点是否已无实质改善（早停用，避免音色仍在上升时停训）。
+
+    - `lower_is_better=False`（如 spk_cos，越大越好）：最近两个点相对此前
+      最佳值的提升都不超过 eps；
+    - `lower_is_better=True`（如 score / val_mel，越小越好）：最近两个点
+      相对此前最佳值的下降都不超过 eps。
+
+    要求连续两次不改善，滤掉单点探针抖动；点数不足直接返回 False（宁可不早停）。
+    """
+    if len(vals) < need:
+        return False
+    for idx in (-1, -2):
+        cur = float(vals[idx])
+        prev = vals[:idx]
+        if not prev:
+            return False
+        best_prev = min(prev) if lower_is_better else max(prev)
+        gain = (best_prev - cur) if lower_is_better else (cur - best_prev)
+        if gain > eps:
+            return False
+    return True
+
+
 def inference_sdp_ratio() -> float:
     """推理/导出用的 sdp_ratio（P1 复审）。
 
@@ -77,7 +102,8 @@ def inference_sdp_ratio() -> float:
     return max(0.0, min(1.0, _env_float("MTTS_MELO_SDP_RATIO", 0.2)))
 
 
-def train_note(use_gan: bool, d_pth: str | Path | None = None) -> str:
+def train_note(use_gan: bool, d_pth: str | Path | None = None,
+               *, sdp_ratio: float | None = None) -> str:
     """训练口径说明（P2-6）。
 
     旧实现是常量且写死「GAN=MPD 随机初始化」：`use_gan=False`（本项目 melo
@@ -90,8 +116,9 @@ def train_note(use_gan: bool, d_pth: str | Path | None = None) -> str:
                else "GAN=MPD（随机初始化）")
     else:
         gan = "无 GAN（noGAN，抑制小语料高频沙声）"
+    sdp = inference_sdp_ratio() if sdp_ratio is None else float(sdp_ratio)
     return ("melo 微调口径：44100Hz / 线性谱(2048/512/2048) / segment 16384 / "
-            f"lang=3(ZH_MIX_EN) / bert 零旁路 / sdp_ratio={inference_sdp_ratio():.2f} / "
+            f"lang=3(ZH_MIX_EN) / bert 零旁路 / sdp_ratio={sdp:.2f} / "
             f"{gan}")
 
 
@@ -291,6 +318,10 @@ def melo_finetune(
     train_sdp: bool | None = None,
     resume_g_pth: str | Path | None = None,
     freeze_emb: bool = False,
+    speaker_loss_weight: float | None = None,
+    early_stop_min_spk: float | None = None,
+    sdp_ratio: float | None = None,
+    bake_length_scale: float | None = None,
 ) -> dict:
     """微调 melo ZH 底模（checkpoint 的 G 权重）→ 新说话人行。
 
@@ -298,6 +329,13 @@ def melo_finetune(
     `calibrate_synth_params` 先做一次**训练前估计**（target F0 vs 底模
     F0 分布），与交付参数同源；旧实现写死 0.667/0.8/1.0，探针节奏
     ≠ 手机节奏。ls 在 P1-6 后恒 1.0。
+
+    `speaker_loss_weight`：可微音色代理损失（log-mel 包络均值/标准差余弦）
+    权重；仅在语料里带真声切片（`corpus/reference/`）时生效，默认 0.5，
+    可用 env `MTTS_MELO_SPK_LOSS_W` 或 spec 覆盖（0 关闭）。
+    `early_stop_min_spk`：提前收敛允许的最低声纹余弦（默认 0，仅要求平台）；
+    `sdp_ratio` / `bake_length_scale`：探针与导出共用同一口径（None 时
+    分别回退 env 默认 / 不烤速）。
     """
     import torch
     from torch.nn import functional as F
@@ -309,7 +347,21 @@ def melo_finetune(
     from mtts_engine.util import normalize_cn_numbers
 
     dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
-    _log(f"微调设备：{dev}；{train_note(use_gan, d_pth)}")
+    if speaker_loss_weight is None:
+        speaker_loss_weight = max(0.0, _env_float("MTTS_MELO_SPK_LOSS_W", 0.5))
+    speaker_loss_weight = max(0.0, float(speaker_loss_weight))
+    if sdp_ratio is None:
+        sdp_ratio = inference_sdp_ratio()
+    sdp_ratio = max(0.0, min(0.5, float(sdp_ratio)))
+    if bake_length_scale is not None:
+        bake_length_scale = max(0.5, min(3.0, float(bake_length_scale)))
+    if early_stop_min_spk is None:
+        early_stop_min_spk = max(0.0, _env_float("MTTS_EARLY_STOP_MIN_SPK", 0.0))
+    early_stop_min_spk = max(0.0, float(early_stop_min_spk))
+    _log(f"微调设备：{dev}；{train_note(use_gan, d_pth, sdp_ratio=sdp_ratio)}")
+    _log(f"训练目标：音色损失权重={speaker_loss_weight:.2f}；早停最低声纹cos="
+         f"{early_stop_min_spk:.3f}；bake_length_scale="
+         f"{'None' if bake_length_scale is None else f'{bake_length_scale:.3f}'}")
 
     # ── 模型装配：n_vocab 必须来自 checkpoint（embedding 行数在构造期定死）──
     sd = _load_checkpoint_sd(checkpoint)
@@ -390,15 +442,21 @@ def melo_finetune(
     other_params = [p for n, p in net.named_parameters()
                     if p.requires_grad and n != "emb_g.weight"
                     and not (train_sdp and n.startswith("sdp."))]
-    _groups = [{"params": emb_params, "lr": lr * 3.0}]
+    _groups = []
+    if emb_params:
+        _groups.append({"params": emb_params, "lr": lr * 3.0})
     if _sdp_params:
         _groups.append({"params": _sdp_params, "lr": lr * 0.25})
-    _groups.append({"params": other_params, "lr": lr})
+    if other_params:
+        _groups.append({"params": other_params, "lr": lr})
+    if not _groups:
+        raise RuntimeError("没有可训练参数：请检查 freeze_emb/freeze_dp/train_sdp 组合")
     opt = torch.optim.AdamW(_groups, betas=BETAS, eps=EPS)
     trainable = sum(p.numel() for p in emb_params + _sdp_params + other_params) / 1e6
     total = sum(p.numel() for p in net.parameters()) / 1e6
     _log(f"可训练 {trainable:.1f}M / 总 {total:.1f}M"
-         f"（emb_g ×3lr；{'冻结' if freeze_dp else '解冻'} dp；"
+         f"（{'emb_g 冻结' if freeze_emb else 'emb_g ×3lr'}；"
+         f"{'冻结' if freeze_dp else '解冻'} dp；"
          f"{'解冻 sdp ×0.25lr' if train_sdp else '冻结 sdp'}；冻结 enc_p/enc_q）")
 
     # ── 判别器（MPD）：优先加载 MeloTTS 官方 D.pth，缺省随机初始化 ──
@@ -652,9 +710,10 @@ def melo_finetune(
     _pp = probe_params or {}
     _p_ns = float(_pp.get("noise_scale", 0.667))
     _p_nsw = float(_pp.get("noise_scale_w", 0.8))
-    _p_ls = float(_pp.get("length_scale", 1.0))
+    _p_ls = (float(bake_length_scale) if bake_length_scale is not None
+             else float(_pp.get("length_scale", 1.0)))
     # P1 复审：探针与导出共用同一个 sdp_ratio（旧版恒 0 → noiseScaleW 死输入）
-    _p_sdp = inference_sdp_ratio()
+    _p_sdp = sdp_ratio
     _log(f"探针采样参数：ns={_p_ns} nsw={_p_nsw} ls={_p_ls} sdp_ratio={_p_sdp:.2f}"
          "（训练前标定估计，与交付同源）")
     cer_strikes: list[float] = []
@@ -693,6 +752,52 @@ def melo_finetune(
             _log(f"声纹联合择优不可用（退回 gap+CER+LTAS 择优）：{e}")
             _spk = None
             _spk_target = None
+
+    # ── 可微音色损失（speaker_loss_weight > 0 且存在真声切片时启用）──
+    # 说明：不是 CAM++ ONNX 反传（ONNX 不可微），而是对生成波形与真声锚点
+    # 计算 log-mel 包络（时间均值 + 标准差，去整体电平后余弦）的可微代理；
+    # 与探针侧 CAM++/cepstral 声纹余弦互补：训练期提供梯度，探针侧负责选模。
+    def _logmel_feat(mel: torch.Tensor) -> torch.Tensor:
+        logmel = torch.log(torch.clamp(mel, min=1e-5))
+        logmel = logmel - logmel.mean(dim=(1, 2), keepdim=True)
+        mean = logmel.mean(dim=2)
+        std = logmel.std(dim=2, unbiased=False)
+        return F.normalize(torch.cat([mean, std], dim=1), dim=1, eps=1e-6)
+
+    _spk_feat_target: torch.Tensor | None = None
+    if speaker_loss_weight > 0.0 and _ref_paths:
+        try:
+            import soundfile as _sf2
+            _feats: list[torch.Tensor] = []
+            with torch.no_grad():
+                for rp in _ref_paths[:12]:
+                    try:
+                        _w, _sr = _sf2.read(str(rp), dtype="float32", always_2d=True)
+                        _w = _w.mean(axis=1)
+                        if int(_sr) != SR:
+                            _w = _rs(_w, int(_sr), SR)
+                        if _w.size < N_FFT:
+                            continue
+                        _wt = torch.from_numpy(
+                            np.asarray(_w, dtype=np.float32)).unsqueeze(0).to(dev)
+                        _mel_t = mel_spectrogram_torch(
+                            _wt, N_FFT, N_MEL, SR, HOP, WIN, 0.0, None,
+                            center=False)
+                        _feats.append(_logmel_feat(_mel_t).squeeze(0).cpu())
+                    except Exception:  # noqa: BLE001 —— 单条真声失败不拖垮
+                        continue
+            if _feats:
+                _stack = torch.stack(_feats, 0)
+                _spk_feat_target = F.normalize(
+                    _stack.mean(0, keepdim=True), dim=1, eps=1e-6).to(dev)
+                _log(f"音色损失：真声目标 {len(_feats)} 条，权重 "
+                     f"{speaker_loss_weight:.2f}（log-mel 包络余弦）")
+            else:
+                _log("音色损失：真声切片读取失败，本次跳过")
+        except Exception as e:  # noqa: BLE001 —— 音色损失不可用不影响训练
+            _log(f"音色损失不可用（本次跳过）：{e}")
+    elif speaker_loss_weight > 0.0:
+        _log("音色损失：未发现真声切片（corpus/reference），本次跳过")
 
     def _train_mode() -> None:
         _set_train_mode(net, freeze_dp, train_sdp)
@@ -821,6 +926,9 @@ def melo_finetune(
     best = {"gap": None, "cer": None, "ltas": None, "spk": None, "val_mel": None,
             "cer_worst": None, "score": 1e9, "state": None, "d_state": None,
             "ep": 0}
+    probe_hist: list[dict] = []
+    _early_spk_eps = max(0.0, _env_float("MTTS_EARLY_STOP_SPK_EPS", 0.003))
+    _early_score_eps = max(0.0, _env_float("MTTS_EARLY_STOP_SCORE_EPS", 0.02))
     losses_hist: list[float] = []
     t0 = time.time()
     g_path = Path(out_dir) / "G_melo_ft.pth"
@@ -858,6 +966,7 @@ def melo_finetune(
     for ep in range(1, epochs + 1):
         _train_mode()
         run = 0.0
+        run_spk = 0.0
         nb = 0
         for batch in dl:
             batch = {k: (v.to(dev) if torch.is_tensor(v) else v)
@@ -911,6 +1020,15 @@ def melo_finetune(
                 loss_gen, _ = generator_loss(d_g2)
                 loss = loss + loss_fm + loss_gen
 
+            # 可微音色代理损失：生成波形 vs 真声锚点的 log-mel 包络余弦
+            # （speaker_loss_weight=0 或无真声切片时完全跳过，不改变旧行为）。
+            if _spk_feat_target is not None and speaker_loss_weight > 0.0:
+                _feat = _logmel_feat(y_hat_mel)
+                _cos = (_feat * _spk_feat_target).sum(dim=1)
+                _spk_term = (1.0 - _cos).mean()
+                loss = loss + speaker_loss_weight * _spk_term
+                run_spk += float(_spk_term.item())
+
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(
@@ -920,12 +1038,17 @@ def melo_finetune(
             nb += 1
         losses_hist.append(round(run / max(nb, 1), 3))
         if ep == 1 or ep % 2 == 0:
-            _log(f"epoch {ep}/{epochs} loss {losses_hist[-1]:.3f} "
+            _spk_note = (f" spk {run_spk / max(nb, 1):.4f}"
+                         if _spk_feat_target is not None else "")
+            _log(f"epoch {ep}/{epochs} loss {losses_hist[-1]:.3f}{_spk_note} "
                  f"({time.time() - t0:.0f}s)")
         if ep % probe_every == 0 or ep == epochs:
             gap, cer, ltas_db, spk_cos, cer_worst = _probe(f"ep{ep}")
             val_mel = _val_mel()
             score = _combined_score(gap, cer, ltas_db, val_mel, spk_cos)
+            probe_hist.append({"ep": ep, "gap": gap, "cer": cer,
+                               "ltas": ltas_db, "val_mel": val_mel,
+                               "spk_cos": spk_cos, "score": score})
             if best["state"] is None or score < float(best["score"]) - 1e-6:
                 best = {"gap": gap, "cer": cer, "ltas": ltas_db,
                         "spk": spk_cos, "val_mel": val_mel, "score": score,
@@ -961,14 +1084,40 @@ def melo_finetune(
                             "建议改用「真声优先」补齐 TTS 语料")
                 elif cer_strikes:
                     cer_strikes.clear()
-            # 提前收敛：至少跑够 40 轮再判，避免「音区恰好对上、音色还没学」
+            # 提前收敛：至少跑够 40 轮，且 F0/CER 达标 **同时** 音色相似度 /
+            # 验证集已进入平台期 —— 旧实现只看 F0/CER，40 轮后可能音色还没
+            # 学稳就 break。现在若声纹仍在上升会继续训练，避免提前停训。
             if (target_f0 > 0 and gap <= max_gap
                     and (cer is None or cer <= 0.15)
                     and ep >= min(epochs, 40)):
-                _log(f"音区/可懂度达标（gap {gap:.2f} ≤ {max_gap}，"
-                     f"CER {'—' if cer is None else f'{cer:.3f}'}）"
-                     f"于 epoch {ep}，提前收敛")
-                break
+                _spk_vals = [float(h["spk_cos"]) for h in probe_hist
+                             if h.get("spk_cos") is not None]
+                _score_vals = [float(h["score"]) for h in probe_hist]
+                _val_vals = [float(h["val_mel"]) for h in probe_hist
+                             if h.get("val_mel") is not None]
+                _score_ok = _plateau(_score_vals, lower_is_better=True,
+                                     eps=_early_score_eps)
+                if _spk_vals:
+                    _spk_ok = (_spk_vals[-1] >= early_stop_min_spk
+                               and _plateau(_spk_vals, lower_is_better=False,
+                                            eps=_early_spk_eps))
+                    _timbre_note = (f"声纹cos {_spk_vals[-1]:.4f} ≥ "
+                                    f"{early_stop_min_spk:.3f} 且平台"
+                                    f"（±{_early_spk_eps:.3f}）")
+                else:
+                    _spk_ok = (_plateau(_val_vals, lower_is_better=True,
+                                        eps=0.003) if _val_vals else _score_ok)
+                    _timbre_note = ("声纹不可用，改判验证集 mel 平台"
+                                    if _val_vals else "声纹不可用，改判综合分平台")
+                if _spk_ok and _score_ok:
+                    _log(f"音区/可懂度达标且{_timbre_note}"
+                         f"（gap {gap:.2f} ≤ {max_gap}，"
+                         f"CER {'—' if cer is None else f'{cer:.3f}'}）"
+                         f"于 epoch {ep}，提前收敛")
+                    break
+                _cos_txt = f"{_spk_vals[-1]:.4f}" if _spk_vals else "—"
+                _log(f"音区/可懂度已达标但音色/验证集仍在改善或未达最低声纹线"
+                     f"（cos {_cos_txt}，score {score:.2f}），继续训练")
 
     if best["state"] is not None and best["ep"] != ep:
         net.load_state_dict({k: v.to(dev) for k, v in best["state"].items()})
@@ -999,7 +1148,10 @@ def melo_finetune(
         "probe_spk_cos": best.get("spk"),
         "val_mel": best.get("val_mel"),
         "train_sdp": bool(train_sdp),
-        "sdp_ratio": inference_sdp_ratio(),
+        "sdp_ratio": sdp_ratio,
+        "bake_length_scale": bake_length_scale,
+        "speaker_loss_weight": speaker_loss_weight,
+        "freeze_emb": bool(freeze_emb),
         "samples": kept, "device": dev,
         "seconds": round(time.time() - t0, 1),
     }
@@ -1028,7 +1180,7 @@ class _ExportWrap(torch.nn.Module):
         # 无法靠端侧参数补偿 —— bake_length_scale 给定时忽略输入、用图内
         # 常量（端侧传什么都不影响，语速完全由包决定）。None=保留输入。
         self.bake_ls = (float(max(0.5, min(3.0, bake_length_scale)))
-                        if bake_length_scale else None)
+                        if bake_length_scale is not None else None)
 
     def forward(self, x, x_lengths, tones, sid, noise_scale, length_scale,
                 noise_scale_w):
@@ -1104,7 +1256,9 @@ def melo_export_onnx(
     # 序列全部变成 256（4 行 language_emb 直接越界——踩过）
     wrap = _ExportWrap(net, sdp_ratio=sdp_ratio,
                        bake_length_scale=bake_length_scale)
-    _log(f"导出：sdp_ratio={wrap.sdp_ratio:.2f}（noiseScaleW 输入恢复生效）")
+    _log(f"导出：sdp_ratio={wrap.sdp_ratio:.2f}（noiseScaleW 输入恢复生效）；"
+         f"bake_length_scale="
+         f"{'None（保留 length_scale 输入）' if wrap.bake_ls is None else f'{wrap.bake_ls:.3f}（图内锁速）'}")
     x = torch.randint(0, 100, (1, 50), dtype=torch.int64)
     xl = torch.tensor([50], dtype=torch.int64)
     tn = torch.randint(0, 11, (1, 50), dtype=torch.int64)
@@ -1159,7 +1313,8 @@ def melo_export_onnx(
         e.key, e.value = k, v
     onnx.save(mo, str(out))
     return {"onnx": str(out), "bytes": out.stat().st_size,
-            "meta": meta, "n_speakers": rows}
+            "meta": meta, "n_speakers": rows,
+            "sdp_ratio": wrap.sdp_ratio, "bake_length_scale": wrap.bake_ls}
 
 
 def quantize_melo_onnx(

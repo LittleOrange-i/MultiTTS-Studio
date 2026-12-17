@@ -5,6 +5,7 @@
     python -m mtts_engine sources --spec '<json>'
     python -m mtts_engine build  --spec '<json>' | --spec-file <path>
     python -m mtts_engine synth  --spec '<json>'
+    python -m mtts_engine prepare-dataset --data-dir <dir> --spec-file <path>
 """
 from __future__ import annotations
 
@@ -168,6 +169,41 @@ def cmd_build(args) -> None:
     run_build(spec)
 
 
+def cmd_prepare_dataset(args) -> None:
+    from .dataset import prepare_real_voice_dataset
+    spec = _parse_spec(args)
+    if args.data_dir and not spec.get("data_dir"):
+        spec["data_dir"] = args.data_dir
+    report = prepare_real_voice_dataset(spec)
+    extra = {}
+    if report.get("manifest"):
+        extra = {"manifest": report["manifest"], "speakers": report.get("speakers")}
+    else:
+        extra = {
+            "transcripts_jsonl": str(Path(report["out_dir"]) / "transcripts.jsonl"),
+            "transcripts_tsv": str(Path(report["out_dir"]) / "transcripts.tsv"),
+        }
+    done(out_dir=report["out_dir"], summary=report["summary"], **extra)
+
+
+def cmd_autoloop(args) -> None:
+    from .autoloop import run_autoloop
+    spec = _parse_spec(args)
+    if args.data_dir and not spec.get("data_dir"):
+        spec["data_dir"] = args.data_dir
+    summary = run_autoloop(spec)
+    done(autoloop=summary)
+
+
+def cmd_autoloop_multi(args) -> None:
+    from .autoloop import run_autoloop_multi
+    spec = _parse_spec(args)
+    if args.data_dir and not spec.get("data_dir"):
+        spec["data_dir"] = args.data_dir
+    summary = run_autoloop_multi(spec)
+    done(autoloop_multi=summary)
+
+
 def cmd_synth(args) -> None:
     from .audio_io import save_wav
     from .vits import TextFrontend, VitsModel
@@ -234,10 +270,16 @@ def main(argv=None) -> int:
     p = sub.add_parser("sources", parents=[common]); p.add_argument("--spec", default="{}"); p.add_argument("--spec-file")
     p = sub.add_parser("build", parents=[common]); p.add_argument("--spec", default="{}"); p.add_argument("--spec-file")
     p = sub.add_parser("synth", parents=[common]); p.add_argument("--spec", default="{}"); p.add_argument("--spec-file")
+    p = sub.add_parser("prepare-dataset", parents=[common]); p.add_argument("--spec", default="{}"); p.add_argument("--spec-file")
+    p = sub.add_parser("autoloop", parents=[common]); p.add_argument("--spec", default="{}"); p.add_argument("--spec-file")
+    p = sub.add_parser("autoloop-multi", parents=[common]); p.add_argument("--spec", default="{}"); p.add_argument("--spec-file")
     args = ap.parse_args(argv)
     try:
         {"probe": cmd_probe, "gpu-check": cmd_gpu_check, "sources": cmd_sources,
-         "build": cmd_build, "synth": cmd_synth}[args.cmd](args)
+         "build": cmd_build, "synth": cmd_synth,
+         "prepare-dataset": cmd_prepare_dataset,
+         "autoloop": cmd_autoloop,
+         "autoloop-multi": cmd_autoloop_multi}[args.cmd](args)
         return 0
     except Exception as e:  # noqa: BLE001
         fail(f"{type(e).__name__}: {e}", traceback=traceback.format_exc(limit=6))

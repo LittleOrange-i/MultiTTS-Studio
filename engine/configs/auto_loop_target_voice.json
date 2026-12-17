@@ -1,0 +1,91 @@
+{
+  "name": "target-voice-autoloop",
+  "dataset_dir": "dist/real-voice-dataset-curated",
+  "include_prefixes": ["ref-0-", "ref-1-", "ref-2-"],
+  "data_dir": "C:/Users/30264/Desktop/MultiTTS-Studio",
+  "out_dir": "dist/auto-loop",
+  "voice_code": "realvoice",
+  "voice_name": "真实音色",
+  "speaker_id": 256,
+  "sample_rate": 44100,
+  "gender": 1,
+  "allow_real_only": false,
+  "clone_corpus": {
+    "enabled": true,
+    "source": {
+      "kind": "gsv",
+      "endpoint": "http://127.0.0.1:9880/tts",
+      "ref_text": ""
+    },
+    "ref_audio": "",
+    "corpus_size": 100,
+    "stage1_epochs": 120,
+    "stage2_epochs": 32,
+    "stage1_freeze_dp": false,
+    "freeze_emb_stage2": true,
+    "asr_gate_cer": 0.2,
+    "force_regenerate": false
+  },
+  "desc": "目标参考音色离线语音包（GPT-SoVITS/IndexTTS 克隆语料两阶段蒸馏）",
+  "thresholds": {
+    "cer_median_max": 0.05,
+    "cer_mean_max": 0.12,
+    "cer_max_max": 0.60,
+    "cer_bad_ratio_max": 0.10,
+    "f0_gap_max_semitones": 2.0,
+    "ltas_max_db": 3.0,
+    "speaker_cos_min": 0.64,
+    "speaker_cos_self_ratio": 0.9,
+    "noise_floor_dbfs_max": -50.0,
+    "clip_pct_max": 0.5,
+    "min_rms": 0.0001,
+    "max_peak": 0.99,
+    "min_duration_s": 0.15
+  },
+  "training": {
+    "epochs": 40,
+    "lr": 0.0001,
+    "batch_size": 2,
+    "freeze_dp": true,
+    "freeze_emb": false,
+    "speaker_loss_weight": 0.5,
+    "use_gan": false,
+    "device": "auto"
+  },
+  "export": {
+    "sdp_ratio": 0.0,
+    "bake_length_scale": 1.35
+  },
+  "delivery": {
+    "noise_scale": 0.2,
+    "noise_scale_w": 0.8,
+    "length_scale": 1.0
+  },
+  "eval": {
+    "texts": [
+      "今天天气很好",
+      "你好，世界！",
+      "首先呢就是这一轮全球金融动荡的表现",
+      "深入的分析这一次",
+      "全球金融动荡背后的根源",
+      "重点呢想谈三个问题",
+      "我们明天一起去公园散步吧。"
+    ],
+    "trials_per_text": 2,
+    "measure_baseline": true,
+    "probe_text_for_noise": "今天天气很好"
+  },
+  "probe_texts": [
+    "今天天气很好",
+    "你好，世界！",
+    "首先呢就是这一轮全球金融动荡的表现"
+  ],
+  "loop": {
+    "max_iterations": 4,
+    "max_epochs": 120,
+    "min_epochs": 12,
+    "allow_material_limited_pass": false,
+    "material_min_seconds": 120.0,
+    "min_cos_gain": null
+  }
+}

@@ -49,6 +49,11 @@ python -m mtts_engine build --data-dir "<数据目录>" --spec-file build.json
 
 # 用交付态模型合成一句试听
 python -m mtts_engine synth --spec '{"model":"<模型目录>/model.onnx","sid":174,"text":"今天天气很好","out":"preview.wav"}'
+
+# 真实人声数据集：净化 → VAD 切片 → Paraformer-zh 转写
+# 输出 reference/*.wav（PCM_16/44.1k/mono）+ transcripts.jsonl/.tsv + report.json
+python -m mtts_engine prepare-dataset --data-dir "<数据目录>" \
+  --spec-file engine/configs/real_voice_dataset.json
 ```
 
 `build.json` 示例：

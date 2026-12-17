@@ -1,0 +1,52 @@
+{
+  "name": "real-voice-dataset-curated",
+  "source_repo": "csukuangfj/sherpa-onnx-paraformer-zh-2023-09-14",
+  "source_url": "https://hf-mirror.com/csukuangfj/sherpa-onnx-paraformer-zh-2023-09-14/tree/main/test_wavs",
+  "asr_model_label": "sherpa-onnx-paraformer-zh-2023-09-14 (int8)",
+  "raw_dir": "dist/real-voice-dataset/raw",
+  "out_dir": "dist/real-voice-dataset-curated",
+  "data_dir": "C:/Users/30264/Desktop/MultiTTS-Studio",
+  "sr": 44100,
+  "denoise": true,
+  "max_clip_s": 10.0,
+  "max_segments": null,
+  "asr": true,
+  "asr_threads": 2,
+  "normalize_numbers": true,
+  "min_text_chars": 2,
+  "separation": {
+    "engine": "none",
+    "model": "htdemucs",
+    "command": null
+  },
+  "filters": {
+    "min_duration_s": 0.8,
+    "max_duration_s": 10.0,
+    "min_text_chars": 2,
+    "min_chars_per_sec": 0.6,
+    "max_chars_per_sec": 9.0,
+    "min_snr_db": 12.0,
+    "max_noise_floor_dbfs": -40.0,
+    "max_clip_pct": 1.0,
+    "max_silence_ratio": 0.85,
+    "max_spectral_flatness_db": -8.0,
+    "max_char_ratio": 0.45,
+    "max_repeat_run": 3,
+    "min_unique_char_ratio": 0.3,
+    "banned_phrases": [
+      "字幕", "请不吝点赞", "订阅", "打赏", "明镜", "感谢观看",
+      "谢谢观看", "Amara", "字幕由", "校对", "翻译"
+    ]
+  },
+  "speaker": {
+    "mode": "dominant",
+    "target_ref": null,
+    "cluster_threshold": null,
+    "min_target_cos": null,
+    "min_centroid_cos": null,
+    "min_self_consistency": null
+  },
+  "dedupe_text": true,
+  "keep_rejected_wavs": true,
+  "asr_all_candidates": false
+}

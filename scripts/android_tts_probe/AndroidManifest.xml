@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.mtts.deviceprobe">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35" />
+    <!-- Android 11+ 包可见性：允许发现 MultiTTS 的 TTS_SERVICE 引擎 -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+    <application android:label="MTTS TTS Probe"
+        android:allowBackup="false"
+        android:debuggable="true">
+        <activity android:name=".ProbeActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

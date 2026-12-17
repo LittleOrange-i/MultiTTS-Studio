@@ -242,7 +242,8 @@ def _split_long_clip(seg: np.ndarray, sr: int, *,
 
 def slice_reference(path: str | Path, sr: int = 44100,
                     max_segments: int | None = None,
-                    max_clip_s: float = 10.0):
+                    max_clip_s: float = 10.0,
+                    max_clips: int = 300):
     """解码并按 VAD 切成若干片段，返回 (片段波形列表, 质检报告)。
 
     ⚠️ 默认采样率 **44100**（2026-12-12 Phase 1）：melo 底模是 44.1 kHz，
@@ -275,6 +276,7 @@ def slice_reference(path: str | Path, sr: int = 44100,
     segs = energy_vad(wav, sr)
     clips = []
     dropped = 0
+    max_clips = max(1, int(max_clips))
     for a, b in segs[:max_segments]:
         seg = wav[int(a * sr): int(b * sr)]
         if seg.size < sr * 0.8:
@@ -287,9 +289,9 @@ def slice_reference(path: str | Path, sr: int = 44100,
                 dropped += 1
                 continue
             clips.append(part)
-            if len(clips) >= 300:
+            if len(clips) >= max_clips:
                 break
-        if len(clips) >= 300:
+        if len(clips) >= max_clips:
             break
     if not clips:
         detail = f"（{dropped} 个候选片段均未通过质检：噪声/近静音/削波）" if dropped else ""

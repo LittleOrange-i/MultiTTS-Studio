@@ -1,0 +1,16 @@
+{
+  "name": "real-voice-dataset",
+  "source_repo": "csukuangfj/sherpa-onnx-paraformer-zh-2023-09-14",
+  "source_url": "https://hf-mirror.com/csukuangfj/sherpa-onnx-paraformer-zh-2023-09-14/tree/main/test_wavs",
+  "asr_model_label": "sherpa-onnx-paraformer-zh-2023-09-14 (int8)",
+  "raw_dir": "dist/real-voice-dataset/raw",
+  "out_dir": "dist/real-voice-dataset",
+  "sr": 44100,
+  "denoise": true,
+  "max_clip_s": 10.0,
+  "max_segments": null,
+  "asr": true,
+  "asr_threads": 2,
+  "normalize_numbers": true,
+  "min_text_chars": 2
+}
