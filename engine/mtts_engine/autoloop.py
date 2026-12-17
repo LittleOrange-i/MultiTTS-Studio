@@ -79,9 +79,8 @@ DEFAULT_SPEC: dict[str, Any] = {
     "gender": 1,
     "desc": "目标参考音色离线语音包（全自动闭环构建）",
     # 直接拿少量真声微调 MeloTTS 不是音色克隆（2026-12-17 实测教训）：
-    # 默认拒绝 real_only；必须配置 clone_corpus（GPT-SoVITS/IndexTTS 等零样本
-    # 克隆模型生成 10~30 分钟同音色语料）走两阶段蒸馏，或显式允许实验草稿。
-    "allow_real_only": False,
+    # 必须配置 clone_corpus（GPT-SoVITS/IndexTTS 等零样本克隆模型生成 10~30
+    # 分钟同音色语料）走两阶段蒸馏；real-only 代码已删除。
     "clone_corpus": {
         "enabled": False,
         "source": {
@@ -962,6 +961,85 @@ def _evenly_sample(rows: list, n: int) -> list:
     return [rows[i] for i in idxs]
 
 
+def _pick_prompt_ref(pairs: list[tuple[str, str]], target_s: float = 5.0) -> tuple[str, str]:
+    """为克隆模型挑选 3~8 秒（最接近 target_s）的参考切片作为 prompt。"""
+    import soundfile as sf
+    best = None
+    best_d = 1e9
+    for w, t in pairs:
+        try:
+            d = float(sf.info(w).duration)
+        except Exception:
+            continue
+        if 2.0 <= d <= 10.0 and abs(d - target_s) < best_d:
+            best, best_d = (w, t), abs(d - target_s)
+    return best or pairs[0]
+
+
+def _generate_zipvoice_pairs(cc: dict, cfg: dict, ref_audio: str, ref_text: str,
+                             corpus_dir: Path, texts: list[str]) -> list[tuple[str, str]]:
+    """本机 CPU 可用的零样本克隆源：sherpa-onnx ZipVoice（参考音频+文字稿条件化）。"""
+    import sherpa_onnx
+    import soundfile as sf
+
+    if not ref_audio or not ref_text.strip():
+        raise RuntimeError("ZipVoice 零样本克隆需要参考音频 ref_audio 及其文字稿 ref_text")
+    src = cc.get("source") or {}
+    data_dir = Path(str(cfg.get("data_dir") or ""))
+    md = Path(str(src.get("model_dir") or (
+        data_dir / "models" / "zipvoice" / "sherpa-onnx-zipvoice-distill-int8-zh-en-emilia")))
+    vocoder = Path(str(src.get("vocoder") or (data_dir / "models" / "zipvoice" / "vocos_24khz.onnx")))
+    lexicon_en = Path(str(src.get("lexicon_en") or (data_dir / "models" / "zipvoice" / "lexicon-en-us.txt")))
+    enc = md / "encoder.int8.onnx"
+    dec = md / "decoder.int8.onnx"
+    if not enc.is_file():
+        enc = md / "encoder.onnx"
+    if not dec.is_file():
+        dec = md / "decoder.onnx"
+    for p in (md / "tokens.txt", md / "lexicon.txt", enc, dec, vocoder, lexicon_en):
+        if not Path(p).is_file():
+            raise RuntimeError(f"ZipVoice 模型文件缺失：{p}")
+    ref_wav, ref_sr = sf.read(ref_audio, always_2d=True)
+    ref_wav = ref_wav.mean(axis=1).astype(np.float32)
+    tts = sherpa_onnx.OfflineTts(sherpa_onnx.OfflineTtsConfig(
+        model=sherpa_onnx.OfflineTtsModelConfig(
+            zipvoice=sherpa_onnx.OfflineTtsZipvoiceModelConfig(
+                tokens=str(md / "tokens.txt"),
+                encoder=str(enc),
+                decoder=str(dec),
+                vocoder=str(vocoder),
+                lexicon=f"{md / 'lexicon.txt'},{lexicon_en}",
+            ),
+            num_threads=int(src.get("num_threads") or 8),
+            debug=False,
+            provider="cpu",
+        ),
+    ))
+    out_dir = corpus_dir / "zipvoice"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pairs: list[tuple[str, str]] = []
+    for i, text in enumerate(texts):
+        try:
+            gc = sherpa_onnx.GenerationConfig()
+            gc.sid = 0
+            gc.speed = 1.0
+            gc.reference_audio = ref_wav.tolist()
+            gc.reference_sample_rate = int(ref_sr)
+            gc.reference_text = ref_text
+            audio = tts.generate(text, gc)
+            w = np.asarray(audio.samples, dtype=np.float32).reshape(-1)
+            if w.size == 0:
+                continue
+            p = out_dir / f"zv-{i:04d}.wav"
+            sf.write(str(p), w, int(audio.sample_rate), subtype="PCM_16")
+            pairs.append((str(p), text))
+            _say(f"ZipVoice 克隆合成 {i + 1}/{len(texts)} "
+                 f"({w.size / max(1, int(audio.sample_rate)):.2f}s)")
+        except Exception as e:  # noqa: BLE001
+            _say(f"ZipVoice 第 {i + 1} 句失败：{type(e).__name__}: {e}")
+    return pairs
+
+
 def _prepare_clone_corpus(cfg: dict, ctx: dict, out_dir: Path) -> dict | None:
     """按 GPT-SoVITS/IndexTTS 思路，用零样本克隆模型生成目标音色大语料。
 
@@ -1013,26 +1091,31 @@ def _prepare_clone_corpus(cfg: dict, ctx: dict, out_dir: Path) -> dict | None:
 
     src_cfg["kind"] = kind
     src_cfg["ref_text"] = ref_text
-    source = build_source({
-        "source": src_cfg,
-        "data_dir": cfg.get("data_dir"),
-        "ref_audio": ref_audio,
-    })
-    chk = source.check()
-    if not chk.get("available"):
-        details = chk.get("details") or {}
-        raise RuntimeError(
-            f"克隆语料来源不可用（{source.label}）：{chk.get('reason')}；"
-            f"{details.get('fix', '')} —— 没有零样本克隆语料时，"
-            "MeloTTS 单音色底模直接微调真声无法克隆目标音色（实测教训），"
-            "已拒绝继续；请启动克隆服务（如 GPT-SoVITS api_v2 / IndexTTS）"
-            "或在明确只做实验草稿时设置 allow_real_only=true。")
     corpus_size = max(1, min(int(cc.get("corpus_size") or 100), len(CORPUS_TEXTS)))
     texts = list(CORPUS_TEXTS[:corpus_size])
-    _say(f"生成克隆语料：{source.label}，{corpus_size} 句，参考={Path(ref_audio).name if ref_audio else '-'}")
-    pairs = source.generate_pairs(
-        texts, ref_audio, corpus_dir,
-        lambda d, t, m, **kw: _say(f"克隆语料 {d}/{t} {m}"))
+    if kind == "zipvoice":
+        _say(f"生成克隆语料：ZipVoice(CPU)，{corpus_size} 句，参考={Path(ref_audio).name if ref_audio else '-'}")
+        pairs = _generate_zipvoice_pairs(cc, cfg, ref_audio, ref_text, corpus_dir, texts)
+        source_kind, source_label = "zipvoice", "ZipVoice (sherpa-onnx CPU)"
+    else:
+        source = build_source({
+            "source": src_cfg,
+            "data_dir": cfg.get("data_dir"),
+            "ref_audio": ref_audio,
+        })
+        chk = source.check()
+        if not chk.get("available"):
+            details = chk.get("details") or {}
+            raise RuntimeError(
+                f"克隆语料来源不可用（{source.label}）：{chk.get('reason')}；"
+                f"{details.get('fix', '')} —— 没有零样本克隆语料时，"
+                "MeloTTS 单音色底模直接微调真声无法克隆目标音色（实测教训），"
+                "已拒绝继续；请启动克隆服务（如 GPT-SoVITS api_v2 / IndexTTS）后重跑。")
+        _say(f"生成克隆语料：{source.label}，{corpus_size} 句，参考={Path(ref_audio).name if ref_audio else '-'}")
+        pairs = source.generate_pairs(
+            texts, ref_audio, corpus_dir,
+            lambda d, t, m, **kw: _say(f"克隆语料 {d}/{t} {m}"))
+        source_kind, source_label = source.kind, source.label
     raw_n = len(pairs)
     gate = float(cc.get("asr_gate_cer") or 0.0)
     asr = ctx.get("asr")
@@ -1060,7 +1143,7 @@ def _prepare_clone_corpus(cfg: dict, ctx: dict, out_dir: Path) -> dict | None:
             f"克隆语料有效条数不足（{len(kept)}/{raw_n}，ASR gate={gate}）："
             "请检查克隆服务/参考文本/参考音频")
     data = {
-        "source": {"kind": source.kind, "label": source.label},
+        "source": {"kind": source_kind, "label": source_label},
         "ref_audio": ref_audio, "ref_text": ref_text,
         "pairs": kept, "raw": raw_n, "dropped": dropped,
     }
@@ -1083,17 +1166,17 @@ def _build_iteration(cfg: dict, iter_dir: Path, ctx: dict,
     sid = int(cfg["speaker_id"])
     sr = int(cfg["sample_rate"])
     clone = ctx.get("clone_corpus")
-    route = "two_stage_clone" if clone else "real_only"
-    if not clone and not bool(cfg.get("allow_real_only", False)):
+    route = "two_stage_clone" if clone else "invalid_real_only"
+    if not clone:
         raise RuntimeError(
-            "未配置 clone_corpus 且 allow_real_only=false：直接拿少量真声微调 "
-            "MeloTTS 单音色底模不是音色克隆（2026-12-17 实测听感完全不像本人）；"
-            "请配置 clone_corpus（GPT-SoVITS api_v2 / IndexTTS 等零样本克隆生成语料）"
-            "走两阶段蒸馏，或显式 allow_real_only=true 仅作实验草稿。")
+            "未配置 clone_corpus：直接拿少量真声微调 MeloTTS 单音色底模不是音色克隆"
+            "（2026-12-17 实测听感完全不达标），real-only 路线已删除。"
+            "请配置 clone_corpus（GPT-SoVITS api_v2 / IndexTTS 等零样本克隆生成"
+            "同音色大语料）走两阶段蒸馏。")
     train_sig = _json_sig({
         "training": tr, "route": route,
-        "clone_kept": len(clone["pairs"]) if clone else 0,
-        "clone_ref": (clone or {}).get("ref_audio"),
+        "clone_kept": len(clone["pairs"]),
+        "clone_ref": clone.get("ref_audio"),
     })
     checkpoint = None
     ft_result = None
@@ -1105,12 +1188,6 @@ def _build_iteration(cfg: dict, iter_dir: Path, ctx: dict,
             checkpoint = str(cp)
             ft_result = prev_state.get("finetune_result")
             reused = True
-    if checkpoint is None and prev_state is None and ctx.get("initial_checkpoint"):
-        icp = Path(ctx["initial_checkpoint"])
-        if icp.is_file():
-            checkpoint = str(icp)
-            reused = True
-            ft_result = {"reused_checkpoint": str(icp)}
 
     if checkpoint is None:
         target_ltas = (np.asarray(ctx["ref"]["ltas_bands_db"], dtype=np.float64)
@@ -1132,58 +1209,46 @@ def _build_iteration(cfg: dict, iter_dir: Path, ctx: dict,
             use_gan=bool(tr.get("use_gan", False)),
             device=str(tr.get("device", "auto")),
         )
-        if clone:
-            cc = cfg.get("clone_corpus") or {}
-            real_rows = list(zip(ctx["wavs"], ctx["texts"]))
-            synth_rows = list(clone["pairs"])
-            s1_epochs = int(cc.get("stage1_epochs") or tr.get("epochs") or 120)
-            s2_epochs = int(cc.get("stage2_epochs") or max(12, s1_epochs // 4))
-            s1_rows = synth_rows + real_rows
-            _say(f"两阶段克隆蒸馏（{route}）：阶段1 {len(s1_rows)} 条"
-                 f"（克隆 {len(synth_rows)} + 真声锚点 {len(real_rows)}）/ {s1_epochs} epochs")
-            with _capture(iter_dir / "finetune_stage1.log"):
-                ft1 = melo_finetune(
-                    corpus_wavs=[w for w, _ in s1_rows],
-                    corpus_texts=[t for _, t in s1_rows],
-                    out_dir=iter_dir / "finetuned_stage1",
-                    epochs=s1_epochs, lr=float(tr["lr"]),
-                    freeze_dp=bool(cc.get("stage1_freeze_dp", False)),
-                    freeze_emb=False,
-                    **common)
-            s2_real = real_rows * 2
-            s2_synth = _evenly_sample(synth_rows, len(real_rows))
-            s2_rows = s2_real + s2_synth
-            _say(f"两阶段克隆蒸馏：阶段2 {len(s2_rows)} 条"
-                 f"（真声×2 {len(s2_real)} + 克隆抽稀 {len(s2_synth)}）/ {s2_epochs} epochs，"
-                 f"freeze_dp=True freeze_emb={bool(cc.get('freeze_emb_stage2', True))}")
-            with _capture(iter_dir / "finetune.log"):
-                ft2 = melo_finetune(
-                    corpus_wavs=[w for w, _ in s2_rows],
-                    corpus_texts=[t for _, t in s2_rows],
-                    out_dir=iter_dir / "finetuned",
-                    epochs=s2_epochs, lr=float(tr["lr"]) * 0.5,
-                    freeze_dp=True,
-                    freeze_emb=bool(cc.get("freeze_emb_stage2", True)),
-                    resume_g_pth=ft1["g_pth"],
-                    **common)
-            ft = {**ft2, "two_stage": True,
-                  "stage1_best_epoch": ft1.get("best_epoch"),
-                  "stage1_probe_gap": ft1.get("probe_gap"),
-                  "stage1_probe_cer": ft1.get("probe_cer"),
-                  "stage1_probe_spk_cos": ft1.get("probe_spk_cos"),
-                  "seconds": round(float(ft1.get("seconds") or 0)
-                                   + float(ft2.get("seconds") or 0), 1)}
-        else:
-            _say(f"训练（{route} 实验草稿）：epochs={tr['epochs']} lr={tr['lr']} "
-                 f"freeze_dp={tr['freeze_dp']} w={tr['speaker_loss_weight']} device={tr['device']}")
-            with _capture(iter_dir / "finetune.log"):
-                ft = melo_finetune(
-                    corpus_wavs=ctx["wavs"], corpus_texts=ctx["texts"],
-                    out_dir=iter_dir / "finetuned",
-                    epochs=int(tr["epochs"]), lr=float(tr["lr"]),
-                    freeze_dp=bool(tr.get("freeze_dp", True)),
-                    freeze_emb=bool(tr.get("freeze_emb", False)),
-                    **common)
+        cc = cfg.get("clone_corpus") or {}
+        real_rows = list(zip(ctx["wavs"], ctx["texts"]))
+        synth_rows = list(clone["pairs"])
+        s1_epochs = int(cc.get("stage1_epochs") or tr.get("epochs") or 120)
+        s2_epochs = int(cc.get("stage2_epochs") or max(12, s1_epochs // 4))
+        s1_rows = synth_rows + real_rows
+        _say(f"两阶段克隆蒸馏（{route}）：阶段1 {len(s1_rows)} 条"
+             f"（克隆 {len(synth_rows)} + 真声锚点 {len(real_rows)}）/ {s1_epochs} epochs")
+        with _capture(iter_dir / "finetune_stage1.log"):
+            ft1 = melo_finetune(
+                corpus_wavs=[w for w, _ in s1_rows],
+                corpus_texts=[t for _, t in s1_rows],
+                out_dir=iter_dir / "finetuned_stage1",
+                epochs=s1_epochs, lr=float(tr["lr"]),
+                freeze_dp=bool(cc.get("stage1_freeze_dp", False)),
+                freeze_emb=False,
+                **common)
+        s2_real = real_rows * 2
+        s2_synth = _evenly_sample(synth_rows, len(real_rows))
+        s2_rows = s2_real + s2_synth
+        _say(f"两阶段克隆蒸馏：阶段2 {len(s2_rows)} 条"
+             f"（真声×2 {len(s2_real)} + 克隆抽稀 {len(s2_synth)}）/ {s2_epochs} epochs，"
+             f"freeze_dp=True freeze_emb={bool(cc.get('freeze_emb_stage2', True))}")
+        with _capture(iter_dir / "finetune.log"):
+            ft2 = melo_finetune(
+                corpus_wavs=[w for w, _ in s2_rows],
+                corpus_texts=[t for _, t in s2_rows],
+                out_dir=iter_dir / "finetuned",
+                epochs=s2_epochs, lr=float(tr["lr"]) * 0.5,
+                freeze_dp=True,
+                freeze_emb=bool(cc.get("freeze_emb_stage2", True)),
+                resume_g_pth=ft1["g_pth"],
+                **common)
+        ft = {**ft2, "two_stage": True,
+              "stage1_best_epoch": ft1.get("best_epoch"),
+              "stage1_probe_gap": ft1.get("probe_gap"),
+              "stage1_probe_cer": ft1.get("probe_cer"),
+              "stage1_probe_spk_cos": ft1.get("probe_spk_cos"),
+              "seconds": round(float(ft1.get("seconds") or 0)
+                               + float(ft2.get("seconds") or 0), 1)}
         checkpoint = str(ft["g_pth"])
         ft_result = _compact_ft(ft)
     else:
@@ -1524,7 +1589,7 @@ def _run_loop(cfg: dict, dataset_dir: Path, data_dir: Path,
         raise RuntimeError(f"缺少 MeloTTS 训练权重/配置：{train_dir}")
 
     transcript_map = {str(Path(w).resolve()): t for w, t in all_pairs}
-    ref_default = all_pairs[0][0]
+    ref_default, ref_text_default = _pick_prompt_ref(all_pairs)
     ctx: dict[str, Any] = {
         "cfg": cfg,
         "data_dir": data_dir,
@@ -1538,11 +1603,9 @@ def _run_loop(cfg: dict, dataset_dir: Path, data_dir: Path,
         "enc": enc,
         "asr": asr,
         "ref_audio_default": ref_default,
-        "ref_text_default": transcript_map.get(str(Path(ref_default).resolve()), ""),
+        "ref_text_default": ref_text_default,
         "transcript_map": transcript_map,
         "clone_corpus": None,
-        "initial_checkpoint": (str(_resolve(cfg["initial_checkpoint"], REPO_ROOT))
-                               if cfg.get("initial_checkpoint") else None),
         "baseline": None,
     }
     # 正确的音色克隆路线：零样本克隆模型生成同音色大语料 → 两阶段蒸馏。

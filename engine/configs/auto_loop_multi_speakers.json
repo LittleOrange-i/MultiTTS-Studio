@@ -1,7 +1,7 @@
 {
   "name": "a028-multi-package",
   "multi_dataset_dir": "dist/a028-curated",
-  "out_dir": "dist/a028-packages",
+  "out_dir": "dist/a028-clone-packages",
   "voice_code_prefix": "a028",
   "voice_name_prefix": "A028",
   "data_dir": "C:/Users/30264/Desktop/MultiTTS-Studio",
@@ -15,7 +15,6 @@
     "speaker_id": 256,
     "sample_rate": 44100,
     "gender": 1,
-    "allow_real_only": false,
     "clone_corpus": {
       "enabled": true,
       "source": {

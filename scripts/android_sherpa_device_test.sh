@@ -14,7 +14,7 @@
 #
 # 用法（Git Bash / Linux / macOS）：
 #   scripts/android_sherpa_device_test.sh
-#   scripts/android_sherpa_device_test.sh --serial <设备序列号> --package-zip dist/real-voice-run/真实音色.zip
+#   scripts/android_sherpa_device_test.sh --serial <设备序列号> --package-zip dist/MeloTTS-44k-ZH.zip
 #   scripts/android_sherpa_device_test.sh --build-only      # 无设备时只构建探针/APK 自检
 #
 # 依赖：
@@ -40,7 +40,7 @@ esac
 
 # ── 默认参数 ────────────────────────────────────────────────────────────────
 SERIAL="${ANDROID_SERIAL:-}"
-PKG_ZIP="$REPO_ROOT/dist/real-voice-run/真实音色.zip"
+PKG_ZIP="$REPO_ROOT/dist/MeloTTS-44k-ZH.zip"
 MODEL_DIR_OVERRIDE=""
 SID_OVERRIDE=""
 NS_OVERRIDE=""
@@ -73,7 +73,7 @@ usage() {
 
 选项：
   --serial <id>            指定 adb 设备序列号（默认：唯一在线设备）
-  --package-zip <path>     MultiTTS 离线包 zip（默认 dist/real-voice-run/真实音色.zip）
+  --package-zip <path>     MultiTTS 离线包 zip（默认 dist/MeloTTS-44k-ZH.zip）
   --model-dir <path>       原生探针使用的模型目录（默认从离线包解包提取）
   --sid <n>                覆盖 speakerId（默认从包内 param 解析）
   --noise-scale <f>        覆盖 noiseScale（默认包内值）

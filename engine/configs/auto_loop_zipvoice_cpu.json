@@ -1,0 +1,92 @@
+{
+  "name": "a028-spk02-zipvoice-cpu",
+  "dataset_dir": "dist/a028-curated/speakers/speaker_02",
+  "include_prefixes": [],
+  "data_dir": "C:/Users/30264/Desktop/MultiTTS-Studio",
+  "out_dir": "dist/zipvoice-cpu-test",
+  "voice_code": "a028_02_zv",
+  "voice_name": "A028 说话人3 ZipVoice蒸馏",
+  "speaker_id": 256,
+  "sample_rate": 44100,
+  "gender": 1,
+  "desc": "CPU 可行性测试：ZipVoice 零样本克隆语料 → 两阶段蒸馏 MeloTTS",
+  "clone_corpus": {
+    "enabled": true,
+    "source": {
+      "kind": "zipvoice",
+      "model_dir": "C:/Users/30264/Desktop/MultiTTS-Studio/models/zipvoice/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia",
+      "vocoder": "C:/Users/30264/Desktop/MultiTTS-Studio/models/zipvoice/vocos_24khz.onnx",
+      "lexicon_en": "C:/Users/30264/Desktop/MultiTTS-Studio/models/zipvoice/lexicon-en-us.txt",
+      "num_threads": 8,
+      "ref_text": ""
+    },
+    "ref_audio": "dist/a028-curated/speakers/speaker_02/reference/ref-A028-457.wav",
+    "corpus_size": 20,
+    "stage1_epochs": 8,
+    "stage2_epochs": 3,
+    "stage1_freeze_dp": false,
+    "freeze_emb_stage2": true,
+    "asr_gate_cer": 0.2,
+    "force_regenerate": false
+  },
+  "thresholds": {
+    "cer_median_max": 0.05,
+    "cer_mean_max": 0.12,
+    "cer_max_max": 0.6,
+    "cer_bad_ratio_max": 0.1,
+    "f0_gap_max_semitones": 2.0,
+    "ltas_max_db": 3.0,
+    "speaker_cos_min": 0.64,
+    "speaker_cos_self_ratio": 0.9,
+    "noise_floor_dbfs_max": -50.0,
+    "clip_pct_max": 0.5,
+    "min_rms": 0.0001,
+    "max_peak": 0.99,
+    "min_duration_s": 0.15
+  },
+  "training": {
+    "epochs": 8,
+    "lr": 0.0001,
+    "batch_size": 2,
+    "freeze_dp": true,
+    "freeze_emb": false,
+    "speaker_loss_weight": 0.5,
+    "use_gan": false,
+    "device": "cpu",
+    "max_clips": 8
+  },
+  "export": {
+    "sdp_ratio": 0.0,
+    "bake_length_scale": 1.35
+  },
+  "delivery": {
+    "noise_scale": 0.2,
+    "noise_scale_w": 0.8,
+    "length_scale": 1.0
+  },
+  "eval": {
+    "texts": [
+      "今天天气很好",
+      "你好，世界！",
+      "首先呢就是这一轮全球金融动荡的表现",
+      "深入的分析这一次",
+      "全球金融动荡背后的根源"
+    ],
+    "trials_per_text": 1,
+    "measure_baseline": true,
+    "probe_text_for_noise": "今天天气很好"
+  },
+  "probe_texts": [
+    "今天天气很好",
+    "你好，世界！",
+    "首先呢就是这一轮全球金融动荡的表现"
+  ],
+  "loop": {
+    "max_iterations": 1,
+    "max_epochs": 40,
+    "min_epochs": 4,
+    "allow_material_limited_pass": false,
+    "material_min_seconds": 300.0,
+    "min_cos_gain": null
+  }
+}
